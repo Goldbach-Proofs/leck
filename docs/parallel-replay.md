@@ -27,20 +27,20 @@ python3 scripts/benchmark.py --runs 3 --output results.json
 
 The sample contains 32 independent theorems. Checking each proof requires the kernel to reduce a depth-10 binary tree. The script builds the module once, warms its one import and forces a fresh target with `-j1`. It alternates one- and four-thread runs. Kernel time spans the first task starting to the last task finishing. Peak resident memory is the maximum reported by GNU time for the command and its children.
 
-| Threads | Median kernel time | Maximum observed overlap | Peak resident memory |
-| ---: | ---: | ---: | ---: |
-| 1 | 456 ms | 1 | 449 MiB |
-| 4 | 133 ms | 4 | 491 MiB |
+| Threads | Median kernel time | Median end-to-end time | Maximum observed overlap | Peak resident memory |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 449 ms | 1,173 ms | 1 | 463 MiB |
+| 4 | 135 ms | 893 ms | 4 | 516 MiB |
 
-Measurement on an Intel Core i7-13700KF under Ubuntu 24.04 on WSL2, using Lean 4.36.0. Each row summarizes three runs on the same input. The four-thread kernel time was 3.4 times faster on this sample. Lake startup, scanning and cache I/O are outside that timing.
+Measurement on an Intel Core i7-13700KF under Ubuntu 24.04 on WSL2, using Lean 4.36.0. Each row summarizes three runs on the same input. Four threads gave a 3.3× kernel speedup and a 1.3× end-to-end speedup on this sample. The end-to-end column includes Lake startup, scanning and cache I/O. The regression suite checks for overlapping tasks on this workload without setting a machine-specific timing threshold.
 
 ```text
 Median runs, milliseconds from the first kernel task
-1 thread    0.00 ├─────────────────────────────────────────────┤ 455.78
-4 threads   0.00 ├────────────┤                                  128.98
-            0.12 ├────────────┤                                  130.83
-            0.11 ├────────────┤                                  129.10
-            0.08 ├─────────────┤                                 133.41
+1 thread    0.00 ├─────────────────────────────────────────────┤ 448.84
+4 threads   0.00 ├────────────┤                                  130.30
+            0.00 ├────────────┤                                  130.58
+            0.01 ├─────────────┤                                 134.79
+            0.02 ├───────────┤                                   126.88
 ```
 
 The report includes the start and end of every kernel task in monotonic nanoseconds, along with its declaration count. Each module also reports scheduling offsets in microseconds, so automation can distinguish simultaneous modules from simultaneous tasks inside one module. The output JSON from the benchmark retains the raw intervals for each run.

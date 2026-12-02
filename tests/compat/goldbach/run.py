@@ -141,8 +141,10 @@ def compare(args, env):
                 cost["class"] = reject(golden)
             deps = [m for m in reply["modules"] if m["name"] != name]
             cost.update(dependencies=len(deps), replayed_imports=sum(m["replay_count"] for m in deps))
+            if label in ("grh", "mixed"):
+                assert len(deps) == (803 if label == "grh" else 805), (label, len(deps))
             if attempt == 1:
-                assert all(m["state"] == "reused" for m in deps), label
+                assert all(m["state"] == "reused" and m["replay_count"] == 0 for m in deps), label
             if label == "mixed":
                 assert {m["name"] for m in deps} >= {"Main", *COMMUNITY}
             runs.append(cost)

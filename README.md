@@ -12,7 +12,7 @@ We wanted one job to verify a dependency and other jobs to reuse that result, ev
 
 ## Quick start
 
-The Linux x86-64 release archive contains `bin/leck` and `bin/leck-worker`. Install them next to each other on your path and select Lean 4.36.0 in the project. [Downloads and SHA-256 checksum](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.1.0)
+The Linux x86-64 release archive targets glibc 2.39 or later (Ubuntu 24.04). Install `bin/leck` and `bin/leck-worker` next to each other on your path and select Lean 4.36.0 in the project. [Downloads and SHA-256 checksum](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.1.0)
 
 To build from source on Linux, install Rust 1.89 or later and Elan. The installer takes an optional installation prefix.
 

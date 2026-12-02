@@ -18,6 +18,13 @@ sequenceDiagram
 
 ## Rust entry point
 
+Add the tagged library to your host's `Cargo.toml` and install the matching native worker alongside the host or select it through `VerifyRequest::worker`.
+
+```toml
+[dependencies]
+leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.1.0" }
+```
+
 `leck::verify(&VerifyRequest) -> Report` is the same entry point used by the CLI. Use `Inputs::LakeProject` to resolve a package or `Inputs::PreparedModules` to supply artifacts from an immutable build. `TargetReplay::Fresh` requests a new kernel check for each explicit target. Setting `worker` selects a trusted executable that can apply a host policy.
 
 A prepared JSON manifest needs a logical name, file path and ordered SHA-256 values for each non-trusted module in the closure. The CLI resolves relative paths from the manifest's directory. This example generates a complete manifest for one module from the included diamond fixture.

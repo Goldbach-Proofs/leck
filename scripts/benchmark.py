@@ -53,6 +53,8 @@ def main():
     p.add_argument("--depth", type=int, default=10)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--output", type=Path)
+    p.add_argument("--require-overlap", action="store_true",
+                   help="fail if four-thread replay never overlaps independent kernel tasks")
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="leck-benchmark-") as d:
         root = Path(d)
@@ -73,6 +75,8 @@ def main():
                 "cpu_count": os.cpu_count(), "runs": measurements}
         if args.output:
             args.output.write_text(json.dumps(data, indent=2) + "\n")
+        if args.require_overlap and not any(r["peak_threads"] > 1 for r in measurements if r["threads"] == 4):
+            raise SystemExit("four-thread replay did not overlap independent kernel tasks")
         for threads in (1, 4):
             rows = [r for r in measurements if r["threads"] == threads]
             print(f'{threads} thread(s): median kernel {median(r["kernel_ms"] for r in rows):.1f} ms, '

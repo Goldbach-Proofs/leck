@@ -6,6 +6,12 @@ from pathlib import Path
 CHECKER_SHA256 = "bb384ada2062a38b813dda5fea8ae971d1768e5450d78e04fc85202c964f9dfe"
 MIXED = "Conjectures.Goldbach.CubicSharedWindowResidueMass"
 COMMUNITY = ["Conjectures.Goldbach.GrhWindowsWindow", "Conjectures.Goldbach.ExplicitPsiSubTheta"]
+MIXED_STATEMENT_SHA256 = "14cebfb5e0b1735f18a6233ceb015b3da845f4708209a8fe40225311d7338aa8"
+SOURCE_SHA256 = {
+    MIXED: "37fc99e179eded31d820931eb749f15169a307700f72f43fd4d86fa3cf9d2501",
+    COMMUNITY[0]: "240efd696f890fe3a80b29ce68e0b95a2b966d8c956f71a3676a298cce735818",
+    COMMUNITY[1]: "267da0c2af6ea1d25ce67c7a239d083464207a379e735a621a51b3269cafa3a5",
+}
 P = "∀ k : ℕ, 0 + k = k"
 A = "∀ n : ℕ, n = 0"
 B = "∀ n : ℕ, n + 0 = n"
@@ -56,12 +62,16 @@ def generate(project, catalogue, scratch):
     gaps = json.loads(Path(catalogue).read_bytes())["gaps"]
     gap = next(g for g in gaps if g["id"] == "L-goldbach-cubic-shared-window-residue-mass")
     stmt = gap["statement"].encode()
-    assert hashlib.sha256(stmt).hexdigest().startswith("14cebfb5e0b1735f")
+    if hashlib.sha256(stmt).hexdigest() != MIXED_STATEMENT_SHA256:
+        raise ValueError("mixed fixture statement differs from the pinned catalogue")
     (manifests / "mixed.stmt").write_bytes(stmt)
-    for n in [*COMMUNITY, MIXED]:
+    for n, digest in SOURCE_SHA256.items():
         source = n.replace(".", "/") + ".lean"
+        contents = (project / source).read_bytes()
+        if hashlib.sha256(contents).hexdigest() != digest:
+            raise ValueError(f"mixed fixture source differs from the pinned project: {n}")
         (src / source).parent.mkdir(parents=True, exist_ok=True)
-        (src / source).write_bytes((project / source).read_bytes())
+        (src / source).write_bytes(contents)
     cases.append(["mixed", MIXED, "check", True])
     (manifests / "cases.json").write_text(json.dumps(cases, indent=2))
     return cases
