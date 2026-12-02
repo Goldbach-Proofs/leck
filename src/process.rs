@@ -78,6 +78,8 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool)> {
 #[derive(Deserialize)]
 pub(crate) struct Reply {
     pub state: String,
+    #[serde(skip)]
+    pub replay_count: usize,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
@@ -86,6 +88,13 @@ pub(crate) struct Reply {
     pub policy: Value,
     #[serde(default)]
     githash: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Dependency {
+    pub name: String,
+    pub object: PathBuf,
+    pub parts: Vec<PathBuf>,
 }
 
 pub(crate) struct Worker {
@@ -122,30 +131,47 @@ impl Worker {
         serde_json::to_writer(&mut self.input, request)?;
         self.input.write_all(b"\n")?;
         self.input.flush()?;
-        let mut line = String::new();
-        ensure!(
-            self.reader.read_line(&mut line)? > 0,
-            "kernel worker exited without a result ({:?})",
-            self.child.try_wait()?
-        );
-        serde_json::from_str(&line).context("invalid kernel worker reply")
+        let mut replay_count = 0;
+        loop {
+            let mut line = String::new();
+            if self.reader.read_line(&mut line)? == 0 {
+                let reason = format!(
+                    "kernel worker exited without a result ({:?})",
+                    self.child.wait()?
+                );
+                return Ok(Reply {
+                    state: "incomplete".into(),
+                    reason: Some(reason),
+                    replay_count,
+                    spans: Vec::new(),
+                    policy: Value::Null,
+                    githash: None,
+                });
+            }
+            let mut reply: Reply =
+                serde_json::from_str(&line).context("invalid kernel worker reply")?;
+            if reply.state == "running" {
+                replay_count += 1;
+                continue;
+            }
+            reply.replay_count = replay_count;
+            return Ok(reply);
+        }
     }
 
     pub fn check(
         &mut self,
         node: &Node,
-        deps: &[(String, PathBuf)],
+        deps: &[Dependency],
         external: &[String],
         threads: usize,
         target: bool,
         out: &Path,
     ) -> Result<Reply> {
-        let dependencies: Vec<_> = deps
-            .iter()
-            .map(|(name, object)| json!({"name":name,"object":object}))
-            .collect();
-        self.request(&json!({"name":node.name,"parts":node.parts,"imports":node.imports,
-            "external":external,"deps":dependencies,"threads":threads,"target":target,"output":out}))
+        self.request(
+            &json!({"name":node.name,"parts":node.parts,"imports":node.imports,
+            "external":external,"deps":deps,"threads":threads,"target":target,"output":out}),
+        )
     }
 }
 impl Drop for Worker {

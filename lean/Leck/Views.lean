@@ -1,0 +1,55 @@
+import Leck.Inputs
+
+namespace Leck
+open Lean System
+
+structure Dependency where
+  name : String
+  object : FilePath
+  parts : Array FilePath
+  deriving FromJson, Inhabited
+
+/-- An exported declaration may hide a verified implementation behind an axiom of the same type. -/
+def exposes (certified visible : ConstantInfo) : Bool :=
+  certified == visible || sameTheorem certified visible ||
+    (visible matches .axiomInfo _) && !certified.isUnsafe && !certified.isPartial &&
+      !visible.isUnsafe && certified.toConstantVal == visible.toConstantVal
+
+def validateExports (parts : Array FilePath) (checked : Kernel.Environment) : IO Unit := do
+  if parts.size <= 1 then return
+  let (pub, _) ← readModuleData parts[0]!
+  for c in pub.constants do
+    if c.isUnsafe || c.isPartial then continue
+    unless (checked.find? c.name).any (exposes · c) do
+      throw <| IO.userError s!"exported declaration {c.name} differs from its checked private view"
+
+/-- Let the pinned importer compute the precise visibility at this root. Every safe
+    project declaration selected by the importer must be backed by a checked certificate.
+    In particular a private implementation cannot leak into an ordinary public import. -/
+unsafe def importView (imports : Array Import) (deps : Array Dependency) (split : Bool)
+    (foundation : Kernel.Environment) (artifacts : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion))
+    (recheck : Bool) : IO Kernel.Environment := do
+  let arts := deps.foldl (fun m d => m.insert d.name.toName (.ofArrays #[d.parts])) ({} : NameMap ImportArtifacts)
+  let names := deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
+  let view ← importModules imports {} (loadExts := false)
+    (level := if split then .exported else .private) (arts := arts)
+  let mut witnesses : Std.HashMap Name (Array ConstantInfo) := {}
+  for d in deps do
+    let some (cs, _) := artifacts[d.object]? | throw <| IO.userError s!"missing checked object for {d.name}"
+    for c in cs do witnesses := witnesses.insert c.name ((witnesses.getD c.name #[]).push c)
+  let mut selected : Constants := {}
+  for m in view.header.moduleNames, data in view.header.moduleData do
+    if !names.contains m then continue
+    for c in data.constants do
+      let some actual := view.toKernelEnv.find? c.name | throw <| IO.userError s!"missing imported declaration {c.name}"
+      if actual.isUnsafe || actual.isPartial then continue
+      unless (foundation.find? c.name).any (exposes · actual) ||
+          (witnesses.getD c.name #[]).any (exposes · actual) do
+        throw <| IO.userError s!"imported declaration {c.name} has no matching checked implementation"
+      if (foundation.find? c.name).isNone then selected := selected.insert c.name actual
+  if recheck then
+    -- A non-composable set of deltas must pass the stock kernel in the importer's chosen view.
+    discard <| foundation.replay selected
+  return view.toKernelEnv
+
+end Leck

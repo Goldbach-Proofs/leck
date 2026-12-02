@@ -1,4 +1,4 @@
-import Leck.Inputs
+import Leck.Views
 
 namespace Leck
 open Lean System
@@ -8,11 +8,6 @@ structure WorkerConfig where
   basePath : Array FilePath
   foundation : Array String
   deriving FromJson
-
-structure Dependency where
-  name : String
-  object : FilePath
-  deriving FromJson, Inhabited
 
 structure CheckRequest extends ModuleInfo where
   external : Array String
@@ -47,7 +42,8 @@ private def err (state message : String) : Json :=
   response state [("reason", toJson message)]
 
 unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
-    (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null)) : IO Json := do
+    (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
+    (onReplay : IO Unit := pure ()) : IO Json := do
   let st ← state.get
   let roots := (req.external.filter (fun s => !st.pinned.contains s.toName)).qsort (· < ·)
   if roots != st.roots then
@@ -61,6 +57,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     if prev.object != next.object || prev.name != next.name then break
     common := common + 1
   let mut history := st.prefixEnvs.extract 0 common
+  let mut conflict : Option String := none
   let mut env := history.back?.map (·.2.1) |>.getD st.basis.toKernelEnv
   let mut owners := history.back?.map (·.2.2) |>.getD {}
   for dep in req.deps.extract common req.deps.size do
@@ -70,17 +67,25 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
         let a ← CompactedRegion.read (α := Array ConstantInfo) dep.object #[]
         state.modify fun s => {s with loaded := s.loaded.insert dep.object a}
         pure a
-    try env ← restore env cached.1
-    catch e => return err "rejected" e.toString
+    if conflict.isNone then
+      try env ← restore env cached.1
+      catch e => conflict := some e.toString
     for c in cached.1 do
       if !owners.contains c.name then owners := owners.insert c.name dep.name.toName
-    history := history.push (dep, env, owners)
+    if conflict.isNone then history := history.push (dep, env, owners)
   state.modify fun s => {s with prefixEnvs := history}
   let data ← readInput req.parts
   unless data.imports == req.imports do
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
+  if req.parts.size > 1 || conflict.isSome then
+    if conflict.isSome then onReplay
+    try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome
+    catch e => return err "rejected" s!"cannot reconstruct checked import view: {e}"
+  onReplay
   let checked ← try replay env data.constants req.threads catch e =>
     return err "rejected" e.toString
+  try validateExports req.parts checked.env
+  catch e => return err "rejected" e.toString
   let mut verdict := Json.null
   if req.target then
     for c in checked.delta do owners := owners.insert c.name req.name.toName
@@ -89,8 +94,9 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     | .ok report => verdict := report
     | .error reason => return err "rejected" reason
   discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
-  return response "replayed" [("policy", verdict), ("spans", toJson checked.spans),
-    ("declarations", toJson checked.delta.size)]
+  return response "replayed" ([("policy", verdict), ("spans", toJson checked.spans),
+    ("declarations", toJson checked.delta.size)] ++
+    (conflict.map (fun msg => [("reason", toJson s!"rechecked import closure: {msg}")])).getD [])
 
 def decode [FromJson α] (line : String) : IO α :=
   IO.ofExcept (Json.parse line >>= fromJson?)
@@ -111,7 +117,7 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null)) : IO Unit :=
   repeat
     let line ← input.getLine
     if line.isEmpty then break
-    try writeReply (← verifyModule config state (← decode line) policy)
+    try writeReply (← verifyModule config state (← decode line) policy (writeReply (response "running" [])))
     catch e => writeReply (err "incomplete" e.toString)
 
 end Leck

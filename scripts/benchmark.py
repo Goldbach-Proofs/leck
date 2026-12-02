@@ -41,6 +41,7 @@ def measure(binary, project, cache, threads, log):
     for _, delta in events:
         active += delta
         peak = max(peak, active)
+    assert 1 <= peak <= threads, (peak, threads)
     return {"threads": threads, "kernel_ms": max(t[1] for t in trace), "peak_threads": peak,
             "rss_kib": int(log.read_text().strip()), "wall_ms": rep["timings_ms"]["total"], "trace_ms": trace}
 

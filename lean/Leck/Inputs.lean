@@ -43,6 +43,8 @@ def readInput (parts : Array FilePath) : IO ModuleData := do
   unless parts.size == (if split then 3 else 1) do
     throw <| IO.userError s!"incomplete compiled module {parts[0]!}"
   let some (last, _) := data.back? | throw <| IO.userError "missing module data"
+  unless last.constNames == last.constants.map (·.name) do
+    throw <| IO.userError "compiled declaration names disagree with their entries"
   return last
 
 private structure ScanState where

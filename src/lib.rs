@@ -7,7 +7,7 @@ mod store;
 use anyhow::{Context, Result, ensure};
 pub use model::*;
 use prepare::{Plan, elapsed};
-use process::Worker;
+use process::{Dependency, Worker};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -17,7 +17,7 @@ use store::{Record, Store};
 type Completed = (ModuleReport, Option<Record>);
 struct Job {
     index: usize,
-    deps: Vec<(String, PathBuf)>,
+    deps: Vec<Dependency>,
 }
 
 fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleReport {
@@ -90,7 +90,7 @@ fn check_one(
     let mut report = module_report(&node.name, state, reply.reason.or(reason));
     report.duration_ms = elapsed(start);
     report.key = Some(node.key.clone());
-    report.replay_count = usize::from(state != State::Incomplete);
+    report.replay_count = reply.replay_count;
     report.spans = reply.spans;
     report.policy = reply.policy;
     let record = if state == State::Replayed {
@@ -178,7 +178,12 @@ fn dispatch(req: &VerifyRequest, plan: &Plan, store: &Store) -> Result<Vec<Compl
                             .as_ref()
                             .and_then(|r| r.1.as_ref())
                             .context("missing dependency result")?;
-                        Ok((plan.nodes[d].name.clone(), store.object(&rec.object)))
+                        let dependency = &plan.nodes[d];
+                        Ok(Dependency {
+                            name: dependency.name.clone(),
+                            object: store.object(&rec.object),
+                            parts: dependency.parts.clone(),
+                        })
                     })
                     .collect::<Result<_>>()?;
                 let lane = idle.pop().unwrap();

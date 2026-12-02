@@ -222,15 +222,19 @@ fn make_nodes(
             );
         }
         let mut direct = Vec::new();
-        let mut closure = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut closure = Vec::new();
         let mut external = BTreeSet::new();
         let mut edges = Vec::new();
         for imp in &src.imports {
             if let Some(&d) = indices.get(&imp.module) {
                 let d: usize = d;
                 direct.push(d);
-                closure.extend(nodes[d].closure.iter().copied());
-                closure.insert(d);
+                for &ancestor in nodes[d].closure.iter().chain(std::iter::once(&d)) {
+                    if seen.insert(ancestor) {
+                        closure.push(ancestor);
+                    }
+                }
                 external.extend(nodes[d].external.iter().cloned());
                 edges.push((imp, Some(&nodes[d].key)));
             } else {
@@ -242,7 +246,7 @@ fn make_nodes(
             }
         }
         let key = hash(&serde_json::to_vec(&(
-            "leck-kernel-1",
+            "leck-kernel-v1/import-views-v1",
             LEAN_COMMIT,
             std::env::consts::ARCH,
             &base.modules,
@@ -258,7 +262,7 @@ fn make_nodes(
             imports: src.imports,
             key,
             direct,
-            closure: closure.into_iter().collect(),
+            closure,
             external: external.into_iter().collect(),
         });
     }

@@ -9,3 +9,4 @@ cargo build --locked
 lake build leck-worker
 export LECK_BIN="$root/target/debug/leck" LECK_WORKER="$root/.lake/build/bin/leck-worker"
 python3 tests/integration.py
+python3 scripts/benchmark.py --binary "$LECK_BIN" --runs 1 --depth 8

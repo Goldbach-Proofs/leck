@@ -2,13 +2,29 @@
 
 Leck is an incremental proof checker for Lean 4. It replays proofs in the Lean kernel, checks independent work in parallel, and shares verified dependencies across runs.
 
-Leck is in the design stage and targets [Lean 4.36.0](lean-toolchain). The examples below describe the proposed CLI.
+Leck v0.1.0 targets Lean 4.36.0. The Rust library and CLI use a native worker built against that exact kernel. [Pinned toolchain](lean-toolchain)
 
 ## Motivation
 
 Leck grew out of our work on the Goldbach proof platform, where the volume of proof checks was the largest source of load on our CI servers. Many submissions imported the same modules. With only a compilation cache, each job still replayed the same proofs in the kernel. One cold replay of 803 modules took about 25 minutes on a single core. [Goldbach verifier measurements](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/67349d60ea6c30fe82b0d548d275b6add5f7aaed/deploy/jenkins/verify_proof.py#L40-L43)
 
 We wanted one job to verify a dependency and other jobs to reuse that result, even in another checkout or on another machine. When all the remaining work was inside one large module, we also wanted idle cores to help check its independent proofs.
+
+## Quick start
+
+On Linux, install Rust 1.89 or later and Elan, then build the two executables from the release. The installer takes an optional installation prefix.
+
+```sh
+git clone --branch v0.1.0 https://github.com/Goldbach-Proofs/leck.git
+cd leck
+./scripts/install.sh "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+cd tests/fixtures/diamond
+leck +Diamond.Main
+leck +Diamond.Main --no-build --json
+```
+
+The example verifies four modules. An empty store yields four replays on the first run and four cache hits on the second.
 
 ## Usage
 
@@ -23,7 +39,7 @@ leck Foo/Bar.lean --no-build            # Use existing build artifacts
 leck +Main -o Main.leck                 # Write a verification record for Main
 ```
 
-Leck asks Lake to build missing or stale artifacts. With `--no-build`, it resolves the existing artifacts and reports any that are missing or out of date.
+Leck asks Lake to build missing or stale artifacts. With `--no-build`, Lake checks whether the existing build is current. Use `--fresh` to replay the selected target with its verified dependencies. Use `--json` for per-module judgments, replay counts and timings.
 
 ## How verification works
 
@@ -39,3 +55,11 @@ Leck asks Lake to build missing or stale artifacts. With `--no-build`, it resolv
 | `--threads-per-module N` (`-t`) | Kernel verification threads inside each active module |
 
 **Shared artifacts.** Point `--artifact-dir` at a shared directory, or copy its records and referenced objects to another machine. A record can be reused when its inputs and verification environment match and its writer is trusted. Moving the checkout or changing either parallelism setting preserves reuse.
+
+## Guides
+
+- Follow a four-module project through cold replay, a warm run and a dependency change. [Artifact cache and sharing](docs/artifact-cache.md)
+- Reproduce the one- and four-thread benchmark and inspect the kernel task intervals. [Parallel replay](docs/parallel-replay.md)
+- Supply prepared inputs and check a host-defined goal in the verified environment. [Embedding Leck](docs/integration.md)
+
+Run `./scripts/test.sh` to execute the same regression suite as GitHub Actions.

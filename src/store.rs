@@ -116,6 +116,7 @@ impl Store {
         produced.sync_all()?;
         // Identical object names denote identical bytes. Atomic replacement also repairs a damaged object.
         source.persist(&dest)?;
+        sync_directory(&self.root.join("objects"))?;
         let record = Record {
             format: 1,
             module: name.to_owned(),
@@ -142,5 +143,55 @@ pub(crate) fn write_record(path: &Path, record: &Record) -> Result<()> {
     writeln!(f)?;
     f.as_file().sync_all()?;
     f.persist(path)?;
+    sync_directory(dir)?;
     Ok(())
+}
+
+fn sync_directory(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_bind_the_module_dependencies_and_object_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path())?;
+        let key = hash(b"input");
+        let deps = vec![hash(b"predecessor")];
+        let mut file = store.temporary()?;
+        file.write_all(b"checked declarations")?;
+        let record = store.publish(file, "Example", &key, deps.clone())?;
+        assert_eq!(record.object, hash(b"checked declarations"));
+        assert!(store.lookup(&key, "Example", &deps)?.is_some());
+        assert!(store.lookup(&key, "Different", &deps).is_err());
+        assert!(store.lookup(&key, "Example", &[]).is_err());
+        fs::write(store.object(&record.object), b"different but same!!")?;
+        assert!(store.lookup(&key, "Example", &deps).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_objects_cannot_escape_the_store() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path())?;
+        let key = hash(b"input");
+        let record = Record {
+            format: 1,
+            module: "M".into(),
+            key: key.clone(),
+            object: "../outside".into(),
+            bytes: 0,
+            dependencies: vec![],
+        };
+        write_record(&store.path(&key), &record)?;
+        assert!(store.lookup(&key, "M", &[]).is_err());
+        Ok(())
+    }
 }

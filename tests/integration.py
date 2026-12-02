@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,6 +152,38 @@ def main(tmp):
     assert "Missing.lean" in run(project, store, "Missing.lean", status=2)["reason"]
     assert "explicit" in run(project, store, "-o", out, status=2)["reason"]
     assert "positive" in run(project, store, "-j0", status=2)["reason"]
+
+    split = tmp / "split"
+    shutil.copytree(ROOT / "tests/fixtures/split", split)
+    checked = run(split, store, "-j2", "-t2")
+    assert set(states(checked).values()) == {"replayed"}, checked
+    assert set(states(run(split, store, "--no-build")).values()) == {"reused"}
+    leaf = binding(split, "Split.All")
+    ordinary = tmp / "ordinary.olean"
+    command(["lean", "--run", ROOT / "tests/fixtures/OrdinaryImport.lean", leaf["path"], ordinary], split)
+    leaf.update(path=str(ordinary), sha256=[digest(Path(str(ordinary) + s)) for s in ("", ".server", ".private")])
+    manifest.write_text(json.dumps({"targets": ["Split.All"], "modules": [leaf, binding(split, "Split.Base")]}))
+    assert states(run(split, store, "--prepared", manifest, status=1))["Split.All"] == "rejected"
+
+    interrupted = tmp / "interrupted"
+    marker = tmp / "lock-held"
+    env = dict(os.environ, LECK_WORKER=str(ROOT / "tests/interrupted-worker.py"),
+               LECK_DEFAULT_WORKER=str(WORKER), LECK_TEST_STARTED=str(marker))
+    proc = subprocess.Popen([CLI, "+" + MAIN, "--artifact-dir", interrupted], cwd=project,
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 40
+        while not marker.exists() and time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(proc.communicate())
+            time.sleep(0.03)
+        assert marker.exists()
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+    assert not list((interrupted / "records").iterdir())
+    assert set(states(run(project, interrupted, "+" + MAIN)).values()) == {"replayed"}
+    print("split import visibility and interrupted writer recovery passed", flush=True)
 
 
 if __name__ == "__main__":
