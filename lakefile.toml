@@ -1,0 +1,12 @@
+name = "leck"
+version = "0.1.0"
+srcDir = "lean"
+defaultTargets = ["Leck", "leck-worker"]
+
+[[lean_lib]]
+name = "Leck"
+
+[[lean_exe]]
+name = "leck-worker"
+root = "Worker"
+supportInterpreter = true

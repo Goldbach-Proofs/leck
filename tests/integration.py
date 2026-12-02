@@ -1,0 +1,158 @@
+"""Exercise the installed CLI with real Lake builds and independently checked inputs."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = Path(os.environ["LECK_BIN"]).resolve()
+WORKER = Path(os.environ["LECK_WORKER"]).resolve()
+FIXTURE = ROOT / "tests/fixtures/diamond"
+MAIN = "Diamond.Main"
+SHARED = "Diamond.Shared"
+ALGEBRA = "Diamond.Algebra"
+BOUNDS = "Diamond.Bounds"
+INDEPENDENT = "Diamond.Independent"
+
+
+def command(args, cwd, env=None, status=0):
+    result = subprocess.run(list(map(str, args)), cwd=cwd, env=env, text=True, capture_output=True)
+    assert result.returncode == status, (args, result.returncode, result.stderr, result.stdout)
+    return result.stdout
+
+
+def run(project, store, *args, status=0, env=None):
+    data = command([CLI, "--artifact-dir", store, "--json", *args], project, env, status)
+    report = json.loads(data)
+    assert report["outcome"] == {0: "verified", 1: "rejected", 2: "incomplete"}[status], report
+    return report
+
+
+def states(report):
+    return {row["name"]: row["state"] for row in report["modules"]}
+
+
+def row(report, name):
+    return next(r for r in report["modules"] if r["name"] == name)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def binding(project, module):
+    path = project / ".lake/build/lib/lean" / (module.replace(".", "/") + ".olean")
+    parts = [x for x in [path, Path(str(path) + ".server"), Path(str(path) + ".private")] if x.exists()]
+    return {"name": module, "path": str(path), "sha256": list(map(digest, parts))}
+
+
+def main(tmp):
+    project, store = tmp / "project", tmp / "store"
+    shutil.copytree(FIXTURE, project)
+    command([CLI, "--version"], tmp)
+    cold = run(project, store, "+" + MAIN, "-j2", "-t2")
+    assert states(cold) == dict.fromkeys([SHARED, ALGEBRA, BOUNDS, MAIN], "replayed"), cold
+    for module in (SHARED, ALGEBRA, BOUNDS, MAIN):
+        command(["lake", "env", "leanchecker", "--silent", module], project)
+    a, b, parent = (row(cold, n) for n in (ALGEBRA, BOUNDS, MAIN))
+    assert max(a["started_us"], b["started_us"]) < min(a["finished_us"], b["finished_us"])
+    assert parent["started_us"] >= max(a["finished_us"], b["finished_us"])
+    print("cold diamond matches Lean's independent checker; both branch jobs overlap", flush=True)
+
+    out = tmp / "main.leck"
+    hot = run(project, store, "Diamond/Main.lean", "--no-build", "-o", out, "-t4")
+    assert set(states(hot).values()) == {"reused"} and all(r["replay_count"] == 0 for r in hot["modules"])
+    assert json.loads(out.read_bytes())["key"] == row(cold, MAIN)["key"]
+    whole = run(project, store)
+    assert set(whole["targets"]) == {SHARED, ALGEBRA, BOUNDS, MAIN, INDEPENDENT}
+    assert row(whole, INDEPENDENT)["state"] == "replayed"
+    fresh = run(project, store, "+" + MAIN, "--fresh")
+    assert row(fresh, MAIN)["replay_count"] == 1 and sum(r["replay_count"] for r in fresh["modules"]) == 1
+
+    other = tmp / "other-checkout"
+    shutil.copytree(FIXTURE, other)
+    moved = run(other, store, "+" + MAIN)
+    assert set(states(moved).values()) == {"reused"}, moved
+    exported = tmp / "transferred"
+    shutil.copytree(store / "objects", exported / "objects")
+    shutil.copytree(store / "records", exported / "records")
+    assert set(states(run(other, exported, "+" + MAIN)).values()) == {"reused"}
+    changed = other / "Diamond/Algebra.lean"
+    changed.write_text(changed.read_text() + "\ntheorem extraAlgebra : True := True.intro\n")
+    stale = run(other, store, "+" + MAIN, "--no-build", status=2)
+    assert "Algebra" in stale["reason"], stale
+    partial = run(other, store, "+" + MAIN)
+    assert states(partial) == {SHARED: "reused", ALGEBRA: "replayed", BOUNDS: "reused", MAIN: "replayed"}
+    print("fresh, moved, transferred, stale and selective invalidation cases passed", flush=True)
+
+    rec = json.loads(out.read_bytes())
+    object_file = store / "objects" / rec["object"]
+    for damage in ("bad bytes", "missing object", "bad record"):
+        if damage == "bad bytes":
+            content = bytearray(object_file.read_bytes())
+            content[-1] ^= 1
+            object_file.write_bytes(content)
+        elif damage == "missing object":
+            object_file.unlink()
+        else:
+            (store / "records" / (rec["key"] + ".leck")).write_text("{")
+        repaired = run(project, store, "+" + MAIN)
+        assert "unusable record" in row(repaired, MAIN)["reason"], repaired
+        rec = json.loads((store / "records" / (rec["key"] + ".leck")).read_bytes())
+        object_file = store / "objects" / rec["object"]
+        assert digest(object_file) == rec["object"]
+    shared = tmp / "simultaneous"
+    with ThreadPoolExecutor(2) as pool:
+        reports = list(pool.map(lambda _: run(project, shared, "+" + MAIN, "--no-build"), range(2)))
+    assert all(sum(row(r, m)["replay_count"] for r in reports) == 1 for m in states(cold))
+    print("damaged stores recover; simultaneous processes replay each module once", flush=True)
+
+    manifest = tmp / "prepared.json"
+    inp = {"targets": [MAIN], "modules": [binding(project, name) for name in states(cold)]}
+    manifest.write_text(json.dumps(inp))
+    assert set(states(run(project, store, "--prepared", manifest)).values()) == {"reused"}
+    inp["modules"][0]["sha256"] = ["0" * 64]
+    manifest.write_text(json.dumps(inp))
+    assert "digest mismatch" in run(project, store, "--prepared", manifest, status=2)["reason"]
+    inp["modules"].pop(0)
+    manifest.write_text(json.dumps(inp))
+    assert "missing prepared binding" in run(project, store, "--prepared", manifest, status=2)["reason"]
+
+    target = binding(project, INDEPENDENT)
+    bad = tmp / "invalid.olean"
+    command(["lean", "--run", ROOT / "tests/fixtures/MakeRejected.lean", target["path"], bad], project)
+    target.update(path=str(bad), sha256=[digest(bad)])
+    manifest.write_text(json.dumps({"targets": [INDEPENDENT], "modules": [target]}))
+    old_output = out.read_bytes()
+    for threads in (1, 4):
+        rejected = run(project, store, "--prepared", manifest, "-t", threads, "-o", out, status=1)
+        assert row(rejected, INDEPENDENT)["state"] == "rejected" and out.read_bytes() == old_output
+        assert not (store / "records" / (row(rejected, INDEPENDENT)["key"] + ".leck")).exists()
+
+    # The same target must run the current host policy every time, including on a warm store.
+    env = dict(os.environ, LECK_WORKER=str(ROOT / "tests/policy-worker.sh"),
+               LECK_TEST_LIB=str(ROOT / ".lake/build/lib/lean"), LECK_TEST_ROOT=str(ROOT),
+               LECK_DEFAULT_WORKER=str(WORKER), EXAMPLE_THEOREM="Diamond.independent", EXAMPLE_GOAL="True")
+    accepted = run(project, store, "+" + INDEPENDENT, env=env)
+    assert row(accepted, INDEPENDENT)["policy"]["goal"] == "True"
+    env["EXAMPLE_GOAL"] = "False"
+    rejected = run(project, store, "+" + INDEPENDENT, env=env, status=1)
+    assert "does not prove False" in row(rejected, INDEPENDENT)["reason"]
+    print("prepared bindings, kernel rejection and per-request host judgments passed", flush=True)
+
+    (project / "Diamond/Broken.lean").write_text("theorem broken : False := by trivial\n")
+    assert states(run(project, store, "+" + MAIN))[MAIN] == "reused"
+    assert "Broken" in run(project, store, status=2)["reason"]
+    assert "Unknown" in run(project, store, "+Unknown", status=2)["reason"]
+    assert "Missing.lean" in run(project, store, "Missing.lean", status=2)["reason"]
+    assert "explicit" in run(project, store, "-o", out, status=2)["reason"]
+    assert "positive" in run(project, store, "-j0", status=2)["reason"]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="leck-regression-") as scratch:
+        main(Path(scratch))
