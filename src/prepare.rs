@@ -80,6 +80,15 @@ impl Plan {
                 target,
                 no_build,
             } => {
+                let selected = process::output(
+                    Command::new("lean").current_dir(directory).arg("--githash"),
+                    None,
+                )?;
+                ensure!(
+                    std::str::from_utf8(&selected)?.trim() == LEAN_COMMIT,
+                    "project uses an incompatible Lean toolchain in {}",
+                    directory.display()
+                );
                 let mut args = vec![
                     "env".to_owned(),
                     worker.to_str().context("non-UTF-8 worker path")?.to_owned(),
@@ -137,6 +146,10 @@ impl Plan {
         ensure!(
             std::str::from_utf8(&actual)?.trim() == LEAN_COMMIT,
             "selected Lake toolchain is incompatible"
+        );
+        ensure!(
+            baseline.search_path.is_empty() || !baseline.modules.is_empty(),
+            "a baseline search path requires explicit trusted foundation modules"
         );
         ensure!(
             baseline.modules.is_empty() || baseline.identity.as_deref().is_some_and(valid_digest),
@@ -246,7 +259,7 @@ fn make_nodes(
             }
         }
         let key = hash(&serde_json::to_vec(&(
-            "leck-kernel-v1/import-views-v1",
+            "leck.kernel.v1",
             LEAN_COMMIT,
             std::env::consts::ARCH,
             &base.modules,

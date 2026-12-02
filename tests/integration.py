@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -116,6 +117,9 @@ def main(tmp):
     inp = {"targets": [MAIN], "modules": [binding(project, name) for name in states(cold)]}
     manifest.write_text(json.dumps(inp))
     assert set(states(run(project, store, "--prepared", manifest)).values()) == {"reused"}
+    inp["modules"][0]["path"] = os.path.relpath(inp["modules"][0]["path"], manifest.parent)
+    manifest.write_text(json.dumps(inp))
+    assert set(states(run(project, store, "--prepared", manifest)).values()) == {"reused"}
     inp["modules"][0]["sha256"] = ["0" * 64]
     manifest.write_text(json.dumps(inp))
     assert "digest mismatch" in run(project, store, "--prepared", manifest, status=2)["reason"]
@@ -133,6 +137,14 @@ def main(tmp):
         rejected = run(project, store, "--prepared", manifest, "-t", threads, "-o", out, status=1)
         assert row(rejected, INDEPENDENT)["state"] == "rejected" and out.read_bytes() == old_output
         assert not (store / "records" / (row(rejected, INDEPENDENT)["key"] + ".leck")).exists()
+
+    child = "Diamond.Consumer"
+    (project / "Diamond/Consumer.lean").write_text("import Diamond.Independent\nexample : True := Diamond.independent\n")
+    command(["lake", "build", "+" + child + ":olean"], project)
+    manifest.write_text(json.dumps({"targets": [child], "modules": [target, binding(project, child)]}))
+    blocked = run(project, store, "--prepared", manifest, "-j2", status=1)
+    assert states(blocked) == {INDEPENDENT: "rejected", child: "blocked"}
+    assert row(blocked, child)["replay_count"] == 0
 
     # The same target must run the current host policy every time, including on a warm store.
     env = dict(os.environ, LECK_WORKER=str(ROOT / "tests/policy-worker.sh"),
@@ -165,6 +177,29 @@ def main(tmp):
     manifest.write_text(json.dumps({"targets": ["Split.All"], "modules": [leaf, binding(split, "Split.Base")]}))
     assert states(run(split, store, "--prepared", manifest, status=1))["Split.All"] == "rejected"
 
+    overlap = tmp / "overlap"
+    source = overlap / "Overlap"
+    source.mkdir(parents=True)
+    shutil.copyfile(FIXTURE / "lean-toolchain", overlap / "lean-toolchain")
+    (overlap / "lakefile.toml").write_text('name="overlap"\n[[lean_lib]]\nname="Overlap"\nglobs=["Overlap.+"]\n')
+    (source / "Left.lean").write_text("theorem sharedTheorem : True := True.intro\n")
+    (source / "Right.lean").write_text("axiom Alternative.assumption : True\ntheorem sharedTheorem : True := Alternative.assumption\n")
+    (source / "Join.lean").write_text("import Overlap.Left\nimport Overlap.Right\ntheorem result : True := sharedTheorem\n")
+    probe = ROOT / "tests/fixtures/Provenance.lean"
+    env = dict(env, LECK_TEST_POLICY=str(probe))
+    conflict = run(overlap, store, "+Overlap.Join", env=env)
+    join = row(conflict, "Overlap.Join")
+    assert join["replay_count"] == 1, join
+    search = command(["lake", "env", "printenv", "LEAN_PATH"], overlap).strip()
+    external = dict(os.environ, LEAN_PATH=str(ROOT / ".lake/build/lib/lean") + os.pathsep + search)
+    golden = json.loads(command(["lean", "--run", probe, "reference"], overlap, external))
+    assert join["policy"] == golden, (join, golden)
+    (source / "Left.lean").write_text("axiom sharedTheorem : True\n")
+    fallback = row(run(overlap, store, "+Overlap.Join", env=env), "Overlap.Join")
+    assert fallback["replay_count"] == 2 and "rechecked import closure" in fallback["reason"], fallback
+    golden = json.loads(command(["lean", "--run", probe, "reference"], overlap, external))
+    assert fallback["policy"] == golden, (fallback, golden)
+
     interrupted = tmp / "interrupted"
     marker = tmp / "lock-held"
     env = dict(os.environ, LECK_WORKER=str(ROOT / "tests/interrupted-worker.py"),
@@ -181,6 +216,19 @@ def main(tmp):
     finally:
         proc.kill()
         proc.wait(timeout=10)
+    pid = marker.read_text()
+    child_stat = Path("/proc") / pid / "stat"
+    if sys.platform.startswith("linux"):
+        deadline = time.monotonic() + 5
+        while child_stat.exists() and time.monotonic() < deadline:
+            try:
+                if child_stat.read_text().split(") ")[1][0] == "Z":
+                    break
+            except FileNotFoundError:
+                break
+            time.sleep(0.03)
+        else:
+            assert not child_stat.exists(), "kernel worker survived its coordinator"
     assert not list((interrupted / "records").iterdir())
     assert set(states(run(project, interrupted, "+" + MAIN)).values()) == {"replayed"}
     print("split import visibility and interrupted writer recovery passed", flush=True)

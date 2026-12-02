@@ -1,4 +1,25 @@
 //! Incremental verification with a pinned Lean kernel worker.
+//!
+//! ```no_run
+//! use leck::{Inputs, TargetReplay, VerifyRequest, verify};
+//! use std::path::PathBuf;
+//!
+//! let request = VerifyRequest {
+//!     inputs: Inputs::LakeProject {
+//!         directory: PathBuf::from("."),
+//!         target: Some("+Example.Main".into()),
+//!         no_build: false,
+//!     },
+//!     artifact_dir: PathBuf::from("/var/cache/leck"),
+//!     jobs: 2,
+//!     threads_per_module: 1,
+//!     target_replay: TargetReplay::Fresh,
+//!     output: None,
+//!     worker: None,
+//! };
+//! let report = verify(&request);
+//! println!("{:?}", report.outcome);
+//! ```
 mod model;
 mod prepare;
 mod process;
@@ -87,6 +108,9 @@ fn check_one(
         "incomplete" => State::Incomplete,
         other => anyhow::bail!("unexpected worker state {other}"),
     };
+    if state == State::Incomplete {
+        worker.take();
+    }
     let mut report = module_report(&node.name, state, reply.reason.or(reason));
     report.duration_ms = elapsed(start);
     report.key = Some(node.key.clone());
@@ -94,7 +118,14 @@ fn check_one(
     report.spans = reply.spans;
     report.policy = reply.policy;
     let record = if state == State::Replayed {
-        Some(store.publish(tmp, &node.name, &node.key, direct)?)
+        match store.publish(tmp, &node.name, &node.key, direct) {
+            Ok(record) => Some(record),
+            Err(e) => {
+                report.state = State::Incomplete;
+                report.reason = Some(format!("publishing verification record: {e:#}"));
+                None
+            }
+        }
     } else {
         None
     };
@@ -224,7 +255,8 @@ fn run(req: &VerifyRequest) -> Result<Report> {
     let prepared = elapsed(start);
     let verify_start = Instant::now();
     let done = dispatch(req, &plan, &store)?;
-    let outcome = if done.iter().any(|r| r.0.state == State::Incomplete) {
+    let mut reason = None;
+    let mut outcome = if done.iter().any(|r| r.0.state == State::Incomplete) {
         Outcome::Incomplete
     } else if done.iter().any(|r| r.0.state == State::Rejected) {
         Outcome::Rejected
@@ -239,7 +271,10 @@ fn run(req: &VerifyRequest) -> Result<Report> {
             .find(|r| r.0.name == plan.targets[0])
             .and_then(|r| r.1.as_ref())
             .context("missing output record")?;
-        store::write_record(path, r)?;
+        if let Err(e) = store::write_record(path, r) {
+            outcome = Outcome::Incomplete;
+            reason = Some(format!("exporting record to {}: {e:#}", path.display()));
+        }
     }
     Ok(Report {
         outcome,
@@ -251,7 +286,7 @@ fn run(req: &VerifyRequest) -> Result<Report> {
             verify: elapsed(verify_start),
             total: elapsed(start),
         },
-        reason: None,
+        reason,
     })
 }
 

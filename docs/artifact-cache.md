@@ -35,7 +35,7 @@ The first report has four `replayed` modules. The second has four `reused` modul
 
 The record key is SHA-256 over a compact JSON tuple with these fields in order:
 
-1. The replay compatibility identifier `leck-kernel-v1/import-views-v1`.
+1. The replay compatibility identifier `leck.kernel.v1`.
 2. The pinned Lean compiler commit and the target architecture.
 3. The configured foundation module list and its host-validated content identity.
 4. The logical module name.
@@ -56,6 +56,10 @@ A worker acquires the key's lock and checks the record and the bytes of its obje
 ## Share between jobs and machines
 
 Use the same `--artifact-dir` from both checkouts. A mounted store must implement advisory file locking **across clients**, atomic rename within a filesystem and coherent reads. Only trusted verifier processes and administrators should have write access. Hashes detect damaged or mismatched objects. The authority to issue a successful record comes from the writer.
+
+The Linux release was exercised with two independent NFSv4.1 clients, a host and a KVM guest. The guest held the lock while the host requested the same missing module. The guest reported one replay and the host reported zero. With the tested VirtioFS configuration, a guest lock did not exclude a writer on the host's backing directory. Check the mount actually used by your workers and give them a common service UID or equivalent access to newly created files.
+
+To check your mount, run `flock -x "$store/probe.lock" sleep 30` on one machine. While it holds the lock, run `flock -xn "$store/probe.lock" true` on the other. The second command must exit with status 1 while the lock is held and 0 after release.
 
 For offline transfer, copy a completed store's records and objects to another compatible machine. This example takes a copy after writers have finished:
 

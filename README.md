@@ -12,7 +12,9 @@ We wanted one job to verify a dependency and other jobs to reuse that result, ev
 
 ## Quick start
 
-On Linux, install Rust 1.89 or later and Elan, then build the two executables from the release. The installer takes an optional installation prefix.
+The Linux x86-64 release archive contains `bin/leck` and `bin/leck-worker`. Install them next to each other on your path and select Lean 4.36.0 in the project. [Downloads and SHA-256 checksum](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.1.0)
+
+To build from source on Linux, install Rust 1.89 or later and Elan. The installer takes an optional installation prefix.
 
 ```sh
 git clone --branch v0.1.0 https://github.com/Goldbach-Proofs/leck.git
@@ -40,6 +42,8 @@ leck +Main -o Main.leck                 # Write a verification record for Main
 ```
 
 Leck asks Lake to build missing or stale artifacts. With `--no-build`, Lake checks whether the existing build is current. Use `--fresh` to replay the selected target with its verified dependencies. Use `--json` for per-module judgments, replay counts and timings.
+
+Kernel replay covers safe, total declarations. Lean permits axioms. A host that requires a specific theorem statement or axiom allowlist can apply that policy inside the verified environment. [Host integration](docs/integration.md)
 
 ## How verification works
 

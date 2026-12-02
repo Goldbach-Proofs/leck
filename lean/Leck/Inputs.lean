@@ -29,7 +29,7 @@ def libDir (sysroot : FilePath) : FilePath := sysroot / "lib" / "lean"
 
 def trustedEnvironment (sysroot : FilePath) (path : Array FilePath) (roots : Array String) :
     IO Environment := do
-  searchPathRef.set (path.push (libDir sysroot)).toList
+  searchPathRef.set (libDir sysroot :: path.toList)
   if roots.isEmpty then return ← mkEmptyEnvironment
   importModules (roots.map fun n => {module := n.toName}) {} (loadExts := false)
 

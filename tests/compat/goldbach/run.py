@@ -12,10 +12,6 @@ import time
 
 from fixtures import CHECKER_SHA256, COMMUNITY, FAMILY, MIXED, generate, sha
 
-HERE = Path(__file__).parent.resolve()
-GRH_SRC = Path("Migrated/lsernau/grh-lean/grh_show_term/src")
-
-
 def measured(argv, env, cwd, log, allowed):
     start = time.monotonic()
     mem = log.with_suffix(log.suffix + ".rss")
@@ -43,7 +39,7 @@ def setup(args, env, roots):
     cases = generate(project, args.catalogue, scratch)
     src, lib = scratch / "src", scratch / "lib"
     names = [*reversed(COMMUNITY), MIXED, *dict.fromkeys(c[1] for c in cases if c[1] != MIXED)]
-    for name in ([*names] if args.policy_worker else ["GoldRef", *names]):
+    for name in names:
         file = Path(name.replace(".", "/"))
         dest = (lib / file).with_suffix(".olean")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -52,12 +48,6 @@ def setup(args, env, roots):
         # reads the exact same private copies as the reference checker.
         subprocess.run(["lean", "-j1", "--tstack=65536", "--root=" + str(src), "-o", dest, source],
                        cwd=src, env=env, check=True)
-    wrapper = scratch / "policy-worker"
-    policy_cmd = shlex.quote(str(args.policy_worker)) if args.policy_worker else "lean --run " + shlex.quote(str(HERE / "Policy.lean"))
-    wrapper.write_text("#!/bin/sh\nset -eu\ncase \"$1\" in\ncapabilities|serve) export LEAN_PATH="
-                       + shlex.quote(env["LEAN_PATH"]) + "\nexec " + policy_cmd
-                       + ' "$@" ;;\n*) exec ' + shlex.quote(str(args.worker)) + ' "$@" ;;\nesac\n')
-    wrapper.chmod(0o755)
     baseline_files = [project / n for n in ("lean-toolchain", "lake-manifest.json", "lakefile.toml")]
     for root in [*roots[3:], roots[0] / "ResearchSupport"]:
         baseline_files.extend(p for p in root.rglob("*.olean*") if p.name.endswith((".olean", ".olean.server", ".olean.private")))
@@ -97,6 +87,11 @@ def compare(args, env):
     manifest = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(manifest)
     scratch = args.scratch
+    wrapper = scratch / "policy-worker"
+    wrapper.write_text("#!/bin/sh\nset -eu\ncase \"$1\" in\ncapabilities|serve) export LEAN_PATH="
+                       + shlex.quote(env["LEAN_PATH"]) + "\nexec " + shlex.quote(str(args.policy_worker.resolve()))
+                       + ' "$@" ;;\n*) exec ' + shlex.quote(str(args.worker)) + ' "$@" ;;\nesac\n')
+    wrapper.chmod(0o755)
     rows = json.loads((scratch / "fixtures/cases.json").read_text())
     results = []
     for label, name, kind, accepted in rows:
@@ -162,7 +157,7 @@ def main():
     for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
         p.add_argument("--" + n, type=Path, required=True)
     p.add_argument("--reference-cache", action="store_true", help="use the reference checker's /replay-in view")
-    p.add_argument("--policy-worker", type=Path, help="native executable built by build-policy.sh")
+    p.add_argument("--policy-worker", type=Path, required=True, help="native executable built by build-policy.sh")
     args = p.parse_args()
     for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
         setattr(args, n, getattr(args, n).resolve())

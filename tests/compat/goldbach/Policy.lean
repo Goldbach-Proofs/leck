@@ -27,10 +27,13 @@ unsafe def judge (v : Leck.VerifiedModule) : IO (Except String Json) := do
       if let some reason := problem then return .error reason
     let mut extras := none
     if kind == "reduce" then
-      let imported ← importModules #[{module := v.name}] {} (loadExts := false)
-      extras := some <| v.input.constants.filterMap fun c =>
-        if c.name == v.name || generatedFor imported v.name c then none else some c.name
-      imported.freeRegions
+      let others := v.input.constants.filter (·.name != v.name)
+      if others.any (fun c => v.name.isPrefixOf c.name) then
+        let imported ← importModules #[{module := v.name}] {} (loadExts := false)
+        extras := some <| others.filterMap fun c => if generatedFor imported v.name c then none else some c.name
+        imported.freeRegions
+      else
+        extras := some (others.map (·.name))
     -- The original policy accepts a replay base. An empty declaration map makes its first
     -- step a no-op. Its theorem, axiom, statement, reduction and witness checks run unchanged.
     let (code, lines) ← verifyLoaded ctx v.name (← IO.FS.readFile stmtFile) kind names

@@ -20,7 +20,7 @@ sequenceDiagram
 
 `leck::verify(&VerifyRequest) -> Report` is the same entry point used by the CLI. Use `Inputs::LakeProject` to resolve a package or `Inputs::PreparedModules` to supply artifacts from an immutable build. `TargetReplay::Fresh` requests a new kernel check for each explicit target. Setting `worker` selects a trusted executable that can apply a host policy.
 
-A prepared JSON manifest needs a logical name, absolute path and ordered SHA-256 values for each non-trusted module in the closure. The following command generates a complete manifest for one module from the included diamond fixture:
+A prepared JSON manifest needs a logical name, file path and ordered SHA-256 values for each non-trusted module in the closure. The CLI resolves relative paths from the manifest's directory. This example generates a complete manifest for one module from the included diamond fixture.
 
 ```sh
 cd tests/fixtures/diamond
@@ -45,10 +45,26 @@ The callback receives the checked `Kernel.Environment`, the target's raw compile
 
 The example worker checks that a theorem declared by the target proves a specified proposition. The regression suite runs it against the same compiled proof of `True` twice. The `True` request passes and the `False` request is rejected. [Complete example](../examples/Policy.lean)
 
+To build that example in your own Lake project, copy it to `Policy.lean`, select Leck's pinned toolchain and add the following entries to `lakefile.toml`.
+
+```toml
+[[require]]
+name = "leck"
+git = "https://github.com/Goldbach-Proofs/leck.git"
+rev = "v0.1.0"
+
+[[lean_exe]]
+name = "policy-worker"
+root = "Policy"
+supportInterpreter = true
+```
+
+Run `lake build policy-worker`. Pass the absolute path of `.lake/build/bin/policy-worker` to the driver and set `EXAMPLE_THEOREM` and `EXAMPLE_GOAL` for the current request.
+
 | Exit | Outcome | Host interpretation |
 | ---: | --- | --- |
 | 0 | `verified` | The selected closure passed under the declared trust assumptions, including the configured target policy. |
 | 1 | `rejected` | The kernel or host policy rejected the input. |
 | 2 | `incomplete` | Input preparation, tool execution or storage could not complete. Inspect the module or report reason. |
 
-The host owns request isolation, limits, the build environment and the set of principals allowed to write the store. An externally terminated CLI may produce no final JSON. Treat that process outcome as incomplete.
+The host owns request isolation, limits, the build environment and the set of principals allowed to write the store. Lake loads project configuration as part of resolving a workspace. A service accepting third-party submissions can compile them in isolation and give Leck a controller-owned prepared manifest. Keep the worker executable, foundation identities and writable store under that same authority. An externally terminated CLI may produce no final JSON. Treat that process outcome as incomplete.

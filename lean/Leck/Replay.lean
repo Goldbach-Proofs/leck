@@ -16,12 +16,16 @@ def sameTheorem (a b : ConstantInfo) : Bool :=
   | .thmInfo x, .thmInfo y => x.levelParams == y.levelParams && x.type == y.type && x.all == y.all
   | _, _ => false
 
-/-- Compose certified additions, retaining the original declaration on admissible overlap. -/
+/-- Compose checked declarations in import order, preserving Lean's selection of duplicate proofs. -/
 unsafe def restore (base : Kernel.Environment) (delta : Array ConstantInfo) : IO Kernel.Environment := do
   let mut env := base
   for c in delta do
     if let some prev := env.find? c.name then
-      unless prev == c || sameTheorem prev c do
+      if prev == c then continue
+      -- finalizeImport prefers the later proof of a compatible theorem. Both bodies
+      -- here came from kernel output. Preserve the selected proof's axiom provenance.
+      if sameTheorem prev c then env := addCertified env c
+      else
         throw <| IO.userError s!"incompatible declarations named {c.name}"
     else
       env := addCertified env c

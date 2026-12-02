@@ -11,6 +11,8 @@ def goalPolicy (verified : Leck.VerifiedModule) : IO (Except String Json) := do
   let name := theoremName.toName
   unless verified.input.constants.any (fun c => c.name == name && c matches .thmInfo _) do
     return .error s!"target does not declare theorem {name}"
+  unless verified.owners.find? name == some verified.name do
+    return .error s!"{name} belongs to an import"
   let witness := Declaration.thmDecl {
     name := `LeckExample.witness, levelParams := [], type := mkConst expected.toName,
     value := mkConst name }

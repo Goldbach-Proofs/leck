@@ -37,10 +37,6 @@ def generate(project, catalogue, scratch):
     lib, src = scratch / "lib", scratch / "src"
     lib.mkdir(parents=True, exist_ok=True)
     src.mkdir(parents=True, exist_ok=True)
-    original = (project / "CheckLemma.lean").read_text()
-    entry = "unsafe def main (args : List String)"
-    assert original.count(entry) == 1
-    (src / "GoldRef.lean").write_text(original.replace(entry, "unsafe def goldenMain (args : List String)"))
     manifests = scratch / "fixtures"
     manifests.mkdir(exist_ok=True)
     cases = []

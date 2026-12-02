@@ -41,6 +41,18 @@ private def response (state : String) (fields : List (String × Json)) : Json :=
 private def err (state message : String) : Json :=
   response state [("reason", toJson message)]
 
+private def replayError (e : IO.Error) : Json :=
+  match e with
+  | .userError message =>
+    let text := message.toLower
+    let resource := (text.splitOn "\n").any fun line =>
+      ["out of memory", "stack overflow", "maximum number of heartbeats", "interrupted"].any
+        (fun (marker : String) => line.trimAsciiStart.toString.startsWith marker)
+    if resource then
+      err "incomplete" message
+    else err "rejected" message
+  | _ => err "incomplete" e.toString
+
 unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
     (onReplay : IO Unit := pure ()) : IO Json := do
@@ -78,14 +90,18 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
   unless data.imports == req.imports do
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
   if req.parts.size > 1 || conflict.isSome then
-    if conflict.isSome then onReplay
-    try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome
-    catch e => return err "rejected" s!"cannot reconstruct checked import view: {e}"
+    try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome onReplay
+    catch e => return replayError e
+    let imported := req.deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
+    owners := owners.foldl (init := {}) fun table n original =>
+      if (env.find? n).isNone then table else
+        let owner := (env.const2ModIdx[n]?.bind (fun i => env.header.moduleNames[i.toNat]?)).getD original
+        if imported.contains owner then table.insert n owner else table
   onReplay
   let checked ← try replay env data.constants req.threads catch e =>
-    return err "rejected" e.toString
+    return replayError e
   try validateExports req.parts checked.env
-  catch e => return err "rejected" e.toString
+  catch e => return replayError e
   let mut verdict := Json.null
   if req.target then
     for c in checked.delta do owners := owners.insert c.name req.name.toName

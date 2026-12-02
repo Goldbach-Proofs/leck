@@ -11,13 +11,15 @@ structure Dependency where
 
 /-- An exported declaration may hide a verified implementation behind an axiom of the same type. -/
 def exposes (certified visible : ConstantInfo) : Bool :=
-  certified == visible || sameTheorem certified visible ||
+  certified == visible ||
     (visible matches .axiomInfo _) && !certified.isUnsafe && !certified.isPartial &&
       !visible.isUnsafe && certified.toConstantVal == visible.toConstantVal
 
 def validateExports (parts : Array FilePath) (checked : Kernel.Environment) : IO Unit := do
   if parts.size <= 1 then return
   let (pub, _) ← readModuleData parts[0]!
+  unless pub.constNames == pub.constants.map (·.name) do
+    throw <| IO.userError "exported declaration names disagree with their entries"
   for c in pub.constants do
     if c.isUnsafe || c.isPartial then continue
     unless (checked.find? c.name).any (exposes · c) do
@@ -28,7 +30,7 @@ def validateExports (parts : Array FilePath) (checked : Kernel.Environment) : IO
     In particular a private implementation cannot leak into an ordinary public import. -/
 unsafe def importView (imports : Array Import) (deps : Array Dependency) (split : Bool)
     (foundation : Kernel.Environment) (artifacts : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion))
-    (recheck : Bool) : IO Kernel.Environment := do
+    (recheck : Bool) (onReplay : IO Unit) : IO Kernel.Environment := do
   let arts := deps.foldl (fun m d => m.insert d.name.toName (.ofArrays #[d.parts])) ({} : NameMap ImportArtifacts)
   let names := deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
   let view ← importModules imports {} (loadExts := false)
@@ -40,6 +42,8 @@ unsafe def importView (imports : Array Import) (deps : Array Dependency) (split 
   let mut selected : Constants := {}
   for m in view.header.moduleNames, data in view.header.moduleData do
     if !names.contains m then continue
+    unless data.constNames == data.constants.map (·.name) do
+      throw <| IO.userError s!"imported declaration names disagree with their entries in {m}"
     for c in data.constants do
       let some actual := view.toKernelEnv.find? c.name | throw <| IO.userError s!"missing imported declaration {c.name}"
       if actual.isUnsafe || actual.isPartial then continue
@@ -49,6 +53,7 @@ unsafe def importView (imports : Array Import) (deps : Array Dependency) (split 
       if (foundation.find? c.name).isNone then selected := selected.insert c.name actual
   if recheck then
     -- A non-composable set of deltas must pass the stock kernel in the importer's chosen view.
+    onReplay
     discard <| foundation.replay selected
   return view.toKernelEnv
 

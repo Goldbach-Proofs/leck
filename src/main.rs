@@ -40,9 +40,20 @@ fn request(a: &Args) -> Result<VerifyRequest> {
         "parallelism limits must be positive"
     );
     let inputs = if let Some(path) = &a.prepared {
-        let input: PreparedModules = serde_json::from_reader(
+        let mut input: PreparedModules = serde_json::from_reader(
             File::open(path).with_context(|| format!("reading {}", path.display()))?,
         )?;
+        let directory = path
+            .canonicalize()?
+            .parent()
+            .context("manifest has no parent directory")?
+            .to_owned();
+        for binding in &mut input.modules {
+            binding.path = directory.join(&binding.path);
+        }
+        for root in &mut input.baseline.search_path {
+            *root = directory.join(&*root);
+        }
         Inputs::PreparedModules(input)
     } else {
         Inputs::LakeProject {

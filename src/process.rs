@@ -104,7 +104,26 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub fn start(path: &Path, sysroot: &Path, baseline: &Baseline, threads: usize) -> Result<Self> {
-        let mut child = Command::new(path)
+        let mut command = Command::new(path);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = std::process::id();
+            // A worker can be deep inside kernel replay when the coordinator is killed.
+            // These syscalls run in the forked child before exec, without allocation.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() as u32 != parent {
+                        libc::_exit(2);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command
             .arg("serve")
             .env("LEAN_NUM_THREADS", threads.to_string())
             .env_remove("LEAN_PATH")
@@ -122,7 +141,11 @@ impl Worker {
         let reply = worker.request(&json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules}))?;
         ensure!(
             reply.state == "ready" && reply.githash.as_deref() == Some(LEAN_COMMIT),
-            "worker handshake failed"
+            "worker handshake failed: {}",
+            reply
+                .reason
+                .as_deref()
+                .unwrap_or("unexpected protocol response")
         );
         Ok(worker)
     }

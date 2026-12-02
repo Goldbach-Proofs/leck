@@ -35,12 +35,12 @@ The sample contains 32 independent theorems. Checking each proof requires the ke
 Measurement on an Intel Core i7-13700KF under Ubuntu 24.04 on WSL2, using Lean 4.36.0. Each row summarizes three runs on the same input. The four-thread kernel time was 3.4 times faster on this sample. Lake startup, scanning and cache I/O are outside that timing.
 
 ```text
-Representative measured runs (milliseconds from first kernel task)
-1 thread    0 ├─────────────────────────────────────────────┤ 456
-4 threads   0 ├────────────┤                                  task 1
-            0 ├────────────┤                                  task 2
-            0 ├─────────────┤                                 task 3
-            0 ├────────────┤                                  task 4
+Median runs, milliseconds from the first kernel task
+1 thread    0.00 ├─────────────────────────────────────────────┤ 455.78
+4 threads   0.00 ├────────────┤                                  128.98
+            0.12 ├────────────┤                                  130.83
+            0.11 ├────────────┤                                  129.10
+            0.08 ├─────────────┤                                 133.41
 ```
 
 The report includes the start and end of every kernel task in monotonic nanoseconds, along with its declaration count. Each module also reports scheduling offsets in microseconds, so automation can distinguish simultaneous modules from simultaneous tasks inside one module. The output JSON from the benchmark retains the raw intervals for each run.
