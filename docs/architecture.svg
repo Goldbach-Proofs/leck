@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="356" viewBox="0 0 920 356" role="img" aria-labelledby="title description">
+  <title id="title">Parallel verification in Leck</title>
+  <desc id="description">Read from left to right. The Rust scheduler reuses the record for Shared and checks Algebra and Bounds concurrently. Both are imports of Main. Inside Main, the Lean worker can replay four independent declaration groups at once. After their results compose, the new Main.leck record is published to the shared store.</desc>
+  <style>
+    :root {
+      --paper: #fbfaf7;
+      --frame: #d9dedc;
+      --ink: #202d35;
+      --muted: #475967;
+      --indigo: #42578c;
+      --module-line: #7b89aa;
+      --module-fill: #f0f2f9;
+      --module-stroke: #c7cde0;
+      --selected: #394c7d;
+      --selected-text: #ffffff;
+      --detail: #eef6f1;
+      --detail-stroke: #d5e4d9;
+      --teal: #245e49;
+      --replay-line: #648e79;
+      --group: #fbfefa;
+      --group-stroke: #b4ccbd;
+      --record: #deede2;
+      --cache-line: #76858b;
+      --store: #f1f3f2;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #171d25;
+        --frame: #3a454f;
+        --ink: #edf1f4;
+        --muted: #bec8d1;
+        --indigo: #b1c4ff;
+        --module-line: #8195c6;
+        --module-fill: #252e42;
+        --module-stroke: #4b5c80;
+        --selected: #aabdf2;
+        --selected-text: #18233f;
+        --detail: #1c2d28;
+        --detail-stroke: #344c40;
+        --teal: #b3e4c9;
+        --replay-line: #83ab97;
+        --group: #24382e;
+        --group-stroke: #526e5d;
+        --record: #2d4639;
+        --cache-line: #8999a0;
+        --store: #252e33;
+      }
+    }
+    text { font-family: Inter, "Segoe UI", Arial, sans-serif; fill: var(--ink); }
+    .heading { font-size: 25px; font-weight: 650; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+    .flag { font-size: 17px; font-weight: 600; }
+    .role, .caption { fill: var(--muted); font-size: 16px; }
+    .name { font-size: 18px; font-weight: 600; text-anchor: middle; }
+    .lane { font-size: 16px; font-weight: 550; text-anchor: middle; fill: var(--teal); }
+    .module { fill: var(--module-fill); stroke: var(--module-stroke); }
+    .group { fill: var(--group); stroke: var(--group-stroke); }
+    .route { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .module-route { stroke: var(--module-line); }
+    .replay-route { stroke: var(--replay-line); }
+    .cache-route { stroke: var(--cache-line); stroke-dasharray: 3 5; }
+  </style>
+
+  <rect x="1" y="1" width="918" height="354" rx="16" fill="var(--paper)" stroke="var(--frame)"/>
+  <rect x="429" y="16" width="474" height="249" rx="12" fill="var(--detail)" stroke="var(--detail-stroke)"/>
+
+  <text x="29" y="53" class="heading">Module scheduling</text>
+  <text x="30" y="81" class="mono flag" style="fill:var(--indigo)">--jobs 2</text>
+  <path d="M125 69v14" stroke="var(--module-stroke)"/>
+  <text x="140" y="81" class="role">Rust · Lake inputs</text>
+
+  <text x="452" y="53" class="heading">Replay inside Main</text>
+  <text x="453" y="81" class="mono flag" style="fill:var(--teal)">--threads-per-module 4</text>
+  <path d="M675 69v14" stroke="var(--group-stroke)"/>
+  <text x="690" y="81" class="role">Lean kernel</text>
+
+  <!-- A single cached dependency feeds both ready modules. -->
+  <g class="route module-route">
+    <path d="M116 174h20 M159 138h-11q-12 0-12 12v48q0 12 12 12h11"/>
+    <path d="M256 138h11q13 0 13 13v46q0 13-13 13h-11 M280 174h36"/>
+    <path d="m311 170 5 4-5 4"/>
+    <path d="M397 174h32"/>
+  </g>
+  <rect x="29" y="154" width="87" height="40" rx="8" class="module"/>
+  <text x="72.5" y="180" class="mono name">Shared</text>
+  <rect x="159" y="119" width="97" height="38" rx="8" class="module"/>
+  <text x="207.5" y="144" class="mono name">Algebra</text>
+  <rect x="159" y="191" width="97" height="38" rx="8" class="module"/>
+  <text x="207.5" y="216" class="mono name">Bounds</text>
+  <rect x="321" y="154" width="76" height="40" rx="8" fill="var(--selected)"/>
+  <text x="359" y="180" class="mono name" style="fill:var(--selected-text)">Main</text>
+
+  <!-- Each lane is a group whose prerequisites have already been checked. -->
+  <g class="route replay-route">
+    <path d="M429 174h45 M505 117h-19q-12 0-12 12v90q0 12 12 12h19"/>
+    <path d="M474 155h31 M474 193h31"/>
+    <path d="M627 117h38q13 0 13 13v88q0 13-13 13h-38"/>
+    <path d="M627 155h51 M627 193h51 M678 174h56"/>
+    <path d="m729 170 5 4-5 4"/>
+  </g>
+  <g>
+    <rect x="505" y="102" width="122" height="30" rx="6" class="group"/>
+    <rect x="505" y="140" width="122" height="30" rx="6" class="group"/>
+    <rect x="505" y="178" width="122" height="30" rx="6" class="group"/>
+    <rect x="505" y="216" width="122" height="30" rx="6" class="group"/>
+    <text x="566" y="122" class="lane">Group A</text>
+    <text x="566" y="160" class="lane">Group B</text>
+    <text x="566" y="198" class="lane">Group C</text>
+    <text x="566" y="236" class="lane">Group D</text>
+  </g>
+  <rect x="739" y="153" width="141" height="42" rx="8" fill="var(--record)" stroke="var(--group-stroke)"/>
+  <g transform="translate(751 164)" class="route" style="stroke:var(--teal);stroke-width:1.6">
+    <path d="M2 1h9l5 5v13H2z M11 1v5h5 M5 12l2 2 5-5"/>
+  </g>
+  <text x="822" y="180" class="mono name" style="fill:var(--teal)">Main.leck</text>
+
+  <!-- A store read and a successful publication close the example. -->
+  <g class="route cache-route">
+    <path d="M321 313H86q-14 0-14-14V199"/>
+    <path d="M810 196v103q0 14-14 14H602"/>
+  </g>
+  <g class="route" style="stroke:var(--cache-line)">
+    <path d="m68 204 4-6 4 6 M607 309l-6 4 6 4"/>
+  </g>
+  <text x="194" y="299" class="caption" text-anchor="middle">Reuse <tspan class="mono">Shared.leck</tspan></text>
+  <text x="708" y="299" class="caption" text-anchor="middle">Publish verified record</text>
+  <rect x="321" y="286" width="275" height="55" rx="10" fill="var(--store)" stroke="var(--frame)"/>
+  <g transform="translate(340 301)" class="route" style="stroke:var(--muted);stroke-width:1.7">
+    <ellipse cx="12" cy="4" rx="10" ry="3.5"/>
+    <path d="M2 4v15c0 5 20 5 20 0V4 M2 11c0 5 20 5 20 0"/>
+  </g>
+  <text x="378" y="309" style="font-size:18px;font-weight:650">Shared verification store</text>
+  <text x="378" y="330" class="mono caption">--artifact-dir</text>
+</svg>
