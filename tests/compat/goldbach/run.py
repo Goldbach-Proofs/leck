@@ -109,7 +109,8 @@ def compare(args, env):
         golden, reference = measured([checker, *mode, name, stmt, kind], env, scratch, log, expected | {4})
         if reference["exit"] == 4:
             reference["cache_fallback"] = True
-            golden, fallback = measured([checker, name, stmt, kind], env, scratch, log, expected)
+            fallback_log = scratch / "logs" / (label + ".gold.full")
+            golden, fallback = measured([checker, name, stmt, kind], env, scratch, fallback_log, expected)
             reference["fallback"] = fallback
         runs = []
         for attempt in range(2 if accepted else 1):

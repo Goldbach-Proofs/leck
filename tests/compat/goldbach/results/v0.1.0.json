@@ -1,0 +1,293 @@
+{
+  "version": "v0.1.0",
+  "lean_version": "4.36.0",
+  "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+  "fixture_commit": "67349d60ea6c30fe82b0d548d275b6add5f7aaed",
+  "baseline_sha256": "049a238a25d5cd5d78b44d48deaecda8aa2743aed772577704d08225f62dd972",
+  "linux_release_archive_sha256": "5f5d66c3cb2efa061a760bdbefb93969f78314c607755f2468fdda365e2768a3",
+  "cpu_quota": 1,
+  "memory_limit_gib": 24,
+  "jobs": 1,
+  "threads_per_module": 1,
+  "independent_uncached_reference": {
+    "case": "mixed",
+    "accepted": true,
+    "seconds": 1331,
+    "manifest_sha256": "60ef521e5aaa4edfd89fec12f7585ea2aa12112c511fb655ab214ba3e900ea8c"
+  },
+  "cases": [
+    {
+      "case": "prove",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 10.748,
+        "rss_kib": 15096116
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 12.083,
+          "rss_kib": 14808860,
+          "manifest_sha256": "ba296bcc04c24199306eeef04376c25be4db07c4c7fc45ddfc0cf6e6ab07e5f3",
+          "dependencies": 0,
+          "replayed_imports": 0
+        },
+        {
+          "exit": 0,
+          "seconds": 12.216,
+          "rss_kib": 14809224,
+          "manifest_sha256": "ba296bcc04c24199306eeef04376c25be4db07c4c7fc45ddfc0cf6e6ab07e5f3",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "wrong-goal",
+      "accepted": false,
+      "reference": {
+        "exit": 1,
+        "seconds": 10.768,
+        "rss_kib": 15094160
+      },
+      "leck": [
+        {
+          "exit": 1,
+          "seconds": 12.203,
+          "rss_kib": 14810484,
+          "class": "statement",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "refute",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 10.745,
+        "rss_kib": 15095712
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 12.254,
+          "rss_kib": 14808184,
+          "manifest_sha256": "8c2470621b994ff0feef5e5f46b8d9b79b0bf420771125e4a0096c32b95fbe1e",
+          "dependencies": 0,
+          "replayed_imports": 0
+        },
+        {
+          "exit": 0,
+          "seconds": 12.234,
+          "rss_kib": 14809516,
+          "manifest_sha256": "8c2470621b994ff0feef5e5f46b8d9b79b0bf420771125e4a0096c32b95fbe1e",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "wrong-refutation",
+      "accepted": false,
+      "reference": {
+        "exit": 1,
+        "seconds": 10.833,
+        "rss_kib": 15098872
+      },
+      "leck": [
+        {
+          "exit": 1,
+          "seconds": 12.113,
+          "rss_kib": 14809760,
+          "class": "statement",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "cut",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 10.678,
+        "rss_kib": 15096660
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 12.124,
+          "rss_kib": 14808520,
+          "manifest_sha256": "14a3e49e7c062de0bb98881644da3604615a95946e053fcb3abf0d03136993b8",
+          "dependencies": 0,
+          "replayed_imports": 0
+        },
+        {
+          "exit": 0,
+          "seconds": 12.155,
+          "rss_kib": 14809924,
+          "manifest_sha256": "14a3e49e7c062de0bb98881644da3604615a95946e053fcb3abf0d03136993b8",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "bad-cut",
+      "accepted": false,
+      "reference": {
+        "exit": 1,
+        "seconds": 10.73,
+        "rss_kib": 15096260
+      },
+      "leck": [
+        {
+          "exit": 1,
+          "seconds": 12.177,
+          "rss_kib": 14808620,
+          "class": "reduce-shape",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "child-b",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 10.822,
+        "rss_kib": 15096788
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 12.151,
+          "rss_kib": 14809440,
+          "manifest_sha256": "ff4543d2f10521ffbe944fb6d9587de969eeae5ad6ef99c3c7d8363919bb89af",
+          "dependencies": 0,
+          "replayed_imports": 0
+        },
+        {
+          "exit": 0,
+          "seconds": 12.128,
+          "rss_kib": 14808692,
+          "manifest_sha256": "ff4543d2f10521ffbe944fb6d9587de969eeae5ad6ef99c3c7d8363919bb89af",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "child-c",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 10.671,
+        "rss_kib": 15095196
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 12.151,
+          "rss_kib": 14808616,
+          "manifest_sha256": "789da03879400d9011201656bf38aec17040b34a16c33b03a7c6b2eaf817ac14",
+          "dependencies": 0,
+          "replayed_imports": 0
+        },
+        {
+          "exit": 0,
+          "seconds": 12.116,
+          "rss_kib": 14808568,
+          "manifest_sha256": "789da03879400d9011201656bf38aec17040b34a16c33b03a7c6b2eaf817ac14",
+          "dependencies": 0,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "assembly",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 10.739,
+        "rss_kib": 15094924
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 12.092,
+          "rss_kib": 14810688,
+          "manifest_sha256": "3840efa997eea113a1521057fdbb9d809b6bf9caa11fa12dfe649b478dc7b1e0",
+          "dependencies": 3,
+          "replayed_imports": 0
+        },
+        {
+          "exit": 0,
+          "seconds": 12.037,
+          "rss_kib": 14808688,
+          "manifest_sha256": "3840efa997eea113a1521057fdbb9d809b6bf9caa11fa12dfe649b478dc7b1e0",
+          "dependencies": 3,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "grh",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 39.277,
+        "rss_kib": 17820740
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 1315.529,
+          "rss_kib": 19777756,
+          "manifest_sha256": "c134613af5f2da86ba814def0740178e3f3477cc32272a4a308a395df4d0b6b9",
+          "dependencies": 803,
+          "replayed_imports": 803
+        },
+        {
+          "exit": 0,
+          "seconds": 44.539,
+          "rss_kib": 17507656,
+          "manifest_sha256": "c134613af5f2da86ba814def0740178e3f3477cc32272a4a308a395df4d0b6b9",
+          "dependencies": 803,
+          "replayed_imports": 0
+        }
+      ]
+    },
+    {
+      "case": "mixed",
+      "accepted": true,
+      "reference": {
+        "exit": 0,
+        "seconds": 37.895,
+        "rss_kib": 17811708
+      },
+      "leck": [
+        {
+          "exit": 0,
+          "seconds": 45.359,
+          "rss_kib": 17528436,
+          "manifest_sha256": "60ef521e5aaa4edfd89fec12f7585ea2aa12112c511fb655ab214ba3e900ea8c",
+          "dependencies": 805,
+          "replayed_imports": 2
+        },
+        {
+          "exit": 0,
+          "seconds": 44,
+          "rss_kib": 17524328,
+          "manifest_sha256": "60ef521e5aaa4edfd89fec12f7585ea2aa12112c511fb655ab214ba3e900ea8c",
+          "dependencies": 805,
+          "replayed_imports": 0
+        }
+      ]
+    }
+  ]
+}
