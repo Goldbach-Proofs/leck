@@ -1,0 +1,308 @@
+//! Incremental verification with a pinned Lean kernel worker.
+//!
+//! ```no_run
+//! use leck::{Inputs, TargetReplay, VerifyRequest, verify};
+//! use std::path::PathBuf;
+//!
+//! let request = VerifyRequest {
+//!     inputs: Inputs::LakeProject {
+//!         directory: PathBuf::from("."),
+//!         target: Some("+Example.Main".into()),
+//!         no_build: false,
+//!     },
+//!     artifact_dir: PathBuf::from("/var/cache/leck"),
+//!     jobs: 2,
+//!     threads_per_module: 1,
+//!     target_replay: TargetReplay::Fresh,
+//!     output: None,
+//!     worker: None,
+//! };
+//! let report = verify(&request);
+//! println!("{:?}", report.outcome);
+//! ```
+mod model;
+mod prepare;
+mod process;
+mod store;
+
+use anyhow::{Context, Result, ensure};
+pub use model::*;
+use prepare::{Plan, elapsed};
+use process::{Dependency, Worker};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Instant;
+use store::{Record, Store};
+
+type Completed = (ModuleReport, Option<Record>);
+struct Job {
+    index: usize,
+    deps: Vec<Dependency>,
+}
+
+fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleReport {
+    ModuleReport {
+        name: name.into(),
+        state,
+        reason,
+        key: None,
+        replay_count: 0,
+        duration_ms: 0,
+        started_us: 0,
+        finished_us: 0,
+        spans: Vec::new(),
+        policy: serde_json::Value::Null,
+    }
+}
+
+fn check_one(
+    req: &VerifyRequest,
+    plan: &Plan,
+    store: &Store,
+    worker: &mut Option<Worker>,
+    job: Job,
+) -> Result<Completed> {
+    let start = Instant::now();
+    let node = &plan.nodes[job.index];
+    let target = plan.targets.binary_search(&node.name).is_ok();
+    let direct = node
+        .direct
+        .iter()
+        .map(|&d| plan.nodes[d].key.clone())
+        .collect::<Vec<_>>();
+    let _guard = store.lock(&node.key)?;
+    let mut reason = None;
+    if !target || (req.target_replay == TargetReplay::Reuse && !plan.policy) {
+        match store.lookup(&node.key, &node.name, &direct) {
+            Ok(Some(record)) => {
+                let mut report = module_report(&node.name, State::Reused, None);
+                report.key = Some(node.key.clone());
+                report.duration_ms = elapsed(start);
+                return Ok((report, Some(record)));
+            }
+            Ok(None) => (),
+            Err(e) => reason = Some(format!("rebuilding unusable record: {e:#}")),
+        }
+    }
+    if worker.is_none() {
+        *worker = Some(Worker::start(
+            &plan.worker,
+            &plan.sysroot,
+            &plan.baseline,
+            req.threads_per_module,
+        )?);
+    }
+    let tmp = store.temporary()?;
+    let reply = worker.as_mut().context("worker unavailable")?.check(
+        node,
+        &job.deps,
+        &node.external,
+        req.threads_per_module,
+        target,
+        tmp.path(),
+    )?;
+    let state = match reply.state.as_str() {
+        "replayed" => State::Replayed,
+        "rejected" => State::Rejected,
+        "incomplete" => State::Incomplete,
+        other => anyhow::bail!("unexpected worker state {other}"),
+    };
+    if state == State::Incomplete {
+        worker.take();
+    }
+    let mut report = module_report(&node.name, state, reply.reason.or(reason));
+    report.duration_ms = elapsed(start);
+    report.key = Some(node.key.clone());
+    report.replay_count = reply.replay_count;
+    report.spans = reply.spans;
+    report.policy = reply.policy;
+    let record = if state == State::Replayed {
+        match store.publish(tmp, &node.name, &node.key, direct) {
+            Ok(record) => Some(record),
+            Err(e) => {
+                report.state = State::Incomplete;
+                report.reason = Some(format!("publishing verification record: {e:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok((report, record))
+}
+
+fn dispatch(req: &VerifyRequest, plan: &Plan, store: &Store) -> Result<Vec<Completed>> {
+    let origin = Instant::now();
+    let count = plan.nodes.len();
+    let lanes = req.jobs.min(count);
+    let mut results: Vec<Option<Completed>> = (0..count).map(|_| None).collect();
+    let mut remaining = vec![0usize; count];
+    let mut users = vec![Vec::new(); count];
+    let mut ready = VecDeque::new();
+    for (i, n) in plan.nodes.iter().enumerate() {
+        remaining[i] = n.direct.len();
+        for &d in &n.direct {
+            users[d].push(i);
+        }
+        if n.direct.is_empty() {
+            ready.push_back(i);
+        }
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let mut queues = Vec::new();
+        for lane in 0..lanes {
+            let (send, recv) = mpsc::channel::<Job>();
+            queues.push(send);
+            let reply = tx.clone();
+            scope.spawn(move || {
+                let mut worker = None;
+                while let Ok(job) = recv.recv() {
+                    let index = job.index;
+                    let started = origin.elapsed().as_micros() as u64;
+                    let mut result =
+                        check_one(req, plan, store, &mut worker, job).unwrap_or_else(|e| {
+                            worker.take();
+                            (
+                                module_report(
+                                    &plan.nodes[index].name,
+                                    State::Incomplete,
+                                    Some(format!("{e:#}")),
+                                ),
+                                None,
+                            )
+                        });
+                    result.0.started_us = started;
+                    result.0.finished_us = origin.elapsed().as_micros() as u64;
+                    if reply.send((index, lane, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut idle: Vec<usize> = (0..lanes).rev().collect();
+        let mut completed = 0;
+        while completed < count {
+            let mut finished = None;
+            while !idle.is_empty() && !ready.is_empty() {
+                let index = ready.pop_front().unwrap();
+                let n = &plan.nodes[index];
+                if let Some(&d) = n
+                    .direct
+                    .iter()
+                    .find(|&&d| results[d].as_ref().is_none_or(|r| r.1.is_none()))
+                {
+                    let cause = format!("blocked by {}", plan.nodes[d].name);
+                    finished = Some((
+                        index,
+                        (module_report(&n.name, State::Blocked, Some(cause)), None),
+                    ));
+                    break;
+                }
+                let deps = n
+                    .closure
+                    .iter()
+                    .map(|&d| {
+                        let rec = results[d]
+                            .as_ref()
+                            .and_then(|r| r.1.as_ref())
+                            .context("missing dependency result")?;
+                        let dependency = &plan.nodes[d];
+                        Ok(Dependency {
+                            name: dependency.name.clone(),
+                            object: store.object(&rec.object),
+                            parts: dependency.parts.clone(),
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let lane = idle.pop().unwrap();
+                queues[lane]
+                    .send(Job { index, deps })
+                    .context("worker queue closed")?;
+            }
+            let (index, result) = if let Some(f) = finished {
+                f
+            } else {
+                ensure!(idle.len() < lanes, "dependency scheduler stalled");
+                let (index, lane, result) = rx.recv().context("worker exited")?;
+                idle.push(lane);
+                (index, result)
+            };
+            results[index] = Some(result);
+            completed += 1;
+            for &u in &users[index] {
+                remaining[u] -= 1;
+                if remaining[u] == 0 {
+                    ready.push_back(u);
+                }
+            }
+        }
+        drop(queues);
+        Ok(())
+    })?;
+    results
+        .into_iter()
+        .map(|r| r.context("missing verification result"))
+        .collect()
+}
+
+fn run(req: &VerifyRequest) -> Result<Report> {
+    let start = Instant::now();
+    let plan = Plan::resolve(req)?;
+    let store = Store::open(&req.artifact_dir)?;
+    let prepared = elapsed(start);
+    let verify_start = Instant::now();
+    let done = dispatch(req, &plan, &store)?;
+    let mut reason = None;
+    let mut outcome = if done.iter().any(|r| r.0.state == State::Incomplete) {
+        Outcome::Incomplete
+    } else if done.iter().any(|r| r.0.state == State::Rejected) {
+        Outcome::Rejected
+    } else {
+        Outcome::Verified
+    };
+    if outcome == Outcome::Verified
+        && let Some(path) = &req.output
+    {
+        let r = done
+            .iter()
+            .find(|r| r.0.name == plan.targets[0])
+            .and_then(|r| r.1.as_ref())
+            .context("missing output record")?;
+        if let Err(e) = store::write_record(path, r) {
+            outcome = Outcome::Incomplete;
+            reason = Some(format!("exporting record to {}: {e:#}", path.display()));
+        }
+    }
+    Ok(Report {
+        outcome,
+        targets: plan.targets,
+        modules: done.into_iter().map(|r| r.0).collect(),
+        timings_ms: Timings {
+            build: plan.build_ms,
+            prepare: prepared.saturating_sub(plan.build_ms),
+            verify: elapsed(verify_start),
+            total: elapsed(start),
+        },
+        reason,
+    })
+}
+
+pub fn verify(request: &VerifyRequest) -> Report {
+    run(request).unwrap_or_else(|e| Report::incomplete(format!("{e:#}")))
+}
+
+pub fn default_store() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|d| Path::new(d).is_absolute()) {
+        return Ok(PathBuf::from(dir).join("leck"));
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return Ok(PathBuf::from(dir).join("leck"));
+    }
+    let home =
+        std::env::var_os("HOME").context("set --artifact-dir to select a verification store")?;
+    Ok(PathBuf::from(home).join(".cache/leck"))
+}

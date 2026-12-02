@@ -1,0 +1,178 @@
+"""Offline comparison with the pinned project checker. All writes go into the scratch directory."""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import time
+
+from fixtures import CHECKER_SHA256, COMMUNITY, FAMILY, MIXED, generate, sha
+
+def measured(argv, env, cwd, log, allowed):
+    start = time.monotonic()
+    mem = log.with_suffix(log.suffix + ".rss")
+    result = subprocess.run(["/usr/bin/time", "-f", "%M", "-o", str(mem), *map(str, argv)],
+                            cwd=cwd, env=env, capture_output=True, text=True)
+    log.write_text(result.stdout)
+    log.with_suffix(log.suffix + ".stderr").write_text(result.stderr)
+    info = {"exit": result.returncode, "seconds": round(time.monotonic() - start, 3),
+            "rss_kib": int(mem.read_text().splitlines()[-1])}
+    if result.returncode not in allowed:
+        raise RuntimeError(f"{argv} returned {result.returncode}: {result.stderr[-1000:]} {result.stdout[-1500:]}")
+    return result.stdout, info
+
+
+def environment(args):
+    roots = [args.project / ".lake/build/lib/lean", args.scratch / "lib", args.worker.parent]
+    roots += sorted((args.project / ".lake/packages").glob("*/.lake/build/lib/lean"))
+    path = os.pathsep.join(map(str, roots))
+    env = dict(os.environ, LEAN_PATH=path, LEAN_NUM_THREADS="1", TMPDIR=str(args.scratch / "tmp"))
+    return env, roots
+
+
+def setup(args, env, roots):
+    scratch, project = args.scratch, args.project
+    cases = generate(project, args.catalogue, scratch)
+    src, lib = scratch / "src", scratch / "lib"
+    names = [*reversed(COMMUNITY), MIXED, *dict.fromkeys(c[1] for c in cases if c[1] != MIXED)]
+    for name in names:
+        file = Path(name.replace(".", "/"))
+        dest = (lib / file).with_suffix(".olean")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        source = (src / file).with_suffix(".lean")
+        # Recompile the fixture sources from the immutable input. A second phase
+        # reads the exact same private copies as the reference checker.
+        subprocess.run(["lean", "-j1", "--tstack=65536", "--root=" + str(src), "-o", dest, source],
+                       cwd=src, env=env, check=True)
+    baseline_files = [project / n for n in ("lean-toolchain", "lake-manifest.json", "lakefile.toml")]
+    for root in [*roots[3:], roots[0] / "ResearchSupport"]:
+        baseline_files.extend(p for p in root.rglob("*.olean*") if p.name.endswith((".olean", ".olean.server", ".olean.private")))
+    foundation = hashlib.sha256()
+    for p in sorted(baseline_files):
+        foundation.update(str(p.relative_to(project)).encode() + b"\0" + bytes.fromhex(sha(p)))
+    baseline = {"modules": ["Mathlib", "ResearchSupport.Defs"], "identity": foundation.hexdigest(),
+                "search_path": list(map(str, [roots[0], *roots[3:]]))}
+    names_by_root = {}
+    grh = {}
+    for head in ("Lib", "New", "Main", "Statements"):
+        paths = (roots[0] / head).rglob("*.olean") if (roots[0] / head).is_dir() else [(roots[0] / head).with_suffix(".olean")]
+        for p in paths:
+            name = ".".join(p.relative_to(roots[0]).with_suffix("").parts)
+            grh[name] = p
+    assert len(grh) == 803, len(grh)
+    for n in names:
+        names_by_root[n] = (lib / n.replace(".", "/")).with_suffix(".olean")
+    def bindings(paths):
+        return [{"name": n, "path": str(p), "sha256": [sha(p)]} for n, p in paths.items()]
+    grh_bindings = bindings(grh)
+    candidates = {e["name"]: e for e in bindings(names_by_root)}
+    for label, name, _, _ in cases:
+        deps = [candidates[name]]
+        if label == "assembly":
+            deps.extend(candidates[FAMILY + n] for n in ("TwoPremises", "ChildB", "ChildC"))
+        if label == "mixed":
+            deps.extend(candidates[n] for n in COMMUNITY)
+        if label in ("grh", "mixed"):
+            deps.extend(grh_bindings)
+        (scratch / "fixtures" / (label + ".json")).write_text(json.dumps(
+            {"targets": [name], "modules": deps, "baseline": baseline}))
+
+
+def compare(args, env):
+    spec = importlib.util.spec_from_file_location("pinned_manifest", args.manifest)
+    manifest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(manifest)
+    scratch = args.scratch
+    wrapper = scratch / "policy-worker"
+    wrapper.write_text("#!/bin/sh\nset -eu\ncase \"$1\" in\ncapabilities|serve) export LEAN_PATH="
+                       + shlex.quote(env["LEAN_PATH"]) + "\nexec " + shlex.quote(str(args.policy_worker.resolve()))
+                       + ' "$@" ;;\n*) exec ' + shlex.quote(str(args.worker)) + ' "$@" ;;\nesac\n')
+    wrapper.chmod(0o755)
+    rows = json.loads((scratch / "fixtures/cases.json").read_text())
+    results = []
+    for label, name, kind, accepted in rows:
+        if args.phase == "small" and label in ("grh", "mixed"):
+            continue
+        if args.phase != "small" and label != args.phase:
+            continue
+        stmt = scratch / "fixtures" / (label + ".stmt")
+        checker = args.project / ".lake/build/bin/checklemma"
+        mode = []
+        if args.reference_cache and label in ("grh", "mixed"):
+            mode = ["--check-with-grh" if label == "grh" else "--check-with-mixed"]
+        log = scratch / "logs" / (label + ".gold")
+        expected = {0} if accepted else {1}
+        golden, reference = measured([checker, *mode, name, stmt, kind], env, scratch, log, expected | {4})
+        if reference["exit"] == 4:
+            reference["cache_fallback"] = True
+            fallback_log = scratch / "logs" / (label + ".gold.full")
+            golden, fallback = measured([checker, name, stmt, kind], env, scratch, fallback_log, expected)
+            reference["fallback"] = fallback
+        runs = []
+        for attempt in range(2 if accepted else 1):
+            log = scratch / "logs" / f"{label}.leck.{attempt}.json"
+            data, cost = measured([args.cli, "--prepared", scratch / "fixtures" / (label + ".json"),
+                                   "--artifact-dir", scratch / "store", "--fresh", "-j1", "-t1", "--json"],
+                dict(env, LECK_WORKER=str(scratch / "policy-worker"), FIXTURE_STATEMENT=str(stmt), FIXTURE_KIND=kind),
+                scratch, log, expected)
+            reply = json.loads(data)
+            target = next(m for m in reply["modules"] if m["name"] == name)
+            assert target["replay_count"] == 1, target
+            if accepted:
+                proof = (scratch / "src" / (name.replace(".", "/") + ".lean")).read_bytes()
+                def read(n):
+                    local = scratch / "src" / (n.replace(".", "/") + ".lean")
+                    if local.exists():
+                        return local.read_bytes()
+                    return manifest.trusted_source(args.project, n).read_bytes()
+                expected_manifest = manifest.build_manifest(golden, name, proof, read, kind)
+                actual_manifest = manifest.build_manifest("\n".join(target["policy"]), name, proof, read, kind)
+                assert expected_manifest == actual_manifest, label
+                if label == "cut":
+                    assert len(actual_manifest["children"]) == 2
+                cost["manifest_sha256"] = hashlib.sha256(json.dumps(actual_manifest, sort_keys=True).encode()).hexdigest()
+            else:
+                def reject(text):
+                    return re.search(r"REJECTED \(([^)]+)\)", text).group(1)
+                assert reject(golden) == reject(target["reason"]), (golden, target)
+                cost["class"] = reject(golden)
+            deps = [m for m in reply["modules"] if m["name"] != name]
+            cost.update(dependencies=len(deps), replayed_imports=sum(m["replay_count"] for m in deps))
+            if label in ("grh", "mixed"):
+                assert len(deps) == (803 if label == "grh" else 805), (label, len(deps))
+            if attempt == 1:
+                assert all(m["state"] == "reused" and m["replay_count"] == 0 for m in deps), label
+            if label == "mixed":
+                assert {m["name"] for m in deps} >= {"Main", *COMMUNITY}
+            runs.append(cost)
+        results.append({"case": label, "accepted": accepted, "reference": reference, "leck": runs})
+        print(json.dumps(results[-1]), flush=True)
+        (scratch / "logs" / (args.phase + ".results.json")).write_text(json.dumps(results, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("phase", choices=["setup", "small", "grh", "mixed"])
+    for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
+        p.add_argument("--" + n, type=Path, required=True)
+    p.add_argument("--reference-cache", action="store_true", help="use the reference checker's /replay-in view")
+    p.add_argument("--policy-worker", type=Path, required=True, help="native executable built by build-policy.sh")
+    args = p.parse_args()
+    for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
+        setattr(args, n, getattr(args, n).resolve())
+    assert sha(args.project / "CheckLemma.lean") == CHECKER_SHA256
+    for sub in ("logs", "tmp"):
+        (args.scratch / sub).mkdir(parents=True, exist_ok=True)
+    env, roots = environment(args)
+    if args.phase == "setup":
+        setup(args, env, roots)
+    else:
+        compare(args, env)
+
+
+if __name__ == "__main__":
+    main()

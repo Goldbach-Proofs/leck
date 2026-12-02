@@ -1,0 +1,143 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Binding {
+    pub name: String,
+    pub path: PathBuf,
+    /// Digests of the .olean and, for split modules, the server and private parts, in order.
+    pub sha256: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Inputs {
+    LakeProject {
+        directory: PathBuf,
+        target: Option<String>,
+        no_build: bool,
+    },
+    PreparedModules(PreparedModules),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedModules {
+    pub targets: Vec<String>,
+    pub modules: Vec<Binding>,
+    #[serde(default)]
+    pub baseline: Baseline,
+}
+
+/// The host owns these immutable directories. Identity is its independently established
+/// SHA-256 digest of the complete trusted foundation, including its transitive inputs.
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Baseline {
+    #[serde(default)]
+    pub modules: Vec<String>,
+    #[serde(default)]
+    pub search_path: Vec<PathBuf>,
+    #[serde(default)]
+    pub identity: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifyRequest {
+    pub inputs: Inputs,
+    pub artifact_dir: PathBuf,
+    pub jobs: usize,
+    pub threads_per_module: usize,
+    pub target_replay: TargetReplay,
+    pub output: Option<PathBuf>,
+    /// An explicitly trusted worker, optionally built with a host policy.
+    pub worker: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetReplay {
+    Reuse,
+    Fresh,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Verified,
+    Rejected,
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Reused,
+    Replayed,
+    Rejected,
+    Incomplete,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Span {
+    pub start_ns: u64,
+    pub stop_ns: u64,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModuleReport {
+    pub name: String,
+    pub state: State,
+    pub replay_count: usize,
+    pub duration_ms: u64,
+    /// Monotonic offsets from the start of module scheduling, including cache and worker I/O.
+    pub started_us: u64,
+    pub finished_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<Span>,
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    pub policy: serde_json::Value,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Timings {
+    pub build: u64,
+    pub prepare: u64,
+    pub verify: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub outcome: Outcome,
+    pub targets: Vec<String>,
+    pub modules: Vec<ModuleReport>,
+    pub timings_ms: Timings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Report {
+    pub fn exit_code(&self) -> u8 {
+        match self.outcome {
+            Outcome::Verified => 0,
+            Outcome::Rejected => 1,
+            Outcome::Incomplete => 2,
+        }
+    }
+
+    pub fn incomplete(message: impl Into<String>) -> Self {
+        Self {
+            outcome: Outcome::Incomplete,
+            targets: Vec::new(),
+            modules: Vec::new(),
+            timings_ms: Timings::default(),
+            reason: Some(message.into()),
+        }
+    }
+}

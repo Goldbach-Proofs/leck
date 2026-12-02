@@ -1,0 +1,4 @@
+name = "split"
+[[lean_lib]]
+name = "Split"
+globs = ["Split.+"]

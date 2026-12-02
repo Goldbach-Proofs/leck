@@ -1,0 +1,25 @@
+import Leck.Worker
+import Leck.Workspace
+
+namespace Leck
+open Lean
+
+/-- Run a standalone worker. A policy worker always checks each requested target afresh. -/
+unsafe def workerMain (args : List String) (policy : Option Policy := none) : IO UInt32 := do
+  try
+    match args with
+    | ["version"] => IO.println Lean.githash
+    | ["capabilities"] => IO.println <| (Json.mkObj [
+        ("protocol", toJson 1), ("githash", toJson Lean.githash), ("policy", toJson policy.isSome)]).compress
+    | "workspace" :: rest => IO.println (← workspace rest.head?).compress
+    | ["inspect"] =>
+      let req ← decode (← (← IO.getStdin).getLine)
+      IO.println (toJson (← inspect req)).compress
+    | ["serve"] => serve (policy.getD fun _ => pure (.ok Json.null))
+    | _ => throw <| IO.userError "expected version, capabilities, workspace, inspect or serve"
+    return 0
+  catch e =>
+    IO.eprintln e
+    return 2
+
+end Leck
