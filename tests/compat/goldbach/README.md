@@ -29,6 +29,8 @@ Use `--pair-reference` for alternating wall-clock measurements. The harness runs
 
 The resident-session experiment uses ten different short submissions importing the same full GRH closure. Build `cargo build --release --example judge` and run the following after a successful GRH phase. The harness compiles each candidate, records one JSON report per submission and measures the session's RSS.
 
+The experimental branch also measures pinning the same 803 imports, the first submission after a worker replacement and a published mixed-import proof. [Resident import measurements](resident-results.md)
+
 ```sh
 python3 tests/compat/goldbach/session_bench.py --scratch "$scratch" --project "$project" \
   --store "$scratch/store" --judge target/release/examples/judge --worker "$scratch/policy-worker"

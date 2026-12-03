@@ -102,4 +102,6 @@ cargo run --release --example judge -- "$store" target.txt \
 
 The example prints one JSON line per submission and measures each call independently. The host can apply an updated axiom allowlist to the reported facts. Fresh replay still runs once per submitted target. The default session rotates its worker after 16 module requests. `Session::with_limits` can set an earlier request count or a Linux RSS threshold. A worker failure yields an incomplete result and a later submission can start another worker. [Rust example](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/examples/judge.rs)
 
+Servers that receive many submissions with the same dependencies can also issue a verified import snapshot on the experimental branch. [Pinning verified imports](pinned-imports.md)
+
 For custom shape rules a Lean worker can pass an `onGoal` callback to `Leck.workerMain`. It gets the checked theorem, its current import view, the caller's frozen goal and audited axioms. It may reject with a reason or return a derived goal and receipt. The driver releases the receipt only after the kernel witness succeeds. Existing module policy callbacks run at every target replay and can veto publication of a module record. A theorem mismatch has a separate lifecycle and preserves the module's previously established replay result.

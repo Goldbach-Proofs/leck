@@ -1,0 +1,48 @@
+# Pinning verified imports in a resident session
+
+A server that judges many submissions against the same library can verify the library once, keep an immutable copy of it, and use that copy for later submissions. In the fresh-judgment flow below, every submitted theorem gets a fresh kernel replay, a declaration-ownership check, an axiom audit, a goal comparison and the host's configured policy. This API is available on the `experiment/resident-imports` branch.
+
+## Use a prepared dependency set
+
+Build one prepared manifest containing the dependency roots and their transitive bindings. For example, the roots might be `Library.Main` and a shared supplement. Give each submitted module a separate manifest containing its own compiled file and the bindings it imports. The host supplies the expected proposition.
+
+```sh
+cargo build --release --example judge
+target/release/examples/judge --pin-imports library.json \
+  "$store" expected.txt first.json First.answer second.json Second.answer
+```
+
+Select the matching native worker through `LECK_WORKER`. Use the host's policy worker when the application issues its own receipts. The first JSON line reports setup. Each subsequent line contains a complete theorem report and the number of pinned imports used by that submission. The example selects `TargetReplay::Fresh`.
+
+| Rust call | Work performed |
+| --- | --- |
+| `session.prepare_goal(text)` | Elaborate or restore the expected proposition under the session's foundation. |
+| `session.pin_imports(&library)` | Resolve the actual import graph, digest-check compiled parts, obtain successful verification records and copy their certificates into private storage. |
+| `session.warm_imports(&imports, threads)` | Optionally restore the dependency prefix in the current worker before the first submission. Returns the length of the compatible prefix. The example exposes this through `--warm-imports`. |
+| `session.verify_with_imports(&imports, &submission)` | Snapshot the submitted bytes, validate their ordered imports and select the reachable verified dependencies. A new or changed dependency takes the ordinary verification path. |
+| `module.theorem(name).check(&goal)` | Inspect the theorem declared by the target, audit its transitive axioms, run the goal policy and ask the kernel to check the witness. |
+
+```mermaid
+flowchart LR
+    R["Library manifest"] --> P["Verify and pin compiled parts and certificates"]
+    S["Submission manifest"] --> T["Read and hash fresh target"]
+    T --> I{"Do the reachable import digests match?"}
+    P --> I
+    I -->|Yes| V["Restore actual ordered import view"]
+    I -->|No| F["Resolve and verify current dependencies"]
+    F --> V
+    V --> K["Replay target and check theorem against goal"]
+    K --> D["Return complete judgment"]
+```
+
+## Reuse and ownership
+
+The controller selects the worker, immutable foundation, toolchain and writable record store. Every non-foundation import still needs a binding in the submission manifest. Matching uses its logical name, ordered digests of the compiled parts and reachable import graph. Targets with split public and private parts keep their Lean visibility rules. When two imports define the same name, the target's actual import order determines the view used to audit the theorem.
+
+The handle owns its copied files until it is dropped. An issued handle can survive a moved input file, a replaced shared certificate or a restarted worker. The ordinary store remains usable across processes and machines. To use the pinned snapshot in another session, that session must select the same worker, store path, toolchain and foundation. Each process issues its own in-memory handle. Applications can retain an old handle for work bound to that version while issuing the next one. An altered or unreadable submitted file produces an incomplete result.
+
+Worker replacement drops its in-memory Lean environment. A subsequent request can restore the imports from the handle's private certificates. The default limit is 16 submitted modules. Hosts can select a request count and Linux RSS threshold with `Session::with_limits`, and enforce a hard process memory limit separately. Preloading helps when consecutive targets use the same ordered import prefix. Pinning on its own also works when their import orders vary.
+
+## Measuring a deployment
+
+Measure from submission dispatch through the complete judgment, including goal policy and serialization. Report setup, the first submission, steady requests, a worker replacement and end-to-end batch time separately. Include at least one changed binding and one wrong goal. CPU time spent compiling source files and time waiting in a service queue have their own budgets. [Measured full-GRH and mixed-import results](../tests/compat/goldbach/resident-results.md)
