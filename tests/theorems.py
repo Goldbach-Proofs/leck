@@ -20,11 +20,13 @@ def suite(tmp):
     messages = [{"sysroot": sysroot, "basePath": [], "foundation": []},
                 {"foundationGoal": {"text": "UnknownFoundationName", "output": destination}},
                 {"foundationGoal": {"text": "True", "output": destination}},
+                {"foundationGoal": {"text": " ∧ ".join(["True"] * 320), "output": destination}},
                 {"foundationGoal": {"text": "True", "output": str(tmp / "missing-directory" / "goal")}}]
     worker = subprocess.run([WORKER, "serve"], input="".join(json.dumps(x) + "\n" for x in messages),
                             stdout=subprocess.PIPE, text=True, cwd=project, check=True)
-    assert [json.loads(line)["state"] for line in worker.stdout.splitlines()] == [
-        "ready", "goalError", "issued", "incomplete"]
+    replies = [json.loads(line) for line in worker.stdout.splitlines()]
+    assert [reply["state"] for reply in replies] == ["ready", "goalError", "issued", "incomplete", "incomplete"]
+    assert "maximum recursion depth" in replies[-2]["reason"]
     src = project / "Diamond"
     (src / "Trust.lean").write_text(
         "axiom Trust.first : True\naxiom Trust.unused : False\n"

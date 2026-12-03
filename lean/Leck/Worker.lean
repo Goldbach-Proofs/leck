@@ -45,11 +45,7 @@ private def err (state message : String) : Json :=
 private def workerError (e : IO.Error) (semantic : String := "rejected") : Json :=
   match e with
   | .userError message =>
-    let text := message.toLower
-    let resource := (text.splitOn "\n").any fun line =>
-      ["out of memory", "stack overflow", "maximum number of heartbeats", "maximum recursion depth", "interrupted"].any
-        (fun (marker : String) => line.trimAsciiStart.toString.startsWith marker)
-    if resource then
+    if resourceDiagnostic message then
       err "incomplete" message
     else err semantic message
   | _ => err "incomplete" e.toString
