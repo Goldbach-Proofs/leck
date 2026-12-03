@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,10 +192,22 @@ pub struct Session {
     theorem_inspector_id: Option<String>,
     sysroot: PathBuf,
     program: PathBuf,
-    lane: Option<Worker>,
+    lane: ResidentLane,
     lane_threads: usize,
+    supports_foundation_goals: bool,
+    reuse_foundation_goals: bool,
     uses: usize,
     limits: SessionLimits,
+}
+
+#[derive(Default)]
+struct ResidentLane(Mutex<Option<Worker>>);
+
+impl ResidentLane {
+    // Target and theorem operations already borrow the whole session exclusively.
+    fn exclusive(&mut self) -> &mut Option<Worker> {
+        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Rotate the target worker between requests. A supervisor can enforce hard process limits.
@@ -328,8 +341,10 @@ impl Session {
             program,
             store,
             aux,
-            lane: None,
-            lane_threads: 0,
+            lane: ResidentLane::default(),
+            lane_threads: 1,
+            supports_foundation_goals: capabilities.foundation_goals == 1,
+            reuse_foundation_goals: false,
             uses: 0,
             limits,
         })
@@ -338,6 +353,21 @@ impl Session {
     pub fn prepare_goal(&self, text: &str) -> Result<Goal> {
         self.elaborate(text, false, None)
     }
+    /// Reuse the session worker's clean elaboration environment for deterministic, issuer-owned
+    /// foundation goals. Scoped goals and explicit fresh issuance continue in a one-shot process.
+    pub fn reuse_goal_environment(
+        &mut self,
+        threads_per_module: std::num::NonZeroUsize,
+    ) -> Result<()> {
+        ensure!(
+            self.supports_foundation_goals,
+            "worker lacks resident foundation goals"
+        );
+        self.rotate_lane(threads_per_module.get());
+        self.reuse_foundation_goals = true;
+        Ok(())
+    }
+
     /// Re-elaborate when trusted syntax extensions have external inputs not covered by the baseline.
     pub fn prepare_goal_fresh(&self, text: &str) -> Result<Goal> {
         self.elaborate(text, true, None)
@@ -368,12 +398,47 @@ impl Session {
             let tmp = self.aux.temporary()?;
             let req = json!({"sysroot":self.sysroot,"basePath":self.baseline.search_path,"foundation":self.baseline.modules,
                 "context":context.map(|(p,i)| context_input(p,i)), "text":text,"output":tmp.path()});
-            process::output(
-                Command::new(&self.program)
-                    .arg("goal")
-                    .env_remove("LEAN_PATH"),
-                Some(&serde_json::to_vec(&req)?),
-            )?;
+            if self.reuse_foundation_goals && !fresh && context.is_none() {
+                let mut slot = self
+                    .lane
+                    .0
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("goal worker lock poisoned"))?;
+                if slot.is_none() {
+                    *slot = Some(Worker::start(
+                        &self.program,
+                        &self.sysroot,
+                        &self.baseline,
+                        self.lane_threads,
+                    )?);
+                }
+                let worker = slot.as_mut().context("missing goal worker")?;
+                let result =
+                    worker.request(&json!({"foundationGoal":{"text":text,"output":tmp.path()}}));
+                if let Ok(reply) = &result
+                    && reply.state == "goalError"
+                {
+                    anyhow::bail!(
+                        "goal issuance failed: {}",
+                        reply.reason.as_deref().unwrap_or("invalid goal")
+                    );
+                }
+                if !matches!(&result, Ok(reply) if reply.state == "issued") {
+                    slot.take();
+                    let reply = result?;
+                    anyhow::bail!(
+                        "goal issuance failed: {}",
+                        reply.reason.as_deref().unwrap_or("invalid reply")
+                    );
+                }
+            } else {
+                process::output(
+                    Command::new(&self.program)
+                        .arg("goal")
+                        .env_remove("LEAN_PATH"),
+                    Some(&serde_json::to_vec(&req)?),
+                )?;
+            }
             // An extension with external inputs can produce different expressions for
             // identical text. Its result may be frozen but must not replace the text index.
             let frozen_key = if fresh {
@@ -446,6 +511,22 @@ impl Session {
         &mut self,
         req: &VerifyRequest,
     ) -> Result<crate::PinnedImports, Box<Report>> {
+        self.pin_in(req, None)
+    }
+
+    /// Verify and publish directly on the archive volume without creating a target worker.
+    pub fn publish_imports(&self, req: &VerifyRequest, directory: &Path) -> Result<String> {
+        fs::create_dir_all(directory)?;
+        self.pin_in(req, Some(directory))
+            .map_err(|r| anyhow::anyhow!("import verification failed: {:?}", r.reason))?
+            .publish_owned(directory)
+    }
+
+    fn pin_in(
+        &self,
+        req: &VerifyRequest,
+        staging: Option<&Path>,
+    ) -> Result<crate::PinnedImports, Box<Report>> {
         let start = Instant::now();
         let prepare = || -> Result<_> {
             let Inputs::PreparedModules(inputs) = &req.inputs else {
@@ -455,17 +536,13 @@ impl Session {
                 req.output.is_none(),
                 "pinning imports does not export a single module record"
             );
-            let plan = Plan::resolve_with_sysroot(req, Some(&self.sysroot))?;
+            let plan = Plan::resolve_in(req, Some(&self.sysroot), staging)?;
             self.check_context(req, &plan)?;
             ensure!(plan.pinned, "worker lacks pinned imports support");
             Ok((inputs, plan))
         };
         let (inputs, plan) = prepare().map_err(crate::pinned::incomplete)?;
-        // Cold dependency replay can finish and release its workers before starting the target lane.
-        let pin = crate::PinnedImports::issue(req, inputs, plan, &self.store, start)?;
-        self.ready_lane(req.threads_per_module)
-            .map_err(crate::pinned::incomplete)?;
-        Ok(pin)
+        crate::PinnedImports::issue(req, inputs, plan, &self.store, start)
     }
 
     /// Use an issued import snapshot when the manifest requests those exact digests.
@@ -494,9 +571,26 @@ impl Session {
         self.check_scope(&imports.plan, &imports.store_root)?;
         let result = imports.warm(self.ready_lane(threads_per_module)?);
         if result.is_err() {
-            self.lane.take();
+            self.lane.exclusive().take();
         }
         result
+    }
+
+    /// Open an independently identified import snapshot from storage kept immutable by
+    /// the caller. Verify transferred bytes once before admitting the read-only directory.
+    pub fn open_readonly_imports(
+        &self,
+        directory: &Path,
+        expected: &str,
+    ) -> Result<crate::PinnedImports> {
+        crate::PinnedImports::open_archive(
+            directory,
+            expected,
+            &self.store,
+            &self.sysroot,
+            &self.program,
+            &self.baseline,
+        )
     }
 
     fn verify_using<'s>(
@@ -538,12 +632,13 @@ impl Session {
     fn rotate_lane(&mut self, threads: usize) {
         let over_memory = self.limits.max_resident_bytes.is_some_and(|limit| {
             self.lane
+                .exclusive()
                 .as_ref()
                 .and_then(Worker::resident_bytes)
                 .is_some_and(|bytes| bytes >= limit)
         });
         if self.uses >= self.limits.max_requests || over_memory || self.lane_threads != threads {
-            self.lane.take();
+            self.lane.exclusive().take();
             self.uses = 0;
         }
         self.lane_threads = threads;
@@ -551,15 +646,18 @@ impl Session {
 
     fn ready_lane(&mut self, threads: usize) -> Result<&mut Worker> {
         self.rotate_lane(threads);
-        if self.lane.is_none() {
-            self.lane = Some(Worker::start(
+        if self.lane.exclusive().is_none() {
+            *self.lane.exclusive() = Some(Worker::start(
                 &self.program,
                 &self.sysroot,
                 &self.baseline,
                 threads,
             )?);
         }
-        self.lane.as_mut().context("missing resident worker")
+        self.lane
+            .exclusive()
+            .as_mut()
+            .context("missing resident worker")
     }
 
     fn retain(
@@ -587,7 +685,7 @@ impl Session {
             match pin.target(input, worker) {
                 Ok(result) => result.map(|(plan, done)| (plan, done, pin.objects().to_owned())),
                 Err(e) => {
-                    self.lane.take();
+                    self.lane.exclusive().take();
                     return Err(e);
                 }
             }
@@ -644,11 +742,11 @@ impl Session {
                 deps,
                 retain: true,
             };
-            let result = crate::check_one(req, &plan, &self.store, &mut self.lane, job);
+            let result = crate::check_one(req, &plan, &self.store, self.lane.exclusive(), job);
             let mut result = match result {
                 Ok(v) => v,
                 Err(e) => {
-                    self.lane.take();
+                    self.lane.exclusive().take();
                     return Err(e);
                 }
             };
@@ -872,6 +970,7 @@ impl VerifiedTheorem<'_, '_> {
         let session = &mut module.session;
         let lane = session
             .lane
+            .exclusive()
             .as_mut()
             .context("verification worker is no longer available")?;
         let response = lane
@@ -906,7 +1005,7 @@ impl VerifiedTheorem<'_, '_> {
                 }
             });
         if response.is_err() {
-            session.lane.take();
+            session.lane.exclusive().take();
         }
         Ok(TheoremInspection {
             inspector,
@@ -949,7 +1048,7 @@ impl VerifiedTheorem<'_, '_> {
         };
         report.stage = if goal.is_some() { "match" } else { "inspect" }.into();
         if let Err(e) = self.query(goal, policy_input, &mut report) {
-            self.module.session.lane.take();
+            self.module.session.lane.exclusive().take();
             report.outcome = Outcome::Incomplete;
             report.code = "query_error".into();
             report.reason = Some(format!("{e:#}"));
@@ -1004,6 +1103,7 @@ impl VerifiedTheorem<'_, '_> {
                 &s.aux,
                 &s.foundation,
                 s.lane
+                    .exclusive()
                     .as_ref()
                     .and_then(|w| w.retained_external.as_deref())
                     .unwrap_or(&target.external),
@@ -1025,6 +1125,7 @@ impl VerifiedTheorem<'_, '_> {
         }});
         let lane = s
             .lane
+            .exclusive()
             .as_mut()
             .context("verification worker is no longer available")?;
         let reply = lane.request(&request)?;
@@ -1032,7 +1133,7 @@ impl VerifiedTheorem<'_, '_> {
             "verified" => Outcome::Verified,
             "rejected" => Outcome::Rejected,
             "incomplete" => {
-                s.lane.take();
+                s.lane.exclusive().take();
                 Outcome::Incomplete
             }
             other => anyhow::bail!("invalid query response {other}"),

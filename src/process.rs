@@ -65,6 +65,8 @@ pub(crate) struct Capabilities {
     goal_policy: bool,
     #[serde(default, rename = "pinnedImports")]
     pub pinned: u32,
+    #[serde(default, rename = "foundationGoals")]
+    pub foundation_goals: u32,
 }
 
 pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilities)> {

@@ -18,6 +18,17 @@ private def unusedName (env : Kernel.Environment) (stem : Name) : Name := Id.run
   while (env.find? name).isSome do name := name.appendAfter "'"
   return name
 
+/-- Some Lean runtime errors only cross the IO boundary as text. -/
+def resourceDiagnostic (text : String) : Bool :=
+  (text.toLower.splitOn "\n").any fun line =>
+    ["out of memory", "stack overflow", "(deterministic) timeout", "maximum number of heartbeats",
+     "maximum recursion depth", "interrupted"].any fun (marker : String) =>
+      line.trimAsciiStart.toString.startsWith marker
+
+private def isResourceMessage (msg : MessageData) : BaseIO Bool := do
+  if msg.hasTag (fun t => t == `runtime.maxHeartbeats || t == `runtime.maxRecDepth) then return true
+  return resourceDiagnostic (← msg.toString)
+
 /-- A standalone term has no enclosing `universe` command. Generalize identifiers in Lean's
     universe syntax without introducing implicit term variables from misspelled declarations. -/
 private partial def universeNames (stx : Syntax) (inLevel := false) (names : Array Ident := #[]) : Array Ident := Id.run do
@@ -54,9 +65,17 @@ unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
   let result ← EIO.toIO' <| (cmd ctx).run (Elab.Command.mkState env {} opts)
   let (_, st) ← match result with
     | .ok v => pure v
-    | .error e => throw <| IO.userError (← e.toMessageData.toString)
+    | .error e =>
+      let msg ← e.toMessageData.toString
+      if e.isRuntime || e.isInterrupt then throw <| IO.Error.resourceExhausted none 0 msg
+      if e matches .internal .. then throw <| IO.Error.otherError 0 msg
+      throw <| IO.userError msg
   if st.messages.hasErrors then
-    throw <| IO.userError (String.intercalate "\n" (← st.messages.toList.mapM (·.toString)))
+    let messages := st.messages.toList
+    let detail := String.intercalate "\n" (← messages.mapM (·.toString))
+    if ← messages.anyM (fun m => if m.severity == .error then isResourceMessage m.data else pure false) then
+      throw <| IO.Error.resourceExhausted none 0 detail
+    throw <| IO.userError detail
   let some (.axiomInfo declaration) := st.env.toKernelEnv.find? name
     | throw <| IO.userError "goal did not elaborate to a proposition"
   -- Elaborators can introduce auxiliary declarations. A portable goal must type-check
@@ -72,7 +91,12 @@ unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
       let some i := env.getModuleIdxFor? n | throw <| IO.userError s!"goal reference outside the foundation: {n}"
       return (n, env.header.moduleNames[i.toNat]!)
     return ⟨declaration.levelParams, proposition, refs, axs⟩
-  | .error e => throw <| IO.userError (← (e.toMessageData {}).toString)
+  | .error e =>
+    let msg ← (e.toMessageData {}).toString
+    match e with
+    | .deterministicTimeout | .excessiveMemory | .deepRecursion | .interrupted =>
+      throw <| IO.Error.resourceExhausted none 0 msg
+    | _ => throw <| IO.userError msg
 
 def matchesGoal (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :
     Except Kernel.Exception Bool := do
@@ -128,14 +152,25 @@ structure GoalRequest where
   output : FilePath
   deriving FromJson
 
+structure FoundationGoal where
+  text : String
+  output : FilePath
+  deriving FromJson
+
+unsafe def goalEnvironment (foundation : Array String) : IO Environment := do
+  let roots := if foundation.isEmpty then #["Init"] else foundation
+  importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
+
+unsafe def saveGoal (env : Environment) (r : FoundationGoal) : IO Unit := do
+  let goal ← prepareGoal env r.text
+  discard <| CompactedRegion.save r.output `Leck.goal goal #[] none
+
 unsafe def writeGoal (r : GoalRequest) : IO Unit := do
   searchPathRef.set (libDir r.sysroot :: r.basePath.toList)
   enableInitializersExecution
-  let roots := if r.foundation.isEmpty then #["Init"] else r.foundation
   let env ← match r.context with
     | some ctx => importContext ctx true
-    | none => importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
-  let goal ← prepareGoal env r.text
-  discard <| CompactedRegion.save r.output `Leck.goal goal #[] none
+    | none => goalEnvironment r.foundation
+  saveGoal env ⟨r.text, r.output⟩
 
 end Leck

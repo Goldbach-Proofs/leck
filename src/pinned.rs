@@ -1,4 +1,5 @@
 //! A controller can bind a resident session to verifier-owned copies of a prepared import DAG.
+mod archive;
 use crate::model::{Binding, Outcome, PreparedModules, Report, State, VerifyRequest};
 use crate::prepare::{Import, Plan, compose_node, declared_bindings, elapsed};
 use crate::process::{Dependency, Worker};
@@ -11,7 +12,6 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
-use tempfile::TempDir;
 
 pub(crate) fn incomplete(error: anyhow::Error) -> Box<Report> {
     Box::new(Report::incomplete(format!("{error:#}")))
@@ -25,7 +25,7 @@ pub struct PinnedImports {
     by_name: BTreeMap<String, usize>,
     digests: Vec<Vec<String>>,
     records: Vec<Record>,
-    certificates: TempDir,
+    certificates: PathBuf,
     report: Report,
 }
 
@@ -35,7 +35,7 @@ impl PinnedImports {
     }
 
     pub(crate) fn objects(&self) -> &Path {
-        self.certificates.path()
+        &self.certificates
     }
 
     pub(crate) fn warm(&self, worker: &mut Worker) -> Result<usize> {
@@ -100,13 +100,19 @@ impl PinnedImports {
         start: Instant,
     ) -> Result<Self> {
         let declarations = declared_bindings(&inputs.modules)?;
-        let certificates = tempfile::tempdir()?;
+        let certificates = plan
+            ._snapshots
+            .as_ref()
+            .context("missing private inputs")?
+            .path()
+            .join("certificates");
+        fs::create_dir(&certificates)?;
         let mut by_name = BTreeMap::new();
         let mut digests = Vec::new();
         let mut records = Vec::new();
         for (index, (node, (_, record))) in plan.nodes.iter().zip(done).enumerate() {
             let record = record.context("missing import verification record")?;
-            let dest = certificates.path().join(&record.object);
+            let dest = certificates.join(&record.object);
             if !dest.exists() {
                 let digest = copy_digest(&store.object(&record.object), File::create(&dest)?)?;
                 ensure!(
@@ -240,7 +246,7 @@ impl PinnedImports {
                 queries: self.plan.queries,
                 pinned: self.plan.pinned,
                 build_ms: 0,
-                _snapshots: scratch,
+                _snapshots: Some(scratch),
             },
             done,
         )))

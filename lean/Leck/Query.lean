@@ -13,6 +13,9 @@ structure VerifiedModule where
   owners : NameMap Name
   /-- The host-selected authority before adding any submission dependencies. -/
   foundation : Environment
+  /-- Borrow the issuer's immutable foundation with syntax extensions. The worker owns its
+      regions. Each elaboration starts in a fresh command state. -/
+  goalEnvironment : IO Environment := throw (IO.userError "goal environment unavailable")
   /-- A flat import union in which every occurrence of a declaration has identical content. -/
   uniformImports : Bool
 

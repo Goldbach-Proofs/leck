@@ -65,6 +65,9 @@ def suite(tmp):
     policy = lab / "policy.json"
     assertion.write_text("True")
     policy.write_text('{"allow":[]}')
+    issuer = match("Lab.assumed", assertion, "--policy-input", policy,
+                   env=dict(env, LECK_TEST_POLICY=str(ROOT / "tests/fixtures/IssuerPolicy.lean")))
+    assert issuer["matches_goal"] and issuer["goal_policy"] == {"id": "test.issuer/v1", "state": "passed"}
     rejected = match("Lab.assumed", assertion, "--policy-input", policy, env=env, status=1)
     assert rejected["module_outcome"] == "verified" and rejected["matches_goal"] and "policy" not in rejected
     assert rejected["goal_policy"] == {"id": "example.axiom-allowlist/v1", "state": "rejected"}

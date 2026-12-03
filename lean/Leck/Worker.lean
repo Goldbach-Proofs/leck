@@ -31,6 +31,7 @@ structure WorkerState where
   roots : Array String := #[]
   basis : Environment
   foundation : Environment
+  goalEnvironment : IO Environment
   pinned : NameSet
   prefixEnvs : Array CheckedPrefix := #[]
   loaded : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion) := {}
@@ -42,16 +43,12 @@ private def response (state : String) (fields : List (String × Json)) : Json :=
 private def err (state message : String) : Json :=
   response state [("reason", toJson message)]
 
-private def replayError (e : IO.Error) : Json :=
+private def workerError (e : IO.Error) (semantic : String := "rejected") : Json :=
   match e with
   | .userError message =>
-    let text := message.toLower
-    let resource := (text.splitOn "\n").any fun line =>
-      ["out of memory", "stack overflow", "maximum number of heartbeats", "interrupted"].any
-        (fun (marker : String) => line.trimAsciiStart.toString.startsWith marker)
-    if resource then
+    if resourceDiagnostic message then
       err "incomplete" message
-    else err "rejected" message
+    else err semantic message
   | _ => err "incomplete" e.toString
 
 private structure ImportEnvironment where
@@ -120,7 +117,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
   if req.parts.size > 1 || conflict.isSome then
     try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome onReplay
-    catch e => return replayError e
+    catch e => return workerError e
     let imported := req.deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
     owners := owners.foldl (init := {}) fun table n original =>
       if (env.find? n).isNone then table else
@@ -131,15 +128,15 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     pure ⟨← restore env delta, delta, #[]⟩
   else do
     onReplay
-    try replay env data.constants req.threads catch e => return replayError e
+    try replay env data.constants req.threads catch e => return workerError e
   try validateExports req.parts checked.env
-  catch e => return replayError e
+  catch e => return workerError e
   let mut verdict := Json.null
   if req.target then
     for c in checked.delta do owners := owners.insert c.name req.name.toName
     let verified : VerifiedModule := {
       name := req.name.toName, env := checked.env, input := data
-      dependencies := req.deps, owners, foundation := st.foundation
+      dependencies := req.deps, owners, foundation := st.foundation, goalEnvironment := st.goalEnvironment
       uniformImports := prepared.uniform && req.parts.size == 1 && conflict.isNone }
     let evaluated ← policy verified
     match evaluated with
@@ -183,6 +180,18 @@ private def classifyImports (config : WorkerConfig) (pinned : NameSet) (req : Im
   finally
     searchPathRef.set oldPath
 
+private unsafe def issuerEnvironment (config : WorkerConfig) (slot : IO.Ref (Option Environment)) :
+    IO Environment := do
+  if let some env ← slot.get then return env
+  let original ← searchPathRef.get
+  try
+    searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
+    enableInitializersExecution
+    let env ← goalEnvironment config.foundation
+    slot.set (some env)
+    return env
+  finally searchPathRef.set original
+
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
 unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
     (onGoal : Option GoalPolicy := none) (inspector : Option TheoremInspector := none) : IO Unit := do
@@ -190,14 +199,29 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let config : WorkerConfig ← decode (← input.getLine)
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
-  let state ← IO.mkRef {basis, pinned, foundation := basis : WorkerState}
+  let goalEnv := issuerEnvironment config (← IO.mkRef none)
+  let state ← IO.mkRef {basis, pinned, foundation := basis, goalEnvironment := goalEnv : WorkerState}
   writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat
     let line ← input.getLine
     if line.isEmpty then break
     try
       let message ← IO.ofExcept (Json.parse line)
-      if let .ok request := message.getObjVal? "inspectWith" then
+      if let .ok request := message.getObjVal? "foundationGoal" then
+        let goal : FoundationGoal ← IO.ofExcept (fromJson? request)
+        let originalPath ← searchPathRef.get
+        try
+          searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
+          let env ← goalEnv
+          let parsed : Except IO.Error Goal ←
+            try pure (.ok (← prepareGoal env goal.text)) catch e => pure (.error e)
+          match parsed with
+          | .error e => writeReply (workerError e "goalError")
+          | .ok value =>
+            discard <| CompactedRegion.save goal.output `Leck.goal value #[] none
+            writeReply (response "issued" [])
+        finally searchPathRef.set originalPath
+      else if let .ok request := message.getObjVal? "inspectWith" then
         let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
         try writeReply (← inspectTheoremWith v (← IO.ofExcept (fromJson? request)) regions inspector)
