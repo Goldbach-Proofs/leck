@@ -41,11 +41,24 @@ struct FrozenGoal {
 #[derive(Debug, Clone)]
 pub struct Goal {
     source: GoalSource,
-    pub key: String,
+    key: String,
     object: String,
-    pub cache_hit: bool,
+    cache_hit: bool,
 }
 impl Goal {
+    /// Content identity of this frozen proposition under its issuing context.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn source(&self) -> &GoalSource {
+        &self.source
+    }
+
+    pub fn cache_hit(&self) -> bool {
+        self.cache_hit
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         let dir = path
             .parent()

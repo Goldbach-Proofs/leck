@@ -217,8 +217,8 @@ fn run(args: Args) -> Result<u8> {
     };
     println!(
         "{}",
-        json!({"setup_ms":start.elapsed().as_millis(),"goal":goal.as_ref().map(|g| &g.key),
-        "goal_cache_hit":goal.as_ref().map(|g| g.cache_hit),"issued_imports":pin.as_ref().map_or(0,|p|p.report().modules.len()),
+        json!({"setup_ms":start.elapsed().as_millis(),"goal":goal.as_ref().map(Goal::key),
+        "goal_cache_hit":goal.as_ref().map(Goal::cache_hit),"issued_imports":pin.as_ref().map_or(0,|p|p.report().modules.len()),
         "warmed_prefix":warmed,"warm_ms":warm_start.elapsed().as_millis()})
     );
     let mut status = 0;

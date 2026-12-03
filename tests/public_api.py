@@ -128,6 +128,11 @@ def suite(tmp):
     disjoint = json.loads(command([*argv, "+Scope.Left"], shadow, status=2))
     assert disjoint["module_outcome"] == "verified" and disjoint["code"] == "context_mismatch"
     assert json.loads(command([*argv, "+Scope.Right"], shadow))["matches_goal"]
+    (src / "Spec.lean").write_text("import Scope.Left\ndef indirectCriterion : Prop := simultaneous = simultaneous\n")
+    (src / "Join.lean").write_text("import Scope.Spec\nimport Scope.Right\ntheorem witness : indirectCriterion := rfl\n")
+    shadow_goal.write_text("indirectCriterion")
+    indirect = json.loads(command([*argv, "+Scope.Spec"], shadow, status=2))
+    assert indirect["code"] == "context_mismatch" and "simultaneous" in indirect["reason"]
     print("public specification, independent verdicts, request isolation and batch exit codes passed", flush=True)
 
 

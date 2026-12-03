@@ -132,8 +132,8 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   let expected : Goal ← mapObject regions path
   let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields
   if let some ctx := req.context then
-    if let some n ← checkGoalContext ctx expected v.env then
-      return result "incomplete" "context_mismatch" (("reason", toJson s!"different or hidden specification declaration: {n}") :: fields)
+    if let some reason ← checkGoalContext ctx expected v.env then
+      return result "incomplete" "context_mismatch" (("reason", toJson reason) :: fields)
   let witnessStart ← IO.monoMsNow
   mark "checking kernel witness"
   let yes ← match matchesGoal v.env thm expected with

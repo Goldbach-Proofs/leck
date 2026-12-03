@@ -110,9 +110,13 @@ private partial def firstDifference (spec actual : Kernel.Environment) (todo : L
   if actual.find? n != some original then return some n
   return firstDifference spec actual (original.getUsedConstantsAsSet.toList ++ rest) (seen.insert n)
 
-unsafe def checkGoalContext (ctx : GoalContext) (goal : Goal) (actual : Kernel.Environment) : IO (Option Name) := do
+unsafe def checkGoalContext (ctx : GoalContext) (goal : Goal) (actual : Kernel.Environment) : IO (Option String) := do
   let spec ← importContext ctx false
-  try return firstDifference spec.toKernelEnv actual (goal.references.map (·.1)).toList
+  try
+    -- The mismatching name can come from a transitive declaration mapped in spec's regions.
+    -- Render the complete diagnostic while that environment is still alive.
+    return (firstDifference spec.toKernelEnv actual (goal.references.map (·.1)).toList).map
+      fun n => s!"different or hidden specification declaration: {n}"
   finally spec.freeRegions
 
 structure GoalRequest where

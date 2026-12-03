@@ -16,7 +16,7 @@ A theorem of `¬ P` matches a file containing `¬ P`. A theorem of `A → B → 
 
 ## Rust and Lean callers
 
-For a one-shot caller, `verify`, `query_theorem` and `Session::open(&request)` still work. New services can select an authority through `Session::new(SessionConfig::new(project, store))` and issue a goal before they receive compiled inputs. In Rust, `TheoremReport::outcome`, `reason`, `timings_ms` and `exit_code()` describe the whole operation. `TheoremReport::verification` retains the underlying module report.
+For a one-shot caller, `verify`, `query_theorem` and `Session::open(&request)` still work. New services can select an authority through `Session::new(SessionConfig::new(project, store))` and issue a goal before they receive compiled inputs. In Rust, `TheoremReport::outcome`, `reason`, `timings_ms` and `exit_code()` describe the whole operation. The `verification` field retains the underlying module report. Read an issued goal through `goal.key()`, `goal.source()` and `goal.cache_hit()`. Its identity and issuance metadata are immutable.
 
 A Lean `GoalPolicy` now supplies a stable `id` and a `check` callback returning `Except String Json`. Return a rejection reason or a receipt after the witness has succeeded. Per-request input arrives as JSON. A custom module worker supplies its identity with `modulePolicyId`. Configure the corresponding trusted worker on both the session and requests. [Embedding guide and compilable examples](integration.md)
 

@@ -56,7 +56,7 @@ fn portable_goal_requires_the_issued_specification() -> Result<()> {
     goal.save(&receipt)?;
     let mut reader = Session::new(leck::SessionConfig::new(project, &store))?;
     let restored = reader.load_goal(&receipt)?;
-    assert_eq!(restored.key, goal.key);
+    assert_eq!(restored.key(), goal.key());
     assert_eq!(
         reader
             .verify_module(&candidate)
@@ -117,7 +117,7 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
     assert_eq!(theorem.check(&wrong).matches_goal, Some(false));
     drop(first);
     let reloaded = session.load_goal(&file)?;
-    assert_eq!(goal.key, reloaded.key);
+    assert_eq!(goal.key(), reloaded.key());
     let mut second = session.verify_module(&requests[1]).expect("second module");
     let judged = second.theorem("Submission.answer").check(&reloaded);
     assert_eq!(judged.verification.outcome, Outcome::Verified);
@@ -132,8 +132,8 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
         },
     )?;
     let rebuilt = other.load_goal(&file)?;
-    assert_eq!(rebuilt.key, goal.key);
-    assert_eq!(other.prepare_goal_fresh("True")?.key, goal.key);
+    assert_eq!(rebuilt.key(), goal.key());
+    assert_eq!(other.prepare_goal_fresh("True")?.key(), goal.key());
     assert!(
         other
             .verify_module(&client)
