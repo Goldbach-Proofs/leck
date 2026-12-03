@@ -11,7 +11,7 @@ unsafe def workerMain (args : List String) (policy : Option Policy := none)
     match args with
     | ["version"] => IO.println Lean.githash
     | ["capabilities"] => IO.println <| (Json.mkObj [
-        ("protocol", toJson 1), ("theoremQueries", toJson 1), ("githash", toJson Lean.githash),
+        ("protocol", toJson 1), ("theoremQueries", toJson 1), ("pinnedImports", toJson 1), ("githash", toJson Lean.githash),
         ("policy", toJson policy.isSome), ("goalPolicy", toJson onGoal.isSome)]).compress
     | "workspace" :: rest => IO.println (← workspace rest.head?).compress
     | ["inspect"] =>

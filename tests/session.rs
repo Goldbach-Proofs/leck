@@ -229,6 +229,8 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
     let wrong = session.prepare_goal("False")?;
     let pin = session.pin_imports(&roots).unwrap();
     assert_eq!(pin.report().modules.len(), 3);
+    assert_eq!(session.warm_imports(&pin, 1)?, 3);
+    assert!(session.warm_imports(&pin, 0).is_err());
     for (req, name, count) in [(&used, "Lib.answer", 2), (&both, "Lib.both", 3)] {
         let original = session
             .verify_module(req)
@@ -404,6 +406,8 @@ fn pinned_views_preserve_split_visibility_and_ordered_proof_bindings() -> Result
     let mut session = Session::open(&roots)?;
     let pin = session.pin_imports(&roots).unwrap();
     let goal = session.prepare_goal("True")?;
+    // A conflicting or split import prefix still uses the target's own visibility and order.
+    assert!(session.warm_imports(&pin, 1)? <= 3);
     for (name, theorem, axioms) in [
         (
             "Choice.Forward",

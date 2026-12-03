@@ -48,7 +48,18 @@ fn checked(result: std::process::Output) -> Result<Vec<u8>> {
 
 pub(crate) const LEAN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 
-pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool, bool)> {
+#[derive(Deserialize)]
+pub(crate) struct Capabilities {
+    protocol: u32,
+    githash: String,
+    pub policy: bool,
+    #[serde(default, rename = "theoremQueries")]
+    pub queries: u32,
+    #[serde(default, rename = "pinnedImports")]
+    pub pinned: u32,
+}
+
+pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilities)> {
     let path = if let Some(p) = explicit {
         p.to_owned()
     } else if let Some(p) = std::env::var_os("LECK_WORKER") {
@@ -60,21 +71,13 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool, boo
     let path = path
         .canonicalize()
         .with_context(|| format!("cannot locate trusted worker {}", path.display()))?;
-    #[derive(Deserialize)]
-    struct Capabilities {
-        protocol: u32,
-        githash: String,
-        policy: bool,
-        #[serde(default, rename = "theoremQueries")]
-        queries: u32,
-    }
     let actual: Capabilities =
         serde_json::from_slice(&output(Command::new(&path).arg("capabilities"), None)?)?;
     ensure!(
         actual.protocol == 1 && actual.githash == LEAN_COMMIT,
         "worker protocol or toolchain does not match Leck"
     );
-    Ok((path, actual.policy, actual.queries == 1))
+    Ok((path, actual))
 }
 
 #[derive(Deserialize)]

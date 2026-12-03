@@ -1,14 +1,34 @@
 //! Run a series of prepared submissions against one previously issued proposition.
-//! judge [--pin-imports IMPORTS.json] STORE GOAL.txt MANIFEST THEOREM [MANIFEST THEOREM ...]
 use anyhow::{Context, Result, ensure};
-use leck::{Inputs, PreparedModules, Session, TargetReplay, VerifyRequest};
+use clap::Parser;
+use leck::{Inputs, PreparedModules, Session, SessionLimits, TargetReplay, VerifyRequest};
 use serde_json::json;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-fn request(manifest: &str, store: &Path) -> Result<VerifyRequest> {
+#[derive(Parser)]
+#[command(about = "Judge a series of compiled submissions against one proposition")]
+struct Args {
+    /// Freeze the verified dependencies before accepting the first submission.
+    #[arg(long, value_name = "IMPORTS.json", conflicts_with = "warm_imports")]
+    pin_imports: Option<PathBuf>,
+    /// Also restore the dependency prefix in the first kernel worker during setup.
+    #[arg(long, value_name = "IMPORTS.json")]
+    warm_imports: Option<PathBuf>,
+    /// Rotate the kernel worker after this many submissions (library default: 16).
+    #[arg(long)]
+    max_requests: Option<NonZeroUsize>,
+    store: PathBuf,
+    goal: PathBuf,
+    /// Pairs of prepared manifests and theorem names, in submission order.
+    #[arg(required = true, num_args = 2.., value_name = "MANIFEST THEOREM")]
+    submissions: Vec<String>,
+}
+
+fn request(manifest: &Path, store: &Path) -> Result<VerifyRequest> {
     Ok(VerifyRequest {
-        inputs: Inputs::PreparedModules(PreparedModules::read(Path::new(manifest))?),
+        inputs: Inputs::PreparedModules(PreparedModules::read(manifest)?),
         artifact_dir: store.into(),
         jobs: 1,
         threads_per_module: 1,
@@ -18,21 +38,24 @@ fn request(manifest: &str, store: &Path) -> Result<VerifyRequest> {
     })
 }
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (imports, args) = match args.as_slice() {
-        [flag, manifest, rest @ ..] if flag == "--pin-imports" => (Some(manifest), rest),
-        args => (None, args),
-    };
+    let args = Args::parse();
     ensure!(
-        args.len() >= 4 && args.len().is_multiple_of(2),
-        "usage: judge [--pin-imports IMPORTS.json] STORE GOAL.txt MANIFEST THEOREM [MANIFEST THEOREM ...]"
+        args.submissions.len().is_multiple_of(2),
+        "each prepared manifest requires a theorem name"
     );
-    let store = PathBuf::from(&args[0]);
     let start = Instant::now();
-    let authority = request(imports.unwrap_or(&args[2]), &store)?;
-    let mut session = Session::open(&authority)?;
+    let imports = args.pin_imports.as_deref().or(args.warm_imports.as_deref());
+    let authority = request(
+        imports.unwrap_or_else(|| Path::new(&args.submissions[0])),
+        &args.store,
+    )?;
+    let mut limits = SessionLimits::default();
+    if let Some(count) = args.max_requests {
+        limits.max_requests = count.get();
+    }
+    let mut session = Session::with_limits(&authority, limits)?;
     let goal = session.prepare_goal(
-        &std::fs::read_to_string(&args[1]).context("reading the expected proposition")?,
+        &std::fs::read_to_string(&args.goal).context("reading the expected proposition")?,
     )?;
     let imports = if imports.is_some() {
         Some(
@@ -43,14 +66,23 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let (warmed_prefix, warm_ms) =
+        if let Some(pin) = imports.as_ref().filter(|_| args.warm_imports.is_some()) {
+            let warm_start = Instant::now();
+            let count = session.warm_imports(pin, authority.threads_per_module)?;
+            (count, warm_start.elapsed().as_millis())
+        } else {
+            (0, 0)
+        };
     println!(
         "{}",
         json!({"setup_ms":start.elapsed().as_millis(), "goal":goal.key,"goal_cache_hit":goal.cache_hit,
-            "issued_imports":imports.as_ref().map_or(0,|p|p.report().modules.len())})
+            "issued_imports":imports.as_ref().map_or(0,|p|p.report().modules.len()),
+            "warmed_prefix":warmed_prefix, "warm_ms":warm_ms})
     );
-    for pair in args[2..].chunks_exact(2) {
+    for pair in args.submissions.chunks_exact(2) {
         let start = Instant::now();
-        let req = request(&pair[0], &store)?;
+        let req = request(Path::new(&pair[0]), &args.store)?;
         let verified = match &imports {
             Some(pin) => session.verify_with_imports(pin, &req),
             None => session.verify_module(&req),

@@ -24,12 +24,13 @@ def signature(report):
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def measure(command, worker, directory, count=10):
+def measure(command, worker, directory, count=10, observe=None):
     times = directory / "time.txt"
     stderr = directory / "stderr.txt"
     output = directory / "reports.jsonl"
     start = previous = time.monotonic_ns()
     intervals = []
+    observations = []
     with output.open("wb") as log, stderr.open("wb") as errors:
         with subprocess.Popen(["/usr/bin/time", "-f", "%e %M", "-o", str(times), *map(str, command)],
                               stdout=subprocess.PIPE, stderr=errors,
@@ -38,14 +39,19 @@ def measure(command, worker, directory, count=10):
                 now = time.monotonic_ns()
                 intervals.append(round((now - previous) / 1e6, 3))
                 previous = now
+                if observe is not None:
+                    observations.append(observe(run.pid))
                 log.write(line)
             if run.wait():
                 raise RuntimeError(f"judge failed; see {stderr}")
     end_ms = round((time.monotonic_ns() - start) / 1e6, 3)
     reports = [json.loads(line) for line in output.read_bytes().splitlines()]
     assert len(reports) == len(intervals) == count + 1
-    return reports, dict(setup_wall_ms=intervals[0], receipt_ms=intervals[1:],
-                         total_wall_ms=end_ms, peak_rss_kib=int(times.read_text().split()[1]))
+    cost = dict(setup_wall_ms=intervals[0], receipt_ms=intervals[1:],
+                total_wall_ms=end_ms, peak_rss_kib=int(times.read_text().split()[1]))
+    if observe is not None:
+        cost["workers"] = observations
+    return reports, cost
 
 
 def main():
@@ -53,6 +59,7 @@ def main():
     for name in ("scratch", "seed", "work", "baseline-judge", "judge", "baseline-worker", "worker"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--pairs", type=int, default=3)
+    parser.add_argument("--warm", action="store_true", help="restore the verified prefix during setup")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
@@ -81,12 +88,15 @@ def main():
             store = directory / "store"
             clone_seed(seed, store)
             command = ([args.baseline_judge.resolve()] if mode == "baseline" else
-                       [args.judge.resolve(), "--pin-imports", pinned])
+                       [args.judge.resolve(), "--warm-imports" if args.warm else "--pin-imports", pinned])
             command.extend([store, scratch / "fixtures/grh.stmt", *submissions])
             worker = args.baseline_worker if mode == "baseline" else args.worker
             rows, cost = measure(command, worker.resolve(), directory)
             if mode == "pinned":
                 assert rows[0]["issued_imports"] == 803
+                if args.warm:
+                    assert rows[0]["warmed_prefix"] == 803
+                    cost["warm_ms"] = rows[0]["warm_ms"]
             details = []
             for i, row in enumerate(rows[1:]):
                 report = row["report"]

@@ -197,8 +197,11 @@ impl Session {
             limits.max_requests > 0 && limits.max_resident_bytes != Some(0),
             "session limits must be positive"
         );
-        let (program, _, queries) = process::worker_path(req.worker.as_deref())?;
-        ensure!(queries, "worker lacks theorem query capability");
+        let (program, capabilities) = process::worker_path(req.worker.as_deref())?;
+        ensure!(
+            capabilities.queries == 1,
+            "worker lacks theorem query capability"
+        );
         let mut prefix = Command::new("lean");
         let baseline = match &req.inputs {
             Inputs::LakeProject { directory, .. } => {
@@ -336,20 +339,25 @@ impl Session {
         req: &VerifyRequest,
     ) -> Result<crate::PinnedImports, Box<Report>> {
         let start = Instant::now();
-        let mut issue = || -> Result<_> {
+        let prepare = || -> Result<_> {
+            let Inputs::PreparedModules(inputs) = &req.inputs else {
+                anyhow::bail!("pinning imports requires a prepared manifest");
+            };
             ensure!(
-                matches!(req.inputs, Inputs::PreparedModules(_)) && req.output.is_none(),
-                "pinning imports requires a prepared manifest without an output record"
+                req.output.is_none(),
+                "pinning imports does not export a single module record"
             );
             let plan = Plan::resolve(req)?;
             self.check_context(req, &plan)?;
-            ensure!(
-                self.ready_lane(req.threads_per_module)?.pinned_imports,
-                "worker lacks pinned imports support"
-            );
-            crate::PinnedImports::issue(req, plan, &self.store, start)
+            ensure!(plan.pinned, "worker lacks pinned imports support");
+            Ok((inputs, plan))
         };
-        issue().map_err(|e| Box::new(Report::incomplete(format!("{e:#}"))))?
+        let (inputs, plan) = prepare().map_err(crate::pinned::incomplete)?;
+        // Cold dependency replay can finish and release its workers before starting the target lane.
+        let pin = crate::PinnedImports::issue(req, inputs, plan, &self.store, start)?;
+        self.ready_lane(req.threads_per_module)
+            .map_err(crate::pinned::incomplete)?;
+        Ok(pin)
     }
 
     /// Use an issued import snapshot when the manifest requests those exact digests.
@@ -361,6 +369,26 @@ impl Session {
         req: &VerifyRequest,
     ) -> Result<VerifiedModule<'s>, Box<Report>> {
         self.verify_using(req, Some(imports))
+    }
+
+    /// Restore the pinned dependency prefix before accepting submissions. The next target
+    /// still selects its actual import view and runs the normal kernel and policy checks.
+    /// Returns the number of contiguous imports the worker could restore.
+    pub fn warm_imports(
+        &mut self,
+        imports: &crate::PinnedImports,
+        threads_per_module: usize,
+    ) -> Result<usize> {
+        ensure!(
+            threads_per_module > 0,
+            "parallelism limits must be positive"
+        );
+        self.check_scope(&imports.plan, &imports.store_root)?;
+        let result = imports.warm(self.ready_lane(threads_per_module)?);
+        if result.is_err() {
+            self.lane.take();
+        }
+        result
     }
 
     fn verify_using<'s>(
@@ -383,13 +411,17 @@ impl Session {
         })
     }
     fn check_context(&self, req: &VerifyRequest, plan: &Plan) -> Result<()> {
+        self.check_scope(plan, &req.artifact_dir.canonicalize()?)
+    }
+
+    fn check_scope(&self, plan: &Plan, store: &Path) -> Result<()> {
         ensure!(
             plan.queries
                 && plan.worker == self.program
                 && plan.sysroot == self.sysroot
                 && foundation_id(&plan.baseline)? == self.foundation
                 && plan.baseline.search_path == self.baseline.search_path
-                && req.artifact_dir.canonicalize()? == self.store.root,
+                && store == self.store.root,
             "request does not match session foundation, store or worker"
         );
         Ok(())

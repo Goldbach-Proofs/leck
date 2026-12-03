@@ -46,6 +46,7 @@ pub(crate) struct Plan {
     pub worker: PathBuf,
     pub policy: bool,
     pub queries: bool,
+    pub pinned: bool,
     pub build_ms: u64,
     pub(crate) _snapshots: TempDir,
 }
@@ -74,7 +75,7 @@ impl Plan {
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
         );
-        let (worker, policy, queries) = process::worker_path(req.worker.as_deref())?;
+        let (worker, capabilities) = process::worker_path(req.worker.as_deref())?;
         let mut build_ms = 0;
         let (mut ws, baseline, bindings, strict) = match &req.inputs {
             Inputs::LakeProject {
@@ -167,19 +168,7 @@ impl Plan {
             req.output.is_none() || ws.targets.len() == 1,
             "-o requires one target"
         );
-        let mut declared = BTreeMap::new();
-        for b in &bindings {
-            ensure!(
-                declared.insert(b.name.clone(), b).is_none(),
-                "duplicate prepared binding {}",
-                b.name
-            );
-            ensure!(
-                !b.sha256.is_empty() && b.sha256.iter().all(|d| valid_digest(d)),
-                "invalid part digests for {}",
-                b.name
-            );
-        }
+        let declared = declared_bindings(&bindings)?;
         let scan = json!({"targets":ws.targets,"searchPath":ws.search_path,"basePath":baseline.search_path,
             "foundation":baseline.modules,"sysroot":ws.sysroot,"bindings":bindings,"strict":strict});
         let raw = process::output(
@@ -202,8 +191,9 @@ impl Plan {
             sysroot: ws.sysroot,
             baseline,
             worker,
-            policy,
-            queries,
+            policy: capabilities.policy,
+            queries: capabilities.queries == 1,
+            pinned: capabilities.pinned == 1,
             build_ms,
             _snapshots: snapshots,
         })
@@ -213,7 +203,7 @@ impl Plan {
 fn make_nodes(
     graph: Vec<Scanned>,
     base: &Baseline,
-    declared: &BTreeMap<String, &Binding>,
+    declared: &BTreeMap<&str, &Binding>,
     scratch: &TempDir,
 ) -> Result<Vec<Node>> {
     let all: BTreeSet<_> = graph.iter().map(|n| n.name.clone()).collect();
@@ -230,7 +220,7 @@ fn make_nodes(
             hashes.push(copy_digest(path, File::create(&dest)?)?);
             parts.push(dest);
         }
-        if let Some(b) = declared.get(&src.name) {
+        if let Some(b) = declared.get(src.name.as_str()) {
             ensure!(
                 hashes == b.sha256,
                 "compiled input digest mismatch for {}",
@@ -255,6 +245,23 @@ fn make_nodes(
         nodes.push(node);
     }
     Ok(nodes)
+}
+
+pub(crate) fn declared_bindings(bindings: &[Binding]) -> Result<BTreeMap<&str, &Binding>> {
+    let mut result = BTreeMap::new();
+    for b in bindings {
+        ensure!(
+            result.insert(b.name.as_str(), b).is_none(),
+            "duplicate prepared binding {}",
+            b.name
+        );
+        ensure!(
+            !b.sha256.is_empty() && b.sha256.iter().all(|d| valid_digest(d)),
+            "invalid part digests for {}",
+            b.name
+        );
+    }
+    Ok(result)
 }
 
 /// Derive the same ordered closure and replay identity for ordinary and pinned inputs.

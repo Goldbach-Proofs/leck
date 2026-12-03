@@ -54,10 +54,20 @@ private def replayError (e : IO.Error) : Json :=
     else err "rejected" message
   | _ => err "incomplete" e.toString
 
-unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
-    (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
-    (onReplay : IO Unit := pure ()) : IO Json := do
-  state.modify fun s => {s with last := none}
+private structure ImportEnvironment where
+  env : Kernel.Environment
+  owners : NameMap Name
+  uniform : Bool
+  conflict : Option String
+
+private structure ImportBatch where
+  external : Array String
+  deps : Array Dependency
+  deriving FromJson
+
+/-- Both warmup and replay use exactly the same prefix identity and conflict rules. -/
+private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref WorkerState)
+    (req : ImportBatch) : IO ImportEnvironment := do
   let st ← state.get
   let roots := (req.external.filter (fun s => !st.pinned.contains s.toName)).qsort (· < ·)
   if roots != st.roots then
@@ -94,6 +104,17 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
       catch e => conflict := some e.toString
     if conflict.isNone then history := history.push ⟨dep, env, owners, uniform⟩
   state.modify fun s => {s with prefixEnvs := history}
+  return ⟨env, owners, uniform, conflict⟩
+
+unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
+    (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
+    (onReplay : IO Unit := pure ()) : IO Json := do
+  state.modify fun s => {s with last := none}
+  let prepared ← restoreImports config state ⟨req.external, req.deps⟩
+  let st ← state.get
+  let mut env := prepared.env
+  let mut owners := prepared.owners
+  let conflict := prepared.conflict
   let data ← readInput req.parts
   unless data.imports == req.imports do
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
@@ -119,7 +140,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     let verified : VerifiedModule := {
       name := req.name.toName, env := checked.env, input := data
       dependencies := req.deps, owners, foundation := st.foundation
-      uniformImports := uniform && req.parts.size == 1 && conflict.isNone }
+      uniformImports := prepared.uniform && req.parts.size == 1 && conflict.isNone }
     let evaluated ← policy verified
     match evaluated with
     | .ok report => verdict := report
@@ -128,7 +149,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
   if req.cached.isNone then
     discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
   return response (if req.cached.isSome then "reused" else "replayed") ([("policy", verdict), ("spans", toJson checked.spans),
-    ("declarations", toJson checked.delta.size)] ++ (if req.retain then [("extraRoots", toJson roots)] else []) ++
+    ("declarations", toJson checked.delta.size)] ++ (if req.retain then [("extraRoots", toJson st.roots)] else []) ++
     (conflict.map (fun msg => [("reason", toJson s!"rechecked import closure: {msg}")])).getD [])
 
 def decode [FromJson α] (line : String) : IO α :=
@@ -183,6 +204,10 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
         finally for region in (← regions.get).reverse do region.free
       else if let .ok request := message.getObjVal? "classifyImports" then
         writeReply (← classifyImports config pinned (← IO.ofExcept (fromJson? request)))
+      else if let .ok request := message.getObjVal? "warmImports" then
+        state.modify fun s => {s with last := none}
+        let _ ← restoreImports config state (← IO.ofExcept (fromJson? request))
+        writeReply (response "warmed" [("prefix", toJson (← state.get).prefixEnvs.size)])
       else
         writeReply (← verifyModule config state (← IO.ofExcept (fromJson? message)) policy
           (writeReply (response "running" [])))

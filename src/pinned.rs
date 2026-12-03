@@ -1,8 +1,8 @@
 //! A controller can bind a resident session to verifier-owned copies of a prepared import DAG.
-use crate::model::{Binding, Inputs, Outcome, PreparedModules, Report, State, VerifyRequest};
-use crate::prepare::{Import, Plan, compose_node, elapsed};
-use crate::process::Worker;
-use crate::store::{Record, Store, copy_digest, valid_digest};
+use crate::model::{Binding, Outcome, PreparedModules, Report, State, VerifyRequest};
+use crate::prepare::{Import, Plan, compose_node, declared_bindings, elapsed};
+use crate::process::{Dependency, Worker};
+use crate::store::{Record, Store, copy_digest};
 use crate::{Completed, dispatch, finish_report, module_report};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 use tempfile::TempDir;
+
+pub(crate) fn incomplete(error: anyhow::Error) -> Box<Report> {
+    Box::new(Report::incomplete(format!("{error:#}")))
+}
 
 /// An immutable set of verified imports. It owns the compiled inputs and independent
 /// copies of their verified certificates until the handle is dropped.
@@ -34,27 +38,68 @@ impl PinnedImports {
         self.certificates.path()
     }
 
+    pub(crate) fn warm(&self, worker: &mut Worker) -> Result<usize> {
+        let mut external = BTreeSet::new();
+        let deps: Vec<_> = self
+            .plan
+            .nodes
+            .iter()
+            .zip(&self.records)
+            .map(|(node, record)| {
+                external.extend(node.external.iter());
+                Dependency {
+                    name: node.name.clone(),
+                    key: node.key.clone(),
+                    parts: node.parts.clone(),
+                    object: self.objects().join(&record.object),
+                }
+            })
+            .collect();
+        let reply = worker.request(&json!({"warmImports":{"deps":deps,"external":external}}))?;
+        ensure!(
+            reply.state == "warmed",
+            "failed to warm verified imports: {}",
+            reply.reason.as_deref().unwrap_or("invalid worker reply")
+        );
+        let prefix = reply
+            .fields
+            .get("prefix")
+            .and_then(serde_json::Value::as_u64)
+            .context("missing warmed prefix length")?;
+        usize::try_from(prefix).context("invalid warmed prefix length")
+    }
+
     pub(crate) fn issue(
         req: &VerifyRequest,
+        inputs: &PreparedModules,
         mut plan: Plan,
         store: &Store,
         start: Instant,
-    ) -> Result<Result<Self, Box<Report>>> {
-        let Inputs::PreparedModules(inputs) = &req.inputs else {
-            anyhow::bail!("pinning imports requires a prepared manifest");
-        };
+    ) -> Result<Self, Box<Report>> {
         let prepared = elapsed(start);
         let verify = Instant::now();
         // These roots are dependencies of future targets. A submission policy must never
         // see an import as a submitted theorem, even when that import is the pinned root.
         let roots = std::mem::take(&mut plan.targets);
-        let done = dispatch(req, &plan, store, plan.nodes.len())?;
+        let done = dispatch(req, &plan, store, plan.nodes.len()).map_err(incomplete)?;
         plan.targets = roots;
-        let mut report = finish_report(req, &plan, done.clone(), start, prepared, verify)?;
+        let report =
+            finish_report(req, &plan, done.clone(), start, prepared, verify).map_err(incomplete)?;
         if report.outcome != Outcome::Verified {
-            return Ok(Err(Box::new(report)));
+            return Err(Box::new(report));
         }
-        let declarations = bindings(inputs)?;
+        Self::snapshot(inputs, plan, store, done, report, start).map_err(incomplete)
+    }
+
+    fn snapshot(
+        inputs: &PreparedModules,
+        plan: Plan,
+        store: &Store,
+        done: Vec<Completed>,
+        mut report: Report,
+        start: Instant,
+    ) -> Result<Self> {
+        let declarations = declared_bindings(&inputs.modules)?;
         let certificates = tempfile::tempdir()?;
         let mut by_name = BTreeMap::new();
         let mut digests = Vec::new();
@@ -81,7 +126,7 @@ impl PinnedImports {
             records.push(record);
         }
         report.timings_ms.total = elapsed(start);
-        Ok(Ok(Self {
+        Ok(Self {
             plan,
             store_root: store.root.clone(),
             by_name,
@@ -89,7 +134,7 @@ impl PinnedImports {
             records,
             certificates,
             report,
-        }))
+        })
     }
 
     /// A changed binding or an import outside this set must go through ordinary resolution.
@@ -99,7 +144,7 @@ impl PinnedImports {
         worker: &mut Worker,
     ) -> Result<Option<(Plan, Vec<Completed>)>> {
         let name = inputs.targets.first().context("missing target")?;
-        let declared = bindings(inputs)?;
+        let declared = declared_bindings(&inputs.modules)?;
         let binding = declared
             .get(name.as_str())
             .context("missing prepared target binding")?;
@@ -192,29 +237,13 @@ impl PinnedImports {
                 worker: self.plan.worker.clone(),
                 policy: self.plan.policy,
                 queries: self.plan.queries,
+                pinned: self.plan.pinned,
                 build_ms: 0,
                 _snapshots: scratch,
             },
             done,
         )))
     }
-}
-
-fn bindings(inputs: &PreparedModules) -> Result<BTreeMap<&str, &Binding>> {
-    let mut result = BTreeMap::new();
-    for b in &inputs.modules {
-        ensure!(
-            result.insert(b.name.as_str(), b).is_none(),
-            "duplicate prepared binding {}",
-            b.name
-        );
-        ensure!(
-            !b.sha256.is_empty() && b.sha256.iter().all(|d| valid_digest(d)),
-            "invalid part digests for {}",
-            b.name
-        );
-    }
-    Ok(result)
 }
 
 fn snapshot_target(binding: &Binding, directory: &Path) -> Result<Vec<PathBuf>> {
