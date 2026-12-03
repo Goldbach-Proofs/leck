@@ -106,6 +106,24 @@ pub struct Span {
     pub count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyState {
+    NotConfigured,
+    NotRun,
+    Passed,
+    Rejected,
+    Incomplete,
+    /// A legacy module worker did not distinguish a kernel refusal from a policy refusal.
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PolicyResult {
+    pub id: Option<String>,
+    pub state: PolicyState,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ModuleReport {
     pub name: String,
@@ -123,6 +141,8 @@ pub struct ModuleReport {
     pub spans: Vec<Span>,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub policy: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_policy: Option<PolicyResult>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -143,13 +163,19 @@ pub struct Report {
     pub reason: Option<String>,
 }
 
-impl Report {
-    pub fn exit_code(&self) -> u8 {
-        match self.outcome {
+impl Outcome {
+    pub fn exit_code(self) -> u8 {
+        match self {
             Outcome::Verified => 0,
             Outcome::Rejected => 1,
             Outcome::Incomplete => 2,
         }
+    }
+}
+
+impl Report {
+    pub fn exit_code(&self) -> u8 {
+        self.outcome.exit_code()
     }
 
     pub fn incomplete(message: impl Into<String>) -> Self {

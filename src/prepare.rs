@@ -27,6 +27,7 @@ struct Scanned {
     imports: Vec<Import>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     pub name: String,
     pub parts: Vec<PathBuf>,
@@ -44,9 +45,11 @@ pub(crate) struct Plan {
     pub baseline: Baseline,
     pub worker: PathBuf,
     pub policy: bool,
+    pub module_policy_id: Option<String>,
     pub queries: bool,
+    pub pinned: bool,
     pub build_ms: u64,
-    _snapshots: TempDir,
+    pub(crate) _snapshots: TempDir,
 }
 
 #[derive(Deserialize)]
@@ -69,11 +72,18 @@ fn lake(dir: &Path, args: &[String]) -> Result<Vec<u8>> {
 
 impl Plan {
     pub fn resolve(req: &VerifyRequest) -> Result<Self> {
+        Self::resolve_with_sysroot(req, None)
+    }
+
+    pub(crate) fn resolve_with_sysroot(
+        req: &VerifyRequest,
+        selected: Option<&Path>,
+    ) -> Result<Self> {
         ensure!(
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
         );
-        let (worker, policy, queries) = process::worker_path(req.worker.as_deref())?;
+        let (worker, capabilities) = process::worker_path(req.worker.as_deref())?;
         let mut build_ms = 0;
         let (mut ws, baseline, bindings, strict) = match &req.inputs {
             Inputs::LakeProject {
@@ -118,14 +128,21 @@ impl Plan {
                 (ws, Baseline::default(), Vec::new(), false)
             }
             Inputs::PreparedModules(input) => {
-                let prefix = process::output(Command::new("lean").arg("--print-prefix"), None)?;
-                let sysroot = PathBuf::from(std::str::from_utf8(&prefix)?.trim());
+                let sysroot = match selected {
+                    Some(root) => root.to_path_buf(),
+                    None => {
+                        let prefix =
+                            process::output(Command::new("lean").arg("--print-prefix"), None)?;
+                        PathBuf::from(std::str::from_utf8(&prefix)?.trim())
+                    }
+                };
+                let compiler = sysroot.join("bin/lean");
                 let ws = Workspace {
                     targets: input.targets.clone(),
                     search_path: Vec::new(),
                     sysroot,
                     githash: String::from_utf8(process::output(
-                        Command::new("lean").arg("--githash"),
+                        Command::new(compiler).arg("--githash"),
                         None,
                     )?)?
                     .trim()
@@ -166,19 +183,7 @@ impl Plan {
             req.output.is_none() || ws.targets.len() == 1,
             "-o requires one target"
         );
-        let mut declared = BTreeMap::new();
-        for b in &bindings {
-            ensure!(
-                declared.insert(b.name.clone(), b).is_none(),
-                "duplicate prepared binding {}",
-                b.name
-            );
-            ensure!(
-                !b.sha256.is_empty() && b.sha256.iter().all(|d| valid_digest(d)),
-                "invalid part digests for {}",
-                b.name
-            );
-        }
+        let declared = declared_bindings(&bindings)?;
         let scan = json!({"targets":ws.targets,"searchPath":ws.search_path,"basePath":baseline.search_path,
             "foundation":baseline.modules,"sysroot":ws.sysroot,"bindings":bindings,"strict":strict});
         let raw = process::output(
@@ -201,8 +206,10 @@ impl Plan {
             sysroot: ws.sysroot,
             baseline,
             worker,
-            policy,
-            queries,
+            policy: capabilities.policy,
+            module_policy_id: capabilities.module_policy_id,
+            queries: capabilities.queries == 2,
+            pinned: capabilities.pinned == 1,
             build_ms,
             _snapshots: snapshots,
         })
@@ -212,7 +219,7 @@ impl Plan {
 fn make_nodes(
     graph: Vec<Scanned>,
     base: &Baseline,
-    declared: &BTreeMap<String, &Binding>,
+    declared: &BTreeMap<&str, &Binding>,
     scratch: &TempDir,
 ) -> Result<Vec<Node>> {
     let all: BTreeSet<_> = graph.iter().map(|n| n.name.clone()).collect();
@@ -229,57 +236,97 @@ fn make_nodes(
             hashes.push(copy_digest(path, File::create(&dest)?)?);
             parts.push(dest);
         }
-        if let Some(b) = declared.get(&src.name) {
+        if let Some(b) = declared.get(src.name.as_str()) {
             ensure!(
                 hashes == b.sha256,
                 "compiled input digest mismatch for {}",
                 src.name
             );
         }
-        let mut direct = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut closure = Vec::new();
-        let mut external = BTreeSet::new();
-        let mut edges = Vec::new();
         for imp in &src.imports {
-            if let Some(&d) = indices.get(&imp.module) {
-                let d: usize = d;
-                direct.push(d);
-                for &ancestor in nodes[d].closure.iter().chain(std::iter::once(&d)) {
-                    if seen.insert(ancestor) {
-                        closure.push(ancestor);
-                    }
-                }
-                external.extend(nodes[d].external.iter().cloned());
-                edges.push((imp, Some(&nodes[d].key)));
-            } else {
-                if all.contains(&imp.module) {
-                    bail!("cycle or out-of-order dependency {}", imp.module);
-                }
-                external.insert(imp.module.clone());
-                edges.push((imp, None));
+            if all.contains(&imp.module) && !indices.contains_key(&imp.module) {
+                bail!("cycle or out-of-order dependency {}", imp.module);
             }
         }
-        let key = hash(&serde_json::to_vec(&(
-            "leck.kernel.v1",
-            LEAN_COMMIT,
-            std::env::consts::ARCH,
-            &base.modules,
-            &base.identity,
-            &src.name,
-            &hashes,
-            &edges,
-        ))?);
-        indices.insert(src.name.clone(), i);
-        nodes.push(Node {
-            name: src.name,
+        let node = compose_node(
+            src.name,
             parts,
-            imports: src.imports,
-            key,
-            direct,
-            closure,
-            external: external.into_iter().collect(),
-        });
+            &hashes,
+            src.imports,
+            base,
+            &nodes,
+            &indices,
+        )?;
+        indices.insert(node.name.clone(), i);
+        nodes.push(node);
     }
     Ok(nodes)
+}
+
+pub(crate) fn declared_bindings(bindings: &[Binding]) -> Result<BTreeMap<&str, &Binding>> {
+    let mut result = BTreeMap::new();
+    for b in bindings {
+        ensure!(
+            result.insert(b.name.as_str(), b).is_none(),
+            "duplicate prepared binding {}",
+            b.name
+        );
+        ensure!(
+            !b.sha256.is_empty() && b.sha256.iter().all(|d| valid_digest(d)),
+            "invalid part digests for {}",
+            b.name
+        );
+    }
+    Ok(result)
+}
+
+/// Derive the same ordered closure and replay identity for ordinary and pinned inputs.
+pub(crate) fn compose_node(
+    name: String,
+    parts: Vec<PathBuf>,
+    hashes: &[String],
+    imports: Vec<Import>,
+    base: &Baseline,
+    nodes: &[Node],
+    indices: &BTreeMap<String, usize>,
+) -> Result<Node> {
+    let mut direct = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut closure = Vec::new();
+    let mut external = BTreeSet::new();
+    let mut edges = Vec::new();
+    for imp in &imports {
+        if let Some(&d) = indices.get(&imp.module) {
+            direct.push(d);
+            for &ancestor in nodes[d].closure.iter().chain(std::iter::once(&d)) {
+                if seen.insert(ancestor) {
+                    closure.push(ancestor);
+                }
+            }
+            external.extend(nodes[d].external.iter().cloned());
+            edges.push((imp, Some(&nodes[d].key)));
+        } else {
+            external.insert(imp.module.clone());
+            edges.push((imp, None));
+        }
+    }
+    let key = hash(&serde_json::to_vec(&(
+        "leck.kernel.v1",
+        LEAN_COMMIT,
+        std::env::consts::ARCH,
+        &base.modules,
+        &base.identity,
+        &name,
+        hashes,
+        &edges,
+    ))?);
+    Ok(Node {
+        name,
+        parts,
+        imports,
+        key,
+        direct,
+        closure,
+        external: external.into_iter().collect(),
+    })
 }

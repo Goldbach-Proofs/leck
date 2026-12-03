@@ -22,6 +22,7 @@
 //! ```
 mod audit_cache;
 mod model;
+mod pinned;
 mod prepare;
 mod process;
 mod query;
@@ -29,6 +30,7 @@ mod store;
 
 use anyhow::{Context, Result, ensure};
 pub use model::*;
+pub use pinned::PinnedImports;
 use prepare::{Plan, elapsed};
 use process::{Dependency, Worker};
 pub use query::*;
@@ -57,6 +59,7 @@ fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleRepo
         finished_us: 0,
         spans: Vec::new(),
         policy: serde_json::Value::Null,
+        module_policy: None,
     }
 }
 
@@ -129,6 +132,26 @@ fn check_one(
     report.replay_count = reply.replay_count;
     report.spans = reply.spans;
     report.policy = reply.policy;
+    if target && plan.policy {
+        let decision = if matches!(state, State::Replayed | State::Reused) {
+            PolicyState::Passed
+        } else if reply
+            .fields
+            .get("modulePolicyRejected")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            PolicyState::Rejected
+        } else if plan.module_policy_id.is_some() {
+            PolicyState::NotRun
+        } else {
+            PolicyState::Unknown
+        };
+        report.module_policy = Some(PolicyResult {
+            id: plan.module_policy_id.clone(),
+            state: decision,
+        });
+    }
     let record = if state == State::Replayed {
         match store.publish(tmp, &node.name, &node.key, direct) {
             Ok(record) => Some(record),

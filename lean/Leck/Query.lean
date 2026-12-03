@@ -16,10 +16,10 @@ structure VerifiedModule where
   /-- A flat import union in which every occurrence of a declaration has identical content. -/
   uniformImports : Bool
 
-/-- A host may derive its requested goal and add a receipt using verified facts.
-    The worker always checks the resulting witness in the retained kernel environment. -/
-abbrev GoalPolicy := VerifiedModule → TheoremVal → Goal → Array Name →
-    IO (Except String (Goal × Json))
+/-- A policy may refuse or annotate a successful witness for the caller's explicit goal. -/
+structure GoalPolicy where
+  id : String
+  check : VerifiedModule → TheoremVal → Goal → Array Name → Json → IO (Except String Json)
 
 structure AuditFiles where
   input : Option FilePath := none
@@ -29,6 +29,8 @@ structure AuditFiles where
 structure TheoremRequest where
   theoremName : String
   goal : Option FilePath := none
+  policyInput : Json := Json.null
+  context : Option GoalContext := none
   importsCache : AuditFiles
   targetCache : AuditFiles
   shared : Array (String × AuditFiles) := #[]
@@ -129,22 +131,24 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   let some path := req.goal | return result "verified" "inspected" fields
   let expected : Goal ← mapObject regions path
   let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields
-  let policyStart ← IO.monoMsNow
-  mark "checking host policy"
-  let (goal, receipt) ← if let some host := policy then do
-    match ← host v thm expected axs with
-    | .ok g => pure g
-    | .error why => return result "rejected" "host_policy" (("reason", toJson why) :: fields)
-  else pure (expected, Json.null)
+  if let some ctx := req.context then
+    if let some reason ← checkGoalContext ctx expected v.env then
+      return result "incomplete" "context_mismatch" (("reason", toJson reason) :: fields)
   let witnessStart ← IO.monoMsNow
   mark "checking kernel witness"
-  let fields := ("policyMs", toJson (witnessStart - policyStart)) :: fields
-  match matchesGoal v.env thm goal with
-  | .ok yes =>
-    return result (if yes then "verified" else "rejected") (if yes then "matched" else "goal_mismatch")
-      ([("matchesGoal", toJson yes), ("policy", if yes then receipt else Json.null),
-        ("witnessMs", toJson ((← IO.monoMsNow) - witnessStart))] ++ fields)
-  | .error e =>
-    return result "incomplete" "kernel_error" (("reason", toJson (← (e.toMessageData {}).toString)) :: fields)
+  let yes ← match matchesGoal v.env thm expected with
+    | .ok yes => pure yes
+    | .error e => return result "incomplete" "kernel_error" (("reason", toJson (← (e.toMessageData {}).toString)) :: fields)
+  let fields := [("matchesGoal", toJson yes), ("witnessMs", toJson ((← IO.monoMsNow) - witnessStart))] ++ fields
+  unless yes do return result "rejected" "goal_mismatch" fields
+  let some host := policy | return result "verified" "matched" fields
+  let policyStart ← IO.monoMsNow
+  mark "checking host policy"
+  let decision ← try host.check v thm expected axs req.policyInput
+    catch e => return result "incomplete" "policy_error" (("reason", toJson e.toString) :: fields)
+  let fields := ("policyMs", toJson ((← IO.monoMsNow) - policyStart)) :: fields
+  match decision with
+  | .ok receipt => return result "verified" "matched" (("policy", receipt) :: fields)
+  | .error why => return result "rejected" "host_policy" (("reason", toJson why) :: fields)
 
 end Leck

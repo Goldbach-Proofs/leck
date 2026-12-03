@@ -163,9 +163,11 @@ def main(tmp):
                LECK_DEFAULT_WORKER=str(WORKER), EXAMPLE_THEOREM="Diamond.independent", EXAMPLE_GOAL="True")
     accepted = run(project, store, "+" + INDEPENDENT, env=env)
     assert row(accepted, INDEPENDENT)["policy"]["goal"] == "True"
+    assert row(accepted, INDEPENDENT)["module_policy"] == {"id":"example.module/v1","state":"passed"}
     env["EXAMPLE_GOAL"] = "False"
     rejected = run(project, store, "+" + INDEPENDENT, env=env, status=1)
     assert "does not prove False" in row(rejected, INDEPENDENT)["reason"]
+    assert row(rejected, INDEPENDENT)["module_policy"] == {"id":"example.module/v1","state":"rejected"}
     print("prepared bindings, kernel rejection and per-request host judgments passed", flush=True)
 
     (project / "Diamond/Broken.lean").write_text("theorem broken : False := by trivial\n")

@@ -1,5 +1,7 @@
 use anyhow::{Result, ensure};
+use leck::{Baseline, Binding, PreparedModules};
 use leck::{Inputs, Outcome, Session, SessionLimits, TargetReplay, VerifyRequest};
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path, process::Command};
 
 fn request(directory: &Path, store: &Path) -> VerifyRequest {
@@ -16,6 +18,67 @@ fn request(directory: &Path, store: &Path) -> VerifyRequest {
         output: None,
         worker: None,
     }
+}
+
+#[test]
+#[ignore = "requires the pinned native worker"]
+fn portable_goal_requires_the_issued_specification() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path();
+    fs::write(
+        project.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        project.join("lakefile.toml"),
+        "name=\"scope\"\n[[lean_lib]]\nname=\"Spec\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    fs::write(
+        project.join("Spec.lean"),
+        "def criterion (n : Nat) : Prop := n = 0\n",
+    )?;
+    fs::write(
+        project.join("Submission.lean"),
+        "import Spec\ntheorem Submission.answer : criterion 0 := rfl\n",
+    )?;
+    let store = project.join("store");
+    let candidate = request(project, &store);
+    let mut spec_request = candidate.clone();
+    if let Inputs::LakeProject { target, .. } = &mut spec_request.inputs {
+        *target = Some("+Spec".into());
+    }
+    let mut issuer = Session::new(leck::SessionConfig::new(project, &store))?;
+    let goal = issuer
+        .verify_module(&spec_request)
+        .expect("verified specification")
+        .prepare_goal_in("Spec", "criterion 0")?;
+    let receipt = project.join("goal.json");
+    goal.save(&receipt)?;
+    let mut reader = Session::new(leck::SessionConfig::new(project, &store))?;
+    let restored = reader.load_goal(&receipt)?;
+    assert_eq!(restored.key(), goal.key());
+    assert_eq!(
+        reader
+            .verify_module(&candidate)
+            .expect("initial target")
+            .theorem("Submission.answer")
+            .check(&restored)
+            .matches_goal,
+        Some(true)
+    );
+    fs::write(
+        project.join("Spec.lean"),
+        "def criterion (n : Nat) : Prop := n + 0 = 0\n",
+    )?;
+    let changed = reader
+        .verify_module(&candidate)
+        .expect("revised target")
+        .theorem("Submission.answer")
+        .check(&restored);
+    assert_eq!(changed.module_outcome, Some(Outcome::Verified));
+    assert_eq!(changed.code, "context_mismatch");
+    assert_eq!(changed.matches_goal, None);
+    Ok(())
 }
 
 #[test]
@@ -54,7 +117,7 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
     assert_eq!(theorem.check(&wrong).matches_goal, Some(false));
     drop(first);
     let reloaded = session.load_goal(&file)?;
-    assert_eq!(goal.key, reloaded.key);
+    assert_eq!(goal.key(), reloaded.key());
     let mut second = session.verify_module(&requests[1]).expect("second module");
     let judged = second.theorem("Submission.answer").check(&reloaded);
     assert_eq!(judged.verification.outcome, Outcome::Verified);
@@ -69,8 +132,8 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
         },
     )?;
     let rebuilt = other.load_goal(&file)?;
-    assert_eq!(rebuilt.key, goal.key);
-    assert_eq!(other.prepare_goal_fresh("True")?.key, goal.key);
+    assert_eq!(rebuilt.key(), goal.key());
+    assert_eq!(other.prepare_goal_fresh("True")?.key(), goal.key());
     assert!(
         other
             .verify_module(&client)
@@ -97,7 +160,7 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
             .verify_module(&client)
             .expect("check before interruption");
         let interrupted = first.theorem("Submission.answer").check(&rebuilt);
-        assert_eq!(interrupted.verification.outcome, Outcome::Incomplete);
+        assert_eq!(interrupted.outcome, Outcome::Incomplete);
         assert!(interrupted.matches_goal.is_none());
         drop(first);
         let mut next = recovering
@@ -114,5 +177,353 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
         .args(["match", "--help"])
         .output()?;
     assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--expect"));
+    Ok(())
+}
+
+fn prepared(root: &Path, targets: &[&str], names: &[&str]) -> Result<VerifyRequest> {
+    let mut modules = Vec::new();
+    for name in names {
+        let path = root
+            .join(".lake/build/lib/lean")
+            .join(name.replace('.', "/"))
+            .with_extension("olean");
+        let mut sha256 = Vec::new();
+        for suffix in ["", ".server", ".private"] {
+            let mut part = path.as_os_str().to_owned();
+            part.push(suffix);
+            if Path::new(&part).is_file() {
+                sha256.push(format!("{:x}", Sha256::digest(fs::read(part)?)));
+            }
+        }
+        modules.push(Binding {
+            name: name.to_string(),
+            path,
+            sha256,
+        });
+    }
+    let mut req = request(root, &root.join("store"));
+    req.inputs = Inputs::PreparedModules(PreparedModules {
+        targets: targets.iter().map(|s| s.to_string()).collect(),
+        modules,
+        baseline: Baseline::default(),
+    });
+    Ok(req)
+}
+
+#[test]
+#[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
+fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"test\"\n[[lean_lib]]\nname=\"Lib\"\nglobs=[\"Lib.+\"]\n",
+    )?;
+    fs::create_dir(root.join("Lib"))?;
+    for (name, text) in [
+        (
+            "Base",
+            "axiom First : True\ntheorem Lib.base : True := First\n",
+        ),
+        ("Side", "def extraValue : Nat := 7\n"),
+        (
+            "Mid",
+            "import Lib.Base\ntheorem Lib.mid : True := Lib.base\n",
+        ),
+        (
+            "Use",
+            "import Lib.Mid\ntheorem Lib.answer : True := Lib.mid\n",
+        ),
+        (
+            "Both",
+            "import Lib.Side\nimport Lib.Mid\ntheorem Lib.both : True := Lib.mid\n",
+        ),
+        ("New", "theorem newLemma : True := True.intro\n"),
+        (
+            "Outside",
+            "import Lib.New\nimport Lib.Mid\ntheorem Lib.outside : True := newLemma\n",
+        ),
+    ] {
+        fs::write(root.join("Lib").join(name).with_extension("lean"), text)?;
+    }
+    let build = || -> Result<()> {
+        let build = Command::new("lake")
+            .args([
+                "build",
+                "+Lib.Use:olean",
+                "+Lib.Both:olean",
+                "+Lib.Outside:olean",
+            ])
+            .current_dir(root)
+            .output()?;
+        ensure!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        Ok(())
+    };
+    build()?;
+    let roots = prepared(
+        root,
+        &["Lib.Mid", "Lib.Side"],
+        &["Lib.Side", "Lib.Base", "Lib.Mid"],
+    )?;
+    let used = prepared(root, &["Lib.Use"], &["Lib.Base", "Lib.Mid", "Lib.Use"])?;
+    let both = prepared(
+        root,
+        &["Lib.Both"],
+        &["Lib.Both", "Lib.Mid", "Lib.Side", "Lib.Base"],
+    )?;
+    let mut session = Session::with_limits(
+        &used,
+        SessionLimits {
+            max_requests: 1,
+            max_resident_bytes: None,
+        },
+    )?;
+    let goal = session.prepare_goal("True")?;
+    let wrong = session.prepare_goal("False")?;
+    let pin = session.pin_imports(&roots).unwrap();
+    assert_eq!(pin.report().modules.len(), 3);
+    assert_eq!(session.warm_imports(&pin, 1)?, 3);
+    assert!(session.warm_imports(&pin, 0).is_err());
+    for (req, name, count) in [(&used, "Lib.answer", 2), (&both, "Lib.both", 3)] {
+        let original = session
+            .verify_module(req)
+            .unwrap()
+            .theorem(name)
+            .check(&goal);
+        let mut module = session.verify_with_imports(&pin, req).unwrap();
+        assert_eq!(module.pinned_imports(), count);
+        let fast = module.theorem(name).check(&goal);
+        assert_eq!(original.axioms, fast.axioms);
+        assert_eq!(original.ty, fast.ty);
+        assert_eq!(fast.matches_goal, Some(true));
+        let keys = |r: &leck::TheoremReport| {
+            r.verification
+                .modules
+                .iter()
+                .map(|m| (m.name.clone(), m.key.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&original), keys(&fast));
+        assert_eq!(
+            fast.verification
+                .modules
+                .iter()
+                .map(|m| m.replay_count)
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(module.theorem(name).check(&wrong).matches_goal, Some(false));
+    }
+    let new = prepared(
+        root,
+        &["Lib.Outside"],
+        &["Lib.Base", "Lib.Mid", "Lib.Outside", "Lib.New"],
+    )?;
+    let mut outside = session.verify_with_imports(&pin, &new).unwrap();
+    assert_eq!(outside.pinned_imports(), 0);
+    assert_eq!(
+        outside.theorem("Lib.outside").check(&goal).axioms,
+        Some(vec![])
+    );
+    drop(outside);
+    // The original files and shared certificates may disappear or be replaced after issuance.
+    // A rotated worker must use the exact verified bytes owned by the handle.
+    let key = pin
+        .report()
+        .modules
+        .iter()
+        .find(|m| m.name == "Lib.Base")
+        .unwrap()
+        .key
+        .as_ref()
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(
+        root.join("store/records").join(format!("{key}.leck")),
+    )?)?;
+    fs::write(
+        root.join("store/objects")
+            .join(record["object"].as_str().unwrap()),
+        b"damaged",
+    )?;
+    fs::remove_file(root.join(".lake/build/lib/lean/Lib/Base.olean"))?;
+    let mut restored = session.verify_with_imports(&pin, &used).unwrap();
+    assert_eq!(restored.pinned_imports(), 2);
+    assert_eq!(
+        restored.theorem("Lib.answer").check(&goal).axioms.unwrap(),
+        ["First"]
+    );
+    drop(restored);
+    let mut shadow = used.clone();
+    if let Inputs::PreparedModules(p) = &mut shadow.inputs {
+        let mut binding = p.modules[0].clone();
+        binding.name = "Init".into();
+        p.modules.push(binding);
+    }
+    assert!(
+        matches!(session.verify_with_imports(&pin,&shadow),Err(r) if r.outcome==Outcome::Incomplete)
+    );
+    let mut wrong_target = used.clone();
+    if let Inputs::PreparedModules(p) = &mut wrong_target.inputs {
+        p.modules
+            .iter_mut()
+            .find(|m| m.name == "Lib.Use")
+            .unwrap()
+            .sha256[0] = "0".repeat(64);
+    }
+    assert!(
+        matches!(session.verify_with_imports(&pin,&wrong_target),Err(r) if r.outcome==Outcome::Incomplete)
+    );
+    let mut other_authority = used.clone();
+    if let Inputs::PreparedModules(p) = &mut other_authority.inputs {
+        p.baseline.identity = Some("a".repeat(64));
+    }
+    assert!(
+        matches!(session.verify_with_imports(&pin,&other_authority),Err(r) if r.outcome==Outcome::Incomplete)
+    );
+    fs::write(
+        root.join("Lib/Base.lean"),
+        "axiom Second : True\ntheorem Lib.base : True := Second\n",
+    )?;
+    build()?;
+    let changed = prepared(root, &["Lib.Use"], &["Lib.Use", "Lib.Mid", "Lib.Base"])?;
+    let mut module = session.verify_with_imports(&pin, &changed).unwrap();
+    assert_eq!(module.pinned_imports(), 0);
+    assert_eq!(
+        module.theorem("Lib.answer").check(&goal).axioms.unwrap(),
+        ["Second"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native Lean module parts and worker"]
+fn pinned_views_preserve_split_visibility_and_ordered_proof_bindings() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"views\"\n[[lean_lib]]\nname=\"Split\"\nglobs=[\"Split.+\"]\n[[lean_lib]]\nname=\"Choice\"\nglobs=[\"Choice.+\"]\n",
+    )?;
+    fs::create_dir(root.join("Split"))?;
+    fs::create_dir(root.join("Choice"))?;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for file in ["Base", "Public", "All"] {
+        let path = Path::new("Split").join(file).with_extension("lean");
+        fs::copy(fixtures.join("split").join(&path), root.join(path))?;
+    }
+    for (name, source) in [
+        ("Left", "theorem sharedTheorem : True := True.intro\n"),
+        (
+            "Right",
+            "axiom Alternative.assumption : True\ntheorem sharedTheorem : True := Alternative.assumption\n",
+        ),
+        (
+            "Forward",
+            "import Choice.Left\nimport Choice.Right\ntheorem forwardResult : True := sharedTheorem\n",
+        ),
+        (
+            "Reverse",
+            "import Choice.Right\nimport Choice.Left\ntheorem reverseResult : True := sharedTheorem\n",
+        ),
+    ] {
+        fs::write(
+            root.join("Choice").join(name).with_extension("lean"),
+            source,
+        )?;
+    }
+    let build = Command::new("lake")
+        .args([
+            "build",
+            "+Split.Public:olean",
+            "+Split.All:olean",
+            "+Choice.Forward:olean",
+            "+Choice.Reverse:olean",
+        ])
+        .current_dir(root)
+        .output()?;
+    ensure!(
+        build.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&build.stderr),
+        String::from_utf8_lossy(&build.stdout)
+    );
+    let roots = prepared(
+        root,
+        &["Split.Base", "Choice.Left", "Choice.Right"],
+        &["Split.Base", "Choice.Right", "Choice.Left"],
+    )?;
+    let mut session = Session::open(&roots)?;
+    let pin = session.pin_imports(&roots).unwrap();
+    let goal = session.prepare_goal("True")?;
+    // A conflicting or split import prefix still uses the target's own visibility and order.
+    assert!(session.warm_imports(&pin, 1)? <= 3);
+    for (name, theorem, axioms) in [
+        (
+            "Choice.Forward",
+            "forwardResult",
+            vec!["Alternative.assumption"],
+        ),
+        ("Choice.Reverse", "reverseResult", vec![]),
+    ] {
+        let req = prepared(root, &[name], &[name, "Choice.Left", "Choice.Right"])?;
+        let mut m = session.verify_with_imports(&pin, &req).unwrap();
+        assert_eq!(m.pinned_imports(), 2);
+        let report = m.theorem(theorem).check(&goal);
+        assert_eq!(report.matches_goal, Some(true));
+        assert_eq!(report.axioms.unwrap(), axioms);
+    }
+    let public = prepared(root, &["Split.Public"], &["Split.Public", "Split.Base"])?;
+    let expected = session
+        .verify_module(&public)
+        .unwrap()
+        .theorem("Split.publicFact")
+        .inspect();
+    let mut module = session.verify_with_imports(&pin, &public).unwrap();
+    assert_eq!(module.pinned_imports(), 1);
+    let actual = module.theorem("Split.publicFact").inspect();
+    assert_eq!(actual.verification.outcome, Outcome::Verified);
+    assert_eq!(actual.axioms, expected.axioms);
+    drop(module);
+    let input = root.join(".lake/build/lib/lean/Split/All.olean");
+    let changed = root.join("ordinary.olean");
+    let edit = Command::new("lean")
+        .arg("--run")
+        .arg(fixtures.join("OrdinaryImport.lean"))
+        .arg(input)
+        .arg(&changed)
+        .current_dir(root)
+        .output()?;
+    ensure!(
+        edit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&edit.stderr)
+    );
+    let mut rejected = prepared(root, &["Split.All"], &["Split.All", "Split.Base"])?;
+    if let Inputs::PreparedModules(p) = &mut rejected.inputs {
+        p.modules[0].path = changed.clone();
+        p.modules[0].sha256.clear();
+        for ext in ["", ".server", ".private"] {
+            let mut part = changed.as_os_str().to_owned();
+            part.push(ext);
+            p.modules[0]
+                .sha256
+                .push(format!("{:x}", Sha256::digest(fs::read(part)?)));
+        }
+    }
+    assert!(
+        matches!(session.verify_with_imports(&pin,&rejected),Err(r) if r.outcome==Outcome::Rejected)
+    );
     Ok(())
 }

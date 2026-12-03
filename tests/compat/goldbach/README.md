@@ -2,7 +2,16 @@
 
 This suite compares Leck with the Goldbach checker from commit `67349d60ea6c30fe82b0d548d275b6add5f7aaed`. It uses a read-only, built project and matching catalogue. The input set includes valid and invalid prove, refute and cut judgments, a parent assembled from child proofs, a full GRH import and the published mixed-import submission `Conjectures.Goldbach.CubicSharedWindowResidueMass`. [Pinned checker](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/67349d60ea6c30fe82b0d548d275b6add5f7aaed/lean/CheckLemma.lean)
 
-The reference executable runs the original checker. The candidate uses `leck match --fresh` for goal elaboration, target replay, the axiom audit and the final kernel witness. Its native policy worker applies the project's namespace restrictions, axiom allowlist, refutation and cut rules, then constructs a receipt. The host admits the immutable definitions root before issuing goals. The original Python manifest builder compares source hashes, definitions, ordered modules and children. The harness also checks the exact axiom set on accepted proofs and the refusal class on negative cases.
+The reference executable runs the original checker. The candidate supplies the **effective proposition** to strict `leck match --fresh`. The fixture records the original catalogue statement, the effective file's digest and Leck's frozen goal ID. A named host callback receives this row's task metadata after a successful kernel witness. The original manifest builder is used to compare the accepted receipts, source hashes, definitions, ordered modules and children. Negative cases compare refusal classes.
+
+| Offline adapter input | Input to Leck | Project-specific judgment |
+| --- | --- | --- |
+| Prove a catalogue statement `P` | `P` | Check the owning declaration, reserved names, origin of imports and allowed axioms. |
+| Refute `P` | `¬ P` | Independently reconstruct the negation from the catalogue statement and confirm it agrees with the checked theorem. |
+| Cut `P` with proposed premises `A` and `B` | `A → B → P` | Reconstruct the children from the compiled theorem using the pinned checker's shape and round-trip rules. Verify them against the original statement before returning the child receipt. |
+| GRH and mixed imports | The effective proposition plus the real import graph | The fixture selects the input bindings. The ordinary Leck kernel and cache handle all import graphs. |
+
+The supplied test cases include a submission's proposed cut premises independently of the reference verdict. Changing an oracle output cannot change the candidate's expected proposition. The reference and candidate each admit the fixed definitions root. This directory is an offline integration test. A production controller, job queue, KProof handling, catalogue updates and publishing belong to the platform repository.
 
 ## Run
 
@@ -27,14 +36,30 @@ To retain a baseline for multiple candidate runs on the same immutable fixtures,
 
 Use `--pair-reference` for alternating wall-clock measurements. The harness runs the original checker in a fresh process before each hot candidate and compares its full output with the saved reference.
 
-The resident-session experiment uses ten different short submissions importing the same full GRH closure. Build `cargo build --release --example judge` and run the following after a successful GRH phase. The harness compiles each candidate, records one JSON report per submission and measures the session's RSS.
+The resident-session fixture uses ten distinct short submissions importing the same full GRH closure. Build `cargo build --release --example judge` and run the following after a successful GRH phase. The harness compiles each candidate, records one JSON report per submission and measures the session's RSS.
+
+The earlier experiment measured the first submission after worker replacement and a published mixed-import proof on the experimental revision. [Resident import measurements](resident-results.md)
 
 ```sh
-python3 tests/compat/goldbach/session_bench.py --scratch "$scratch" --project "$project" \
+python3 tests/compat/goldbach/session_bench.py --pin-imports --scratch "$scratch" --project "$project" \
   --store "$scratch/store" --judge target/release/examples/judge --worker "$scratch/policy-worker"
 ```
 
 On a prepared test image, `--reference-cache` also exercises the original checker's optional `/replay-in` interface. This requires a private copy of compatible reference certificates and the original checker's expected immutable project layout. The reference's fallback status, original judgment, new judgment, elapsed time, peak RSS and dependency replay counts appear in `logs/*.results.json`.
+
+## v0.3.0 results
+
+The release check used the pinned checker and a read-only compiled project. All 11 judgments agreed with the reference. Nine small cases were compared with fresh original-checker runs. For full GRH and mixed imports, the stored original receipts came from fixtures with an identical foundation identity and identical compiled-part digests for all 804 and 806 bound modules, respectively. The final code repeated each judgment with a fresh target and a warm dependency store. [Per-case facts, frozen goals and measurement conditions](results/v0.3.0.json)
+
+| Case | What the final receipt establishes |
+| --- | --- |
+| Proof, refutation and two-premise cut | The kernel matched the effective proposition and the named host policy accepted it. |
+| Wrong proof and wrong refutation | The module verified. The witness comparison returned false and the host goal policy was skipped. |
+| Invalid cut | The supplied implication matched. The host rejected the cut shape and returned the same refusal class as the reference. |
+| Two child proofs and assembled parent | The theorem facts and platform receipts agreed for all three. |
+| Full GRH and mixed imports | Each target was replayed once. All 803 and 805 dependency results were reused. |
+
+A separate release-candidate session pinned the 803 GRH imports once and received ten distinct compiled targets. Setup took 9.27 seconds. The first complete request within the driver took 0.788 seconds and the median of all ten was 570.5 milliseconds. All ten targets were freshly replayed. The external timer measured 15.72 seconds from process start to exit. The operator limited the container to one CPU and 24 GiB of memory. These are warm-dependency measurements on precompiled submissions. They exclude compilation and queue wait time.
 
 ## v0.2.0 results
 

@@ -6,17 +6,23 @@ open Lean
 
 /-- Run a standalone worker. A policy worker always checks each requested target afresh. -/
 unsafe def workerMain (args : List String) (policy : Option Policy := none)
-    (onGoal : Option GoalPolicy := none) : IO UInt32 := do
+    (onGoal : Option GoalPolicy := none) (modulePolicyId : String := "") : IO UInt32 := do
   try
+    if policy.isSome && modulePolicyId.isEmpty || onGoal.any (fun p => p.id.isEmpty) then
+      throw <| IO.userError "a host policy requires a stable identifier"
     match args with
     | ["version"] => IO.println Lean.githash
     | ["capabilities"] => IO.println <| (Json.mkObj [
-        ("protocol", toJson 1), ("theoremQueries", toJson 1), ("githash", toJson Lean.githash),
-        ("policy", toJson policy.isSome), ("goalPolicy", toJson onGoal.isSome)]).compress
+        ("protocol", toJson 1), ("theoremQueries", toJson 2), ("pinnedImports", toJson 1), ("githash", toJson Lean.githash),
+        ("policy", toJson policy.isSome), ("modulePolicyId", toJson (if policy.isSome then some modulePolicyId else none)),
+        ("goalPolicy", toJson onGoal.isSome), ("goalPolicyId", toJson (onGoal.map (·.id)))]).compress
     | "workspace" :: rest => IO.println (← workspace rest.head?).compress
     | ["inspect"] =>
       let req ← decode (← (← IO.getStdin).getLine)
       IO.println (toJson (← inspect req)).compress
+    | ["target-header"] =>
+      let parts ← decode (← (← IO.getStdin).getLine)
+      IO.println (toJson (← readInput parts).imports).compress
     | ["goal"] => writeGoal (← decode (← (← IO.getStdin).getLine))
     | ["serve"] => serve (policy.getD fun _ => pure (.ok Json.null)) onGoal
     | _ => throw <| IO.userError "expected version, capabilities, workspace, inspect, goal or serve"

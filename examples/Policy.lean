@@ -20,4 +20,4 @@ def goalPolicy (verified : Leck.VerifiedModule) : IO (Except String Json) := do
   | .ok _ => return .ok (Json.mkObj [("theorem", toJson name), ("goal", toJson expected)])
   | .error _ => return .error s!"{name} does not prove {expected}"
 
-unsafe def main (args : List String) : IO UInt32 := Leck.workerMain args (some goalPolicy)
+unsafe def main (args : List String) : IO UInt32 := Leck.workerMain args (some goalPolicy) (modulePolicyId := "example.module/v1")

@@ -1,108 +1,86 @@
 # Leck
 
-Leck is an incremental proof checker for Lean 4. It replays proofs in the Lean kernel, checks independent work in parallel, and shares verified dependencies across runs.
+Leck is an incremental proof checker for Lean 4. It replays compiled declarations in the Lean kernel, audits the axioms of a named theorem and checks whether that theorem proves a proposition you supply. Independent modules and independent work within a single module can run in parallel.
 
-Leck targets Lean 4.36.0. The Rust library and CLI use a native worker built against that exact kernel. [Pinned toolchain](lean-toolchain)
+## Why Leck exists
 
-## Motivation
+On the Goldbach proof platform, kernel verification was the largest source of CI load. Hundreds of submissions could share a library of 803 modules. Lake already had their compiled files, yet replaying the same dependencies in the kernel could take about 25 minutes on one core. We wanted a result that another job, checkout or machine could reuse, and a way to use more than one core when the remaining work was concentrated in a single module. [Original verifier](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/67349d60ea6c30fe82b0d548d275b6add5f7aaed/deploy/jenkins/verify_proof.py#L40-L43) · [Measured workloads and baseline](https://github.com/Goldbach-Proofs/leck/blob/v0.3.0/tests/compat/goldbach/resident-results.md)
 
-Leck grew out of our work on the Goldbach proof platform, where the volume of proof checks was the largest source of load on our CI servers. Many submissions imported the same modules. With only a compilation cache, each job still replayed the same proofs in the kernel. One cold replay of 803 modules took about 25 minutes on a single core. [Goldbach verifier measurements](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/67349d60ea6c30fe82b0d548d275b6add5f7aaed/deploy/jenkins/verify_proof.py#L40-L43)
+## Install
 
-We wanted one job to verify a dependency and other jobs to reuse that result, even in another checkout or on another machine. When all the remaining work was inside one large module, we also wanted idle cores to help check its independent proofs.
-
-The offline compatibility suite compares complete judgments against the original checker, including the cost of checking a fresh submission against previously verified imports. [GRH and mixed-import measurements](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/tests/compat/goldbach/README.md#v020-results)
-
-## Quick start
-
-The Linux x86-64 release archive targets glibc 2.39 or later (Ubuntu 24.04). Install `bin/leck` and `bin/leck-worker` next to each other on your path and select Lean 4.36.0 in the project. [Downloads and SHA-256 checksum](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.2.0)
-
-To build the current source on Linux, install Rust 1.89 or later and Elan. The installer takes an optional installation prefix.
+The v0.3.0 archive contains the Rust CLI and its matching native Lean worker for Linux x86-64 with glibc 2.39 or newer. Select Lean **4.36.0** in your project and put both executables in the same directory on your path. Run these commands in the directory containing the two downloaded assets.
 
 ```sh
-git clone https://github.com/Goldbach-Proofs/leck.git
-cd leck
-./scripts/install.sh "$HOME/.local"
+archive=leck-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c "$archive.sha256"
+tar -xzf "$archive"
+install -d "$HOME/.local/bin"
+install -m 755 "${archive%.tar.gz}"/bin/{leck,leck-worker} "$HOME/.local/bin/"
 export PATH="$HOME/.local/bin:$PATH"
-cd tests/fixtures/diamond
-leck verify +Diamond.Main
-leck verify +Diamond.Main --no-build --json
+leck --version
 ```
 
-The example verifies four modules. An empty store yields four replays on the first run and four cache hits on the second.
+The installation snippet uses Bash. To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.3.0) · [Pinned Lean toolchain](lean-toolchain)
 
 ## Usage
 
-Run `leck --help` to list the available subcommands. In scripts that relied on v0.2.0's implicit verification, insert `verify` before the target or options.
+Choose an explicit command.
 
-### `leck verify`
+| Command | What it checks | Input |
+| --- | --- | --- |
+| `leck verify` | The compiled declarations in the requested import graph | Whole Lake project, one module or source path, or a prepared manifest |
+| `leck inspect` | The checked type and transitive axioms of a theorem | One owning module and a fully qualified theorem name |
+| `leck match` | Whether the theorem proves exactly the supplied proposition, up to Lean's definitional equality | Same as `inspect`, plus a UTF-8 file containing one term |
 
-Run `leck verify` in a Lake project to check every module declared by the root package. A module name or source path selects that module and its transitive imports.
-
-```sh
-leck verify                                      # Build and check the whole project
-leck verify +Diamond.Main                        # Check a module and its imports
-leck verify +Diamond.Main --threads-per-module 4 # Use up to four kernel threads per module
-leck verify --jobs 4 --artifact-dir ./shared     # Check up to four modules at once using this store
-leck verify Diamond/Main.lean --no-build         # Use existing, up-to-date build artifacts
-leck verify +Diamond.Main -o Main.leck           # Export the target's verification record
-```
-
-Leck asks Lake to build missing or stale artifacts. With `--no-build`, Lake checks whether the existing build is current. Use `--fresh` to replay the selected target with its verified dependencies. Use `--json` for per-module judgments, replay counts and timings.
-
-<a id="check-a-theorem-against-a-goal"></a>
-
-### `leck inspect`
-
-`leck inspect` verifies the module and reports the checked type and transitive axioms of the named theorem. Create a small library with the pinned toolchain to try it.
+### Check a project or module
 
 ```sh
-lake +leanprover/lean4:v4.36.0 new submission lib
-cd submission
+cd tests/fixtures/diamond
+leck verify
+leck verify +Diamond.Main --jobs 2 --threads-per-module 4
+leck verify Diamond/Main.lean --no-build --json
+leck verify +Diamond.Main -o Main.leck
 ```
 
-Save this as `Submission.lean`.
+Lake builds missing or stale compiled files. `--no-build` asks Lake to require an up-to-date build. `--fresh` requests new kernel replay of each selected target. Imports can still reuse verified records. Point `--artifact-dir DIR` at a store whose writers you trust. [Artifact identity and sharing](docs/artifact-cache.md) · [Scheduling and thread limits](docs/parallel-replay.md)
 
-```lean
-theorem Submission.answer : 1 + 1 = 2 := rfl
-```
+### Check one theorem against an independent specification
+
+Run the included two-module example from the repository root.
 
 ```sh
-leck inspect +Submission --theorem Submission.answer
+cd examples/specification
+leck inspect +Lab.Proof --theorem Lab.answer --json
+cat expected.txt
+# Lab.IsZero ⟨0⟩
+leck match +Lab.Proof --theorem Lab.answer --expect expected.txt --context +Lab.Spec --json
 ```
 
-### `leck match`
+`Lab.Spec` defines the reading and its predicate. `Lab.Proof` imports it and proves `Lab.answer`. Leck checks the imported specification, elaborates the file in its public scope and asks the kernel to use the selected theorem as a witness. A successful report contains `"module_outcome":"verified"`, `"matches_goal":true` and `"code":"matched"`. For a proposition expressible in the default `Init` scope, omit `--context`. A theorem of `¬ P` matches a file containing `¬ P`. A file containing `P` yields `goal_mismatch`. [Working example](examples/specification) · [Goal scope and report fields](docs/theorems-and-goals.md)
 
-Use `--expect` to give the kernel a UTF-8 file containing one Lean proposition. Try two goals against the same theorem.
+### Process several requests
+
+A Rust service can open a `Session` before it has any target, issue goals, pin shared imports and handle independent requests. The runnable `judge` example takes JSON Lines. Each row selects its own operation, target and optional goal. Run it from the repository root.
 
 ```sh
-printf 'Nat.succ 1 = 2\n' > target.txt
-leck match +Submission --theorem Submission.answer --expect target.txt --json
-printf 'False\n' > target.txt
-leck match +Submission --theorem Submission.answer --expect target.txt
+cargo build --release --example judge
+lake build leck-worker
+export LECK_WORKER="$PWD/.lake/build/bin/leck-worker"
+judge="$PWD/target/release/examples/judge"
+cd examples/specification
+lake build +Lab.Proof:olean
+python3 prepare.py
+"$judge" --pin-imports library.json ./store --requests requests.jsonl
 ```
 
-The first match returns `matched`, `matches_goal: true` and `axioms: []`. The second returns `goal_mismatch` and exits with status 1. Each platform can apply its own allowlist to the reported axioms. [Theorems and goals](docs/theorems-and-goals.md)
+The example reports setup once and a verdict for each request. Exit status is 0 for success, 1 for a completed refusal and 2 for incomplete work. In a batch, the highest status wins. [Batch input and output](docs/batch.md) · [Rust and Lean integration](docs/integration.md)
 
-## How verification works
+## How replay works
 
-![Algebra and Bounds reuse Shared and run in parallel. Once their checks finish, four threads can replay independent declaration groups inside Main.](docs/architecture.svg)
+![Algebra and Bounds share a verified dependency and run in parallel. Four threads can then check independent declaration groups inside Main.](docs/architecture.svg)
 
-**Incremental replay.** Leck reads the `.olean` files built by Lake. In the example, `Algebra` and `Bounds` reuse the same verification record for `Shared`. If the compiled contents of `Algebra` change, Leck rechecks `Algebra` and `Main`. The records for `Shared` and `Bounds` still match.
+The Rust driver resolves Lake's import graph or accepts a controller's digest-bound compiled inputs. A native worker replays declarations with the pinned Lean kernel. Successful module records name their inputs, verified dependencies and content-addressed objects. When an input changes, its dependants acquire new keys. A resident session can also keep a checked import graph in memory across submissions. [Pinned imports and worker rotation](docs/pinned-imports.md)
 
-**Parallel replay.** Once the imports of `Main` have been verified, four threads can check four independent groups of declarations inside `Main` itself. Groups with dependencies run in order. Leck writes `Main.leck` after all groups pass and their results have been combined.
+## Compatibility and development
 
-| Option | What it limits |
-| --- | --- |
-| `--jobs N` (`-j`) | Modules being checked at the same time |
-| `--threads-per-module N` (`-t`) | Kernel verification threads inside each active module |
-
-**Shared artifacts.** Point `--artifact-dir` at a shared directory, or copy its records and referenced objects to another machine. A record can be reused when its inputs and verification environment match and its writer is trusted. Moving the checkout or changing either parallelism setting preserves reuse.
-
-## Guides
-
-- Inspect a theorem, freeze a proposition and interpret a mismatch. [Theorems and goals](docs/theorems-and-goals.md)
-- Follow a four-module project through cold replay, a warm run and a dependency change. [Artifact cache and sharing](docs/artifact-cache.md)
-- Reproduce the one- and four-thread benchmark and inspect the kernel task intervals. [Parallel replay](docs/parallel-replay.md)
-- Supply prepared inputs and check a host-defined goal in the verified environment. [Embedding Leck](docs/integration.md)
-
-Run `./scripts/test.sh` to execute the same regression suite as GitHub Actions.
+Upgrading from v0.2.0 requires explicit subcommands and a matching worker for theorem queries. Existing compatible module records can be reused. The migration guide covers goals, Rust callers, custom policies and report consumers. Run `./scripts/test.sh` to reproduce the GitHub Actions regression suite. The heavyweight platform comparisons have a separate offline harness. [v0.3.0 migration](docs/migration-v0.3.md) · [11 offline reference judgments](https://github.com/Goldbach-Proofs/leck/blob/v0.3.0/tests/compat/goldbach/README.md#v030-results)

@@ -18,4 +18,4 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.println <| (Json.mkObj [("usesAxiom", toJson (← bodyUsesAxiom full.toKernelEnv)),
       ("owner", toJson owner)]).compress
     return 0
-  Leck.workerMain args (some probe)
+  Leck.workerMain args (some probe) (modulePolicyId := "test.provenance/v1")

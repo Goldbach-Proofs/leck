@@ -1,60 +1,73 @@
 # Theorems and goals
 
-A module can contain several valid theorems. A caller with a particular proposition to establish supplies the target module, its own theorem's fully qualified name and a file containing that proposition.
+A theorem query takes one owning module and the fully qualified name of a theorem declared in that module. Use `inspect` for the checked type and transitive axioms. Add an explicit proposition with `match` to check what that theorem proves.
 
 ```sh
-leck inspect +Submission --theorem Submission.answer --json
-leck match +Submission --theorem Submission.answer --expect target.txt --fresh --json
+cd examples/specification
+leck inspect +Lab.Proof --theorem Lab.answer --json
+leck match Lab/Proof.lean --theorem Lab.answer --expect expected.txt --context +Lab.Spec --json
 ```
 
-Both commands work with a Lake source path or a trusted `--prepared` manifest. `--fresh` requests a new target replay and preserves verified imports. For a project-wide replay, use `leck verify`.
+Both commands also accept `--prepared MANIFEST` with one target. `--fresh` replays the selected target and preserves compatible dependency records. The source path and the module name select the same owner.
 
-## What the checks establish
+## Which environment gives a goal its meaning?
 
-1. Leck fixes the compiled inputs, resolves their actual imports and obtains a checked environment from new replay or a verified record.
-2. The selected name must designate a theorem owned by the target. A name supplied by an import, a definition and an unknown name each have a distinct diagnostic.
-3. The audit follows the theorem's type and proof, definitions and the kernel declarations they reference. It reports all reachable axioms in a stable order. A recursive group receives the union of the axioms reachable from that group.
-4. For `match`, the caller supplies a UTF-8 file containing one Lean proposition. Leck elaborates it in the authority's foundation. The kernel validates the resulting expression and checks a new witness whose value is the selected theorem and whose type is the expected proposition. Definitional equality therefore works without comparing printed text.
+| Goal | How to issue it |
+| --- | --- |
+| A proposition using the pinned standard `Init` definitions | Supply a UTF-8 file with one Lean term, such as `∀ n : Nat, n = n`. |
+| A proposition using a project definition | Select a distinct imported specification with `--context +Lab.Spec`. The example goal is `Lab.IsZero ⟨0⟩`. |
+| A service-owned foundation such as Mathlib and fixed definitions | Select its immutable roots, directories and content identity in a controller-owned manifest. |
+| A specification issued before a submission arrives | Verify the operator's specification module, issue a goal with `module.prepare_goal_in("Lab.Spec", text)` and retain or save the resulting `Goal`. |
+
+For a project context, Leck checks the compiled module and its dependency closure, gives Lean the private snapshots of those files, and uses the import view available to an ordinary consumer of the specification. Split modules use their exported interface. A goal binds the specification module's transitive replay key. To check it, the target must import that exact key. Leck also checks the meaning of referenced kernel declarations and their transitive references in the target's actual view. This covers two imports providing competing declarations with the same name.
+
+A public judging service chooses the specification and any syntax extensions used for goal elaboration. The Lean kernel checks the resulting proposition. Native extensions, macros, elaborators and Lake configuration run as code in the environment selected by the operator. In a single local project the user already controls the project and can directly name an imported specification. [Trust and prepared inputs](integration.md)
+
+## What establishes a match?
 
 ```mermaid
-flowchart TD
-    A["Submission.answer"] --> B["Imported lemma"]
-    B --> C["Axiom used by its proof"]
-    I["Another declaration in the same import"] --> U["Unused axiom"]
-    A --> W["Kernel witness"]
-    G["Frozen proposition"] --> W
+flowchart LR
+    S["Issuer's spec and proposition"] --> G["Frozen goal"]
+    M["Verified target"] --> T["Owned theorem, checked type and axioms"]
+    G --> W["Kernel checks theorem as a witness for this goal"]
+    T --> W
+    W -->|mismatch| N["matches_goal = false"]
+    W -->|match| Y["matches_goal = true"]
+    Y --> P["Optional named host policy"]
 ```
 
-In this graph the reported axiom set contains only the axiom reached through the imported lemma. Importing an unrelated assumption leaves the result unchanged. An indirect use of `sorryAx` appears in the same report as any other axiom. A host can reject that proof under its own policy.
+Leck constructs a fresh theorem declaration whose type is the supplied proposition and whose value is the selected theorem, applied to the corresponding universe parameters. Lean checks it using definitional equality. Universe parameters bind positionally. Pretty-printed types are for people. Comparing strings would miss valid definitional equalities.
 
-For the theorem `Submission.answer : 1 + 1 = 2`, try both goal files against the same compiled module and store.
+A goal policy runs after a successful witness. It can veto the operation or attach an application receipt. Its result cannot change the proposition that was checked. For a proof of a refutation, pass the full negated proposition. For a theorem with premises, pass the full implication. The caller decides the relationship between that effective proposition and its original question.
 
-```sh
-printf 'Nat.succ 1 = 2\n' > equal.txt
-printf 'False\n' > different.txt
-leck match +Submission --theorem Submission.answer --expect equal.txt --json
-leck match +Submission --theorem Submission.answer --expect different.txt --json
-```
+## Reading a theorem receipt
 
-The first report contains `"code":"matched"`. The second contains `"code":"goal_mismatch"` and `"matches_goal":false`. Both report the theorem's empty axiom set. The second call reuses the same module record and audit.
-
-## Issuing a proposition
-
-The default goal scope imports `Init`. For Mathlib notation or a platform definitions library, use a prepared manifest with the trusted roots, search directories and the host's content identity for the full foundation. Set the roots to, for example, `["Mathlib", "MyProject.Definitions"]`. The submission's own declarations and notation stay outside the goal's elaboration scope. The proposition must type-check in that original foundation, including after elaboration has introduced any temporary names. Universe parameters bind positionally when the kernel checks the witness.
-
-A Rust host can issue a goal once with `Session::prepare_goal`, save its portable description using `Goal::save` and recover it using `Session::load_goal`. The saved description binds the source, foundation and frozen object's digest. When the corresponding object is absent, re-elaboration must reproduce that digest. A change of foundation requires explicit issuance of a new goal. Use `prepare_goal_fresh` for trusted syntax extensions that read external state outside the foundation identity. A fresh expansion does not replace the shared text index.
-
-## Reading the report
-
-| Field | Meaning |
+| Field | Contract in schema 2 |
 | --- | --- |
-| `module`, `theorem`, `type` | Selected owner, qualified name and printed checked type. |
-| `axioms` | Complete sorted proof axiom set. An empty array means the audit completed and found none. An unavailable result omits the field. |
-| `goal`, `goal_references`, `goal_axioms` | Frozen goal identity, its direct name/module pairs, and the axioms of the proposition itself. |
-| `goal_cache_hit` | Whether preparing or loading the supplied goal restored a stored object. A Rust session can use the same issued goal for many submissions after one preparation. |
-| `matches_goal` | `true` after a successful witness; `false` after a definite mismatch. An unavailable verdict omits the field. |
-| `code`, `stage` | Machine-readable result such as `matched`, `goal_mismatch`, `wrong_owner`, `not_a_theorem` or `goal_error`. |
-| `audit` | `visited` counts newly inspected declarations. `hits` includes memoization within the traversal. `cached` counts distinct previously stored facts used and `shared` counts those supplied by another compatible import view. |
-| `query_ms` | Measured goal preparation, axiom audit, optional host policy and final witness intervals, in milliseconds. |
+| `schema_version`, `outcome` | Theorem reports use version 2. Overall outcome is `verified`, `rejected` or `incomplete`. |
+| `module_outcome`, `modules` | Independent module verification outcome and per-module details. A null outcome means no module verdict was obtained. A target module policy, if configured, participates in its module verdict. |
+| `module`, `theorem`, `type` | Target owner, selected declaration and printed checked type. Type appears after successful lookup and audit. |
+| `axioms` | Sorted transitive axioms reached through the proof and its type, including indirect uses of `sorryAx`. An empty array means the audit completed and found none. |
+| `goal_source` | Exact UTF-8 proposition and foundation identity. For a project specification this includes its logical module and transitive replay key. |
+| `goal`, `goal_references`, `goal_axioms` | Frozen goal identity, direct declaration/owner pairs and axioms used by the proposition. |
+| `matches_goal` | True after a successful witness, false after a definite type mismatch, absent when no comparison completed. |
+| `goal_policy`, `policy` | Named goal policy and state. States are `not_configured`, `not_run`, `passed`, `rejected` or `incomplete`. `policy` carries the successful worker's optional payload. |
+| `stage`, `code`, `reason` | Machine-readable stage and code, with a human-readable reason when available. |
+| `goal_cache_hit`, `audit`, `query_ms`, `timings_ms` | Goal-object reuse, newly visited declarations and audit hits, measured query intervals, and operation timings in milliseconds. Query intervals are partial and can omit skipped stages. |
 
-A matching theorem exits with status 0, a definite refusal with 1 and an incomplete check with 2. The host can combine these facts with its current admission policy. [Embedding Leck](integration.md)
+The following outcomes can occur for the same compiled module.
+
+| Situation | Exit | `module_outcome` | `matches_goal` | `code` |
+| --- | ---: | --- | --- | --- |
+| Module theorem proves the requested goal | 0 | `verified` | true | `matched` |
+| Same theorem, different proposition | 1 | `verified` | false | `goal_mismatch` |
+| Matched theorem uses a disallowed axiom | 1 | `verified` | true | `host_policy` |
+| Name belongs to an import | 1 | `verified` | absent | `wrong_owner` |
+| Issued specification differs from target's import | 2 | `verified` | absent | `context_mismatch` |
+| Goal cannot elaborate in the default foundation | 2 | null | absent | `goal_error` |
+
+For `inspect`, success is `inspected` and there is no match field. Missing theorem names and non-theorem declarations yield `unknown_theorem` and `not_a_theorem`. Command-line syntax errors exit 2 and print usage on standard error. A killed process may have no final JSON.
+
+## Persisting a goal
+
+`Goal::save` writes the authoritative source description and the digest of the kernel object. `Session::load_goal` restores a compatible object from the trusted query store. For foundation-only goals, a missing object can be rebuilt if fresh elaboration reproduces its original digest. For a project-context goal, copy the matching query record and object, or reissue it using the independently verified specification. Changing the foundation or the specification requires new issuance. `prepare_goal_fresh` bypasses the shared source index for trusted foundation syntax that reads external state. [Shared records and objects](artifact-cache.md)

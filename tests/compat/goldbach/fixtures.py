@@ -31,6 +31,21 @@ CASES = [
 ]
 
 
+# Premises supplied with the fixture submission. The native host checks their actual
+# shape and reconstructs the published children independently from the compiled theorem.
+CUT_PREMISES = {"cut": [C, B], "bad-cut": ["True"]}
+
+
+def effective_proposition(kind, statement, premises=()):
+    if kind == "check":
+        return statement
+    if kind == "refute":
+        return f"¬ ({statement})"
+    if kind == "reduce" and premises:
+        return " → ".join(f"({p})" for p in [*premises, statement])
+    raise ValueError(f"missing effective proposition for {kind}")
+
+
 def sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()

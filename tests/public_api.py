@@ -1,0 +1,141 @@
+"""Exercise the documented project, strict receipts and the JSON Lines embedding example."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from integration import CLI, ROOT, WORKER, command
+
+
+def suite(tmp):
+    lab = tmp / "lab"
+    store = tmp / "store"
+    shutil.copytree(ROOT / "examples/specification", lab, ignore=shutil.ignore_patterns(".lake", "store"))
+    shared = ["--artifact-dir", store, "--json"]
+
+    def match(theorem, goal, *args, status=0, env=None):
+        return json.loads(command([CLI, "match", "+Lab.Proof", "--theorem", theorem, "--expect", goal,
+                                   *shared, *args], lab, env, status))
+
+    for cmd in ["inspect", "match"]:
+        help_text = command([CLI, cmd, "--help"], lab)
+        assert "MANIFEST" in help_text and "exactly one target" in help_text
+        proc = subprocess.run([CLI, cmd, "--theorem", "Lab.answer", *(["--expect", "expected.txt"] if cmd == "match" else [])],
+                              cwd=lab, text=True, capture_output=True)
+        assert proc.returncode == 2 and "required" in proc.stderr and not proc.stdout, proc
+
+    issued = match("Lab.answer", "expected.txt", "--context", "+Lab.Spec")
+    assert issued["matches_goal"] and issued["module_outcome"] == "verified" and issued["schema_version"] == 2, issued
+    assert ["Lab.IsZero", "Lab.Spec"] in issued["goal_references"]
+    assert issued["goal_source"]["text"] == (lab / "expected.txt").read_text()
+    assert issued["goal_source"]["context"]["module"] == "Lab.Spec"
+    assert issued["goal_source"]["context"]["key"] == next(m["key"] for m in issued["modules"] if m["name"] == "Lab.Spec")
+    assert issued["goal_policy"] == {"id": None, "state": "not_configured"}
+    again = match("Lab.answer", "expected.txt", "--context", "+Lab.Spec", "--no-build")
+    assert again["goal"] == issued["goal"] and again["goal_cache_hit"]
+    assert match("Lab.answer", "expected.txt", status=2)["module_outcome"] is None
+    for ctx in ["+Lab.Proof", "+Lab.Missing"]:
+        refusal = match("Lab.answer", "expected.txt", "--context", ctx, status=2)
+        assert refusal["code"] == "context_error" and refusal["module_outcome"] == "verified"
+
+    assertion = lab / "p.txt"
+    assertion.write_text("0 = 1")
+    mismatch = match("Lab.refutes", assertion, status=1)
+    assert mismatch["matches_goal"] is False and mismatch["module_outcome"] == "verified"
+    assertion.write_text("¬ (0 = 1)")
+    assert match("Lab.refutes", assertion)["matches_goal"]
+
+    command(["python3", "prepare.py"], lab)
+    plural = json.loads((lab / "proof.json").read_bytes())
+    plural["targets"].append("Lab.Spec")
+    (lab / "many.json").write_text(json.dumps(plural))
+    refused = json.loads(command([CLI, "inspect", "--prepared", "many.json", "--theorem", "Lab.answer", *shared],
+                                  lab, status=2))
+    assert refused["code"] == "setup_error" and "one explicit target" in refused["reason"]
+    assert json.loads(command([CLI, "verify", "--prepared", "many.json", *shared], lab))["outcome"] == "verified"
+
+    # Verify the readme's split between import scope and independently supplied policy decisions.
+    proof = lab / "Lab/Proof.lean"
+    proof.write_text(proof.read_text() + "\naxiom Lab.hypothesis : True\ntheorem Lab.assumed : True := Lab.hypothesis\n")
+    env = dict(os.environ, LECK_WORKER=str(ROOT / "tests/policy-worker.sh"), LECK_TEST_ROOT=str(ROOT),
+               LECK_TEST_LIB=str(ROOT / ".lake/build/lib/lean"), LECK_DEFAULT_WORKER=str(WORKER),
+               LECK_TEST_POLICY=str(ROOT / "examples/AxiomPolicy.lean"))
+    policy = lab / "policy.json"
+    assertion.write_text("True")
+    policy.write_text('{"allow":[]}')
+    rejected = match("Lab.assumed", assertion, "--policy-input", policy, env=env, status=1)
+    assert rejected["module_outcome"] == "verified" and rejected["matches_goal"] and "policy" not in rejected
+    assert rejected["goal_policy"] == {"id": "example.axiom-allowlist/v1", "state": "rejected"}
+    policy.write_text('{"allow":["Lab.hypothesis"]}')
+    passed = match("Lab.assumed", assertion, "--policy-input", policy, env=env)
+    assert passed["goal_policy"]["state"] == "passed" and passed["policy"]["allowed"] == ["Lab.hypothesis"]
+    policy.write_text("{}")
+    interrupted = match("Lab.assumed", assertion, "--policy-input", policy, env=env, status=2)
+    assert interrupted["goal_policy"]["state"] == "incomplete" and interrupted["matches_goal"]
+    assertion.write_text("False")
+    failed = match("Lab.assumed", assertion, "--policy-input", policy, env=env, status=1)
+    assert failed["goal_policy"]["state"] == "not_run" and failed["matches_goal"] is False
+
+    command(["python3", "prepare.py"], lab)
+    judge = CLI.parent / "examples/judge"
+    def batch(path, status):
+        result = command([judge, "--toolchain-dir", lab, "--pin-imports", lab / "library.json", "--max-requests", "2", store,
+                          "--requests", path], tmp, status=status)
+        return list(map(json.loads, result.splitlines()))
+    rows = batch(lab / "requests.jsonl", 0)
+    assert rows[0]["issued_imports"] == 1 and [r["id"] for r in rows[1:]] == ["library", "facts", "reading"]
+    assert rows[-1]["report"]["matches_goal"] and rows[-1]["pinned_imports"] == 1
+    requests = lab / "mixed.jsonl"
+    good = json.loads((lab / "requests.jsonl").read_text().splitlines()[-1])
+    wrong = dict(good, id="different", expect="p.txt")
+    requests.write_text("\n".join(map(json.dumps, [wrong, good])) + "\n")
+    rows = batch(requests, 1)
+    assert [r["report"]["outcome"] for r in rows[1:]] == ["rejected", "verified"]
+    requests.write_text("{invalid\n" + "\n".join(map(json.dumps, [dict(good, id="missing", manifest="absent.json"), wrong, good])) + "\n")
+    rows = batch(requests, 2)
+    assert [(r["id"], r["report"]["outcome"]) for r in rows[1:]] == [
+        (None, "incomplete"), ("missing", "incomplete"), ("different", "rejected"), ("reading", "verified")]
+
+    spec = lab / "Lab/Spec.lean"
+    spec.write_text(spec.read_text().replace("r.value = 0", "r.value + 0 = 0"))
+    revised = match("Lab.answer", "expected.txt", "--context", "+Lab.Spec")
+    assert revised["goal"] != issued["goal"] and revised["matches_goal"]
+    split = tmp / "split"
+    shutil.copytree(ROOT / "tests/fixtures/split", split, ignore=shutil.ignore_patterns(".lake"))
+    split_goal = split / "goal.txt"
+    split_goal.write_text("Split.visibleValue = 11")
+    argv = [CLI, "match", "+Split.Public", "--theorem", "Split.publicFact", "--context", "+Split.Base",
+            "--expect", split_goal, *shared]
+    assert json.loads(command(argv, split))["matches_goal"]
+    split_goal.write_text("Split.internalFact = Split.internalFact")
+    assert json.loads(command(argv, split, status=2))["code"] == "context_error"
+
+    shadow = tmp / "shadow"
+    shadow.mkdir()
+    shutil.copyfile(lab / "lean-toolchain", shadow / "lean-toolchain")
+    (shadow / "lakefile.toml").write_text('name="shadow"\n[[lean_lib]]\nname="Scope"\nglobs=["Scope.+"]\n')
+    src = shadow / "Scope"
+    src.mkdir()
+    (src / "Left.lean").write_text("theorem simultaneous : True := True.intro\n")
+    (src / "Right.lean").write_text("axiom extra : True\ntheorem simultaneous : True := extra\n")
+    (src / "Join.lean").write_text(
+        "import Scope.Left\nimport Scope.Right\ntheorem witness : simultaneous = simultaneous := rfl\n")
+    shadow_goal = shadow / "goal.txt"
+    shadow_goal.write_text("simultaneous = simultaneous")
+    argv = [CLI, "match", "+Scope.Join", "--theorem", "witness", "--expect", shadow_goal, *shared, "--context"]
+    disjoint = json.loads(command([*argv, "+Scope.Left"], shadow, status=2))
+    assert disjoint["module_outcome"] == "verified" and disjoint["code"] == "context_mismatch"
+    assert json.loads(command([*argv, "+Scope.Right"], shadow))["matches_goal"]
+    (src / "Spec.lean").write_text("import Scope.Left\ndef indirectCriterion : Prop := simultaneous = simultaneous\n")
+    (src / "Join.lean").write_text("import Scope.Spec\nimport Scope.Right\ntheorem witness : indirectCriterion := rfl\n")
+    shadow_goal.write_text("indirectCriterion")
+    indirect = json.loads(command([*argv, "+Scope.Spec"], shadow, status=2))
+    assert indirect["code"] == "context_mismatch" and "simultaneous" in indirect["reason"]
+    print("public specification, independent verdicts, request isolation and batch exit codes passed", flush=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        suite(Path(temp))

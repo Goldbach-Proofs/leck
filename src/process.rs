@@ -48,7 +48,24 @@ fn checked(result: std::process::Output) -> Result<Vec<u8>> {
 
 pub(crate) const LEAN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 
-pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool, bool)> {
+#[derive(Deserialize)]
+pub(crate) struct Capabilities {
+    protocol: u32,
+    githash: String,
+    pub policy: bool,
+    #[serde(default, rename = "modulePolicyId")]
+    pub module_policy_id: Option<String>,
+    #[serde(default, rename = "theoremQueries")]
+    pub queries: u32,
+    #[serde(default, rename = "goalPolicyId")]
+    pub goal_policy_id: Option<String>,
+    #[serde(default, rename = "goalPolicy")]
+    goal_policy: bool,
+    #[serde(default, rename = "pinnedImports")]
+    pub pinned: u32,
+}
+
+pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilities)> {
     let path = if let Some(p) = explicit {
         p.to_owned()
     } else if let Some(p) = std::env::var_os("LECK_WORKER") {
@@ -60,21 +77,21 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool, boo
     let path = path
         .canonicalize()
         .with_context(|| format!("cannot locate trusted worker {}", path.display()))?;
-    #[derive(Deserialize)]
-    struct Capabilities {
-        protocol: u32,
-        githash: String,
-        policy: bool,
-        #[serde(default, rename = "theoremQueries")]
-        queries: u32,
-    }
     let actual: Capabilities =
         serde_json::from_slice(&output(Command::new(&path).arg("capabilities"), None)?)?;
     ensure!(
         actual.protocol == 1 && actual.githash == LEAN_COMMIT,
         "worker protocol or toolchain does not match Leck"
     );
-    Ok((path, actual.policy, actual.queries == 1))
+    if actual.queries == 2 {
+        let named = |id: &Option<String>| id.as_ref().is_some_and(|s| !s.trim().is_empty());
+        ensure!(
+            actual.goal_policy == named(&actual.goal_policy_id)
+                && actual.policy == named(&actual.module_policy_id),
+            "worker capabilities disagree with named policies"
+        );
+    }
+    Ok((path, actual))
 }
 
 #[derive(Deserialize)]
@@ -107,6 +124,7 @@ pub(crate) struct Worker {
     input: ChildStdin,
     reader: BufReader<ChildStdout>,
     pub retained_external: Option<Vec<String>>,
+    pub pinned_imports: bool,
 }
 impl Worker {
     pub fn resident_bytes(&self) -> Option<u64> {
@@ -161,6 +179,7 @@ impl Worker {
             input,
             reader,
             retained_external: None,
+            pinned_imports: false,
         };
         let reply = worker.request(&json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules}))?;
         ensure!(
@@ -171,6 +190,8 @@ impl Worker {
                 .as_deref()
                 .unwrap_or("unexpected protocol response")
         );
+        worker.pinned_imports =
+            reply.fields.get("pinnedImports").and_then(Value::as_u64) == Some(1);
         Ok(worker)
     }
 

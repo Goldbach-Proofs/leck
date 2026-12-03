@@ -54,10 +54,20 @@ private def replayError (e : IO.Error) : Json :=
     else err "rejected" message
   | _ => err "incomplete" e.toString
 
-unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
-    (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
-    (onReplay : IO Unit := pure ()) : IO Json := do
-  state.modify fun s => {s with last := none}
+private structure ImportEnvironment where
+  env : Kernel.Environment
+  owners : NameMap Name
+  uniform : Bool
+  conflict : Option String
+
+private structure ImportBatch where
+  external : Array String
+  deps : Array Dependency
+  deriving FromJson
+
+/-- Both warmup and replay use exactly the same prefix identity and conflict rules. -/
+private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref WorkerState)
+    (req : ImportBatch) : IO ImportEnvironment := do
   let st ← state.get
   let roots := (req.external.filter (fun s => !st.pinned.contains s.toName)).qsort (· < ·)
   if roots != st.roots then
@@ -94,6 +104,17 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
       catch e => conflict := some e.toString
     if conflict.isNone then history := history.push ⟨dep, env, owners, uniform⟩
   state.modify fun s => {s with prefixEnvs := history}
+  return ⟨env, owners, uniform, conflict⟩
+
+unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
+    (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
+    (onReplay : IO Unit := pure ()) : IO Json := do
+  state.modify fun s => {s with last := none}
+  let prepared ← restoreImports config state ⟨req.external, req.deps⟩
+  let st ← state.get
+  let mut env := prepared.env
+  let mut owners := prepared.owners
+  let conflict := prepared.conflict
   let data ← readInput req.parts
   unless data.imports == req.imports do
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
@@ -119,16 +140,16 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     let verified : VerifiedModule := {
       name := req.name.toName, env := checked.env, input := data
       dependencies := req.deps, owners, foundation := st.foundation
-      uniformImports := uniform && req.parts.size == 1 && conflict.isNone }
+      uniformImports := prepared.uniform && req.parts.size == 1 && conflict.isNone }
     let evaluated ← policy verified
     match evaluated with
     | .ok report => verdict := report
-    | .error reason => return err "rejected" reason
+    | .error reason => return response "rejected" [("reason", toJson reason), ("modulePolicyRejected", toJson true)]
     if req.retain then state.modify fun s => {s with last := some verified}
   if req.cached.isNone then
     discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
   return response (if req.cached.isSome then "reused" else "replayed") ([("policy", verdict), ("spans", toJson checked.spans),
-    ("declarations", toJson checked.delta.size)] ++ (if req.retain then [("extraRoots", toJson roots)] else []) ++
+    ("declarations", toJson checked.delta.size)] ++ (if req.retain then [("extraRoots", toJson st.roots)] else []) ++
     (conflict.map (fun msg => [("reason", toJson s!"rechecked import closure: {msg}")])).getD [])
 
 def decode [FromJson α] (line : String) : IO α :=
@@ -139,6 +160,29 @@ private def writeReply (j : Json) : IO Unit := do
   out.putStrLn j.compress
   out.flush
 
+structure ImportQuery where
+  name : String
+  imports : Array Import
+  deriving FromJson
+
+/-- Classify the header against the resident authority without loading another foundation. -/
+private def classifyImports (config : WorkerConfig) (pinned : NameSet) (req : ImportQuery) : IO Json := do
+  let trusted (name : Name) := do
+    return pinned.contains name || (← (modToFilePath (libDir config.sysroot) name "olean").pathExists)
+  if ← trusted req.name.toName then
+    throw <| IO.userError s!"target shadows trusted module {req.name}"
+  let oldPath ← searchPathRef.get
+  try
+    searchPathRef.set (config.basePath.push (libDir config.sysroot)).toList
+    let mut external : Array Name := #[]
+    for imp in req.imports do
+      if ← trusted imp.module then
+        validateTrustedPath config.sysroot config.basePath imp.module
+        external := external.push imp.module
+    return response "classified" [("trusted", toJson external)]
+  finally
+    searchPathRef.set oldPath
+
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
 unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
     (onGoal : Option GoalPolicy := none) : IO Unit := do
@@ -147,7 +191,7 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
   let state ← IO.mkRef {basis, pinned, foundation := basis : WorkerState}
-  writeReply (response "ready" [("githash", toJson Lean.githash)])
+  writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat
     let line ← input.getLine
     if line.isEmpty then break
@@ -158,6 +202,12 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
         let regions ← IO.mkRef #[]
         try writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal)
         finally for region in (← regions.get).reverse do region.free
+      else if let .ok request := message.getObjVal? "classifyImports" then
+        writeReply (← classifyImports config pinned (← IO.ofExcept (fromJson? request)))
+      else if let .ok request := message.getObjVal? "warmImports" then
+        state.modify fun s => {s with last := none}
+        let _ ← restoreImports config state (← IO.ofExcept (fromJson? request))
+        writeReply (response "warmed" [("prefix", toJson (← state.get).prefixEnvs.size)])
       else
         writeReply (← verifyModule config state (← IO.ofExcept (fromJson? message)) policy
           (writeReply (response "running" [])))

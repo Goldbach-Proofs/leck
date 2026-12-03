@@ -41,11 +41,30 @@ def package(dest):
             raise RuntimeError("worker toolchain differs from project")
         capabilities = json.loads(output(tree / "bin/leck-worker", "capabilities"))
         if (capabilities.get("protocol"), capabilities.get("theoremQueries"),
-                capabilities.get("policy"), capabilities.get("goalPolicy")) != (1, 1, False, False):
+                capabilities.get("policy"), capabilities.get("goalPolicy")) != (1, 2, False, False):
             raise RuntimeError("release worker does not implement the standard theorem query protocol")
         for file in ("LICENSE", "README.md", "lean-toolchain"):
             shutil.copy2(ROOT / file, tree / file)
         shutil.copytree(ROOT / "docs", tree / "docs")
+        # Ship the runnable quick-start inputs alongside the guides. Build outputs and stores
+        # can be present in a maintainer's checkout and must never enter a release archive.
+        examples = tree / "examples"
+        examples.mkdir()
+        for name in ("AxiomPolicy.lean", "Policy.lean", "judge.rs"):
+            shutil.copy2(ROOT / "examples" / name, examples / name)
+        spec = Path("examples/specification")
+        for name in ("Lab.lean", "Lab/Spec.lean", "Lab/Proof.lean", "lean-toolchain", "lakefile.toml",
+                     "expected.txt", "prepare.py", "requests.jsonl"):
+            target = tree / spec / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / spec / name, target)
+        diamond = Path("tests/fixtures/diamond")
+        for src in sorted((ROOT / diamond / "Diamond").glob("*.lean")):
+            target = tree / diamond / "Diamond" / src.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+        for name in ("lean-toolchain", "lakefile.toml"):
+            shutil.copy2(ROOT / diamond / name, tree / diamond / name)
         notices = tree / "licenses"
         lean = Path(output("lean", "--print-prefix"))
         (notices / "lean").mkdir(parents=True)
