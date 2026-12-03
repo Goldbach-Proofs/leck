@@ -36,16 +36,30 @@ To retain a baseline for multiple candidate runs on the same immutable fixtures,
 
 Use `--pair-reference` for alternating wall-clock measurements. The harness runs the original checker in a fresh process before each hot candidate and compares its full output with the saved reference.
 
-The resident-session experiment uses ten different short submissions importing the same full GRH closure. Build `cargo build --release --example judge` and run the following after a successful GRH phase. The harness compiles each candidate, records one JSON report per submission and measures the session's RSS.
+The resident-session fixture uses ten distinct short submissions importing the same full GRH closure. Build `cargo build --release --example judge` and run the following after a successful GRH phase. The harness compiles each candidate, records one JSON report per submission and measures the session's RSS.
 
-The experimental branch also measures pinning the same 803 imports, the first submission after a worker replacement and a published mixed-import proof. [Resident import measurements](resident-results.md)
+The earlier experiment measured the first submission after worker replacement and a published mixed-import proof on the experimental revision. [Resident import measurements](resident-results.md)
 
 ```sh
-python3 tests/compat/goldbach/session_bench.py --scratch "$scratch" --project "$project" \
+python3 tests/compat/goldbach/session_bench.py --pin-imports --scratch "$scratch" --project "$project" \
   --store "$scratch/store" --judge target/release/examples/judge --worker "$scratch/policy-worker"
 ```
 
 On a prepared test image, `--reference-cache` also exercises the original checker's optional `/replay-in` interface. This requires a private copy of compatible reference certificates and the original checker's expected immutable project layout. The reference's fallback status, original judgment, new judgment, elapsed time, peak RSS and dependency replay counts appear in `logs/*.results.json`.
+
+## v0.3.0 results
+
+The release check used the pinned checker and a read-only compiled project. All 11 judgments agreed with the reference. Nine small cases were compared with fresh original-checker runs. For full GRH and mixed imports, the stored original receipts came from fixtures with an identical foundation identity and identical compiled-part digests for all 804 and 806 bound modules, respectively. The final code repeated each judgment with a fresh target and a warm dependency store. [Per-case facts, frozen goals and measurement conditions](results/v0.3.0.json)
+
+| Case | What the final receipt establishes |
+| --- | --- |
+| Proof, refutation and two-premise cut | The kernel matched the effective proposition and the named host policy accepted it. |
+| Wrong proof and wrong refutation | The module verified. The witness comparison returned false and the host goal policy was skipped. |
+| Invalid cut | The supplied implication matched. The host rejected the cut shape and returned the same refusal class as the reference. |
+| Two child proofs and assembled parent | The theorem facts and platform receipts agreed for all three. |
+| Full GRH and mixed imports | Each target was replayed once. All 803 and 805 dependency results were reused. |
+
+A separate release-candidate session pinned the 803 GRH imports once and received ten distinct compiled targets. Setup took 9.27 seconds. The first complete request within the driver took 0.788 seconds and the median of all ten was 570.5 milliseconds. All ten targets were freshly replayed. The external timer measured 15.72 seconds from process start to exit. The operator limited the container to one CPU and 24 GiB of memory. These are warm-dependency measurements on precompiled submissions. They exclude compilation and queue wait time.
 
 ## v0.2.0 results
 
