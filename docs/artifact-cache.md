@@ -24,9 +24,9 @@ Use the small Lake project included with the source distribution.
 ```sh
 store=$(mktemp -d)
 cd tests/fixtures/diamond
-leck +Diamond.Main --artifact-dir "$store" --json
-leck Diamond/Main.lean --no-build --artifact-dir "$store" --json
-leck +Diamond.Main --fresh --artifact-dir "$store" -o Main.leck
+leck verify +Diamond.Main --artifact-dir "$store" --json
+leck verify Diamond/Main.lean --no-build --artifact-dir "$store" --json
+leck verify +Diamond.Main --fresh --artifact-dir "$store" -o Main.leck
 ```
 
 The first report has four `replayed` modules. The second has four `reused` modules and zero replays. In the third run only the target goes through the kernel. Add a theorem to `Diamond/Algebra.lean` and run the first command again to reproduce the third table row.
