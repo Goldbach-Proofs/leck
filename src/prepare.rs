@@ -44,6 +44,7 @@ pub(crate) struct Plan {
     pub baseline: Baseline,
     pub worker: PathBuf,
     pub policy: bool,
+    pub queries: bool,
     pub build_ms: u64,
     _snapshots: TempDir,
 }
@@ -72,7 +73,7 @@ impl Plan {
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
         );
-        let (worker, policy) = process::worker_path(req.worker.as_deref())?;
+        let (worker, policy, queries) = process::worker_path(req.worker.as_deref())?;
         let mut build_ms = 0;
         let (mut ws, baseline, bindings, strict) = match &req.inputs {
             Inputs::LakeProject {
@@ -201,6 +202,7 @@ impl Plan {
             baseline,
             worker,
             policy,
+            queries,
             build_ms,
             _snapshots: snapshots,
         })

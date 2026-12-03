@@ -1,0 +1,104 @@
+import Leck.Inputs
+import Leck.Audit
+import Lean.Elab.Frontend
+
+namespace Leck
+open Lean System
+
+structure Goal where
+  levels : List Name
+  type : Expr
+  /-- Direct references and their originating foundation modules at issuance. -/
+  references : Array (Name × Name)
+  axioms : Array Name
+  deriving Inhabited
+
+private def unusedName (env : Kernel.Environment) (stem : Name) : Name := Id.run do
+  let mut name := stem
+  while (env.find? name).isSome do name := name.appendAfter "'"
+  return name
+
+/-- A standalone term has no enclosing `universe` command. Generalize identifiers in Lean's
+    universe syntax without introducing implicit term variables from misspelled declarations. -/
+private partial def universeNames (stx : Syntax) (inLevel := false) (names : Array Ident := #[]) : Array Ident := Id.run do
+  if inLevel && stx.isIdent then
+    if names.any (·.getId == stx.getId) then return names
+    return names.push ⟨stx⟩
+  let kind := stx.getKind
+  let mut result := names
+  for h : i in [0:stx.getArgs.size] do
+    let level := inLevel || (i == 1 && (kind == ``Parser.Term.sort || kind == ``Parser.Term.type)) ||
+      (i == 2 && kind == ``Parser.Term.explicitUniv)
+    result := universeNames stx.getArgs[i] level result
+  return result
+
+/-- Parse one term from the authoritative input and elaborate its syntax tree in the supplied
+    foundation. Never execute the input as a sequence of commands. -/
+unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
+  let input := Parser.mkInputContext text "<expected goal>"
+  let term ← IO.ofExcept (Parser.runParserCategory env `term text input.fileName)
+  let name := unusedName env.toKernelEnv `Leck.expectedGoal
+  let cmd : Elab.Command.CommandElabM Unit := do
+    let levels := universeNames term
+    let id ← if levels.isEmpty then `(declId| $(mkIdent name))
+      else `(declId| $(mkIdent name).{$levels,*})
+    -- Elaborating in declaration-type position preserves proof arguments in the proposition.
+    -- A definition's value can be compiled with hoisted auxiliary proofs.
+    let stx ← `(command| axiom $id:declId : $(⟨term⟩):term)
+    Elab.Command.elabCommandTopLevel stx
+  let ctx : Elab.Command.Context := {
+    cmdPos := 0, fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
+  let opts := ({} : Options).setBool `autoImplicit false |>.setBool `Elab.async false
+  let result ← EIO.toIO' <| (cmd ctx).run (Elab.Command.mkState env {} opts)
+  let (_, st) ← match result with
+    | .ok v => pure v
+    | .error e => throw <| IO.userError (← e.toMessageData.toString)
+  if st.messages.hasErrors then
+    throw <| IO.userError (String.intercalate "\n" (← st.messages.toList.mapM (·.toString)))
+  let some (.axiomInfo declaration) := st.env.toKernelEnv.find? name
+    | throw <| IO.userError "goal did not elaborate to a proposition"
+  -- Elaborators can introduce auxiliary declarations. A portable goal must type-check
+  -- using only its original foundation, independent of temporary elaborator state.
+  let proposition := declaration.type
+  let check := Declaration.defnDecl {
+    name, levelParams := declaration.levelParams, type := mkSort .zero, value := proposition
+    hints := .abbrev, safety := .safe }
+  match env.toKernelEnv.addDeclCore 0 0 check (cancelTk? := none) with
+  | .ok checked =>
+    let (axs, _) ← IO.ofExcept (auditDeclaration checked name)
+    let refs ← (proposition.getUsedConstants.qsort Name.lt).mapM fun n => do
+      let some i := env.getModuleIdxFor? n | throw <| IO.userError s!"goal reference outside the foundation: {n}"
+      return (n, env.header.moduleNames[i.toNat]!)
+    return ⟨declaration.levelParams, proposition, refs, axs⟩
+  | .error e => throw <| IO.userError (← (e.toMessageData {}).toString)
+
+def matchesGoal (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :
+    Except Kernel.Exception Bool := do
+  if goal.levels.length != thm.levelParams.length then return false
+  let levels := thm.levelParams.map mkLevelParam
+  let expected := goal.type.instantiateLevelParams goal.levels levels
+  let witness := Declaration.thmDecl {
+    name := unusedName env `Leck.witness, levelParams := thm.levelParams,
+    type := expected, value := mkConst thm.name levels }
+  match env.addDeclCore 0 0 witness (cancelTk? := none) with
+  | .ok _ => return true
+  | .error (.declTypeMismatch ..) => return false
+  | .error e => throw e
+
+structure GoalRequest where
+  sysroot : FilePath
+  basePath : Array FilePath
+  foundation : Array String
+  text : String
+  output : FilePath
+  deriving FromJson
+
+unsafe def writeGoal (r : GoalRequest) : IO Unit := do
+  searchPathRef.set (libDir r.sysroot :: r.basePath.toList)
+  enableInitializersExecution
+  let roots := if r.foundation.isEmpty then #["Init"] else r.foundation
+  let env ← importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
+  let goal ← prepareGoal env r.text
+  discard <| CompactedRegion.save r.output `Leck.goal goal #[] none
+
+end Leck

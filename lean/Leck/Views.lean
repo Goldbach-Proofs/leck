@@ -7,6 +7,7 @@ structure Dependency where
   name : String
   object : FilePath
   parts : Array FilePath
+  key : String := ""
   deriving FromJson, Inhabited
 
 /-- An exported declaration may hide a verified implementation behind an axiom of the same type. -/

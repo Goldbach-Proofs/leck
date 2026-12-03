@@ -20,15 +20,18 @@
 //! let report = verify(&request);
 //! println!("{:?}", report.outcome);
 //! ```
+mod audit_cache;
 mod model;
 mod prepare;
 mod process;
+mod query;
 mod store;
 
 use anyhow::{Context, Result, ensure};
 pub use model::*;
 use prepare::{Plan, elapsed};
 use process::{Dependency, Worker};
+pub use query::*;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -39,6 +42,7 @@ type Completed = (ModuleReport, Option<Record>);
 struct Job {
     index: usize,
     deps: Vec<Dependency>,
+    retain: bool,
 }
 
 fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleReport {
@@ -73,13 +77,17 @@ fn check_one(
         .collect::<Vec<_>>();
     let _guard = store.lock(&node.key)?;
     let mut reason = None;
+    let mut cached = None;
     if !target || (req.target_replay == TargetReplay::Reuse && !plan.policy) {
         match store.lookup(&node.key, &node.name, &direct) {
             Ok(Some(record)) => {
                 let mut report = module_report(&node.name, State::Reused, None);
                 report.key = Some(node.key.clone());
                 report.duration_ms = elapsed(start);
-                return Ok((report, Some(record)));
+                if !job.retain {
+                    return Ok((report, Some(record)));
+                }
+                cached = Some(record);
             }
             Ok(None) => (),
             Err(e) => reason = Some(format!("rebuilding unusable record: {e:#}")),
@@ -97,13 +105,17 @@ fn check_one(
     let reply = worker.as_mut().context("worker unavailable")?.check(
         node,
         &job.deps,
-        &node.external,
         req.threads_per_module,
         target,
-        tmp.path(),
+        &process::CheckOutput {
+            path: tmp.path(),
+            retain: job.retain,
+            cached: cached.as_ref().map(|rec| store.object(&rec.object)),
+        },
     )?;
     let state = match reply.state.as_str() {
         "replayed" => State::Replayed,
+        "reused" if cached.is_some() => State::Reused,
         "rejected" => State::Rejected,
         "incomplete" => State::Incomplete,
         other => anyhow::bail!("unexpected worker state {other}"),
@@ -126,21 +138,27 @@ fn check_one(
                 None
             }
         }
+    } else if state == State::Reused {
+        cached
     } else {
         None
     };
     Ok((report, record))
 }
 
-fn dispatch(req: &VerifyRequest, plan: &Plan, store: &Store) -> Result<Vec<Completed>> {
+fn dispatch(
+    req: &VerifyRequest,
+    plan: &Plan,
+    store: &Store,
+    count: usize,
+) -> Result<Vec<Completed>> {
     let origin = Instant::now();
-    let count = plan.nodes.len();
     let lanes = req.jobs.min(count);
     let mut results: Vec<Option<Completed>> = (0..count).map(|_| None).collect();
     let mut remaining = vec![0usize; count];
     let mut users = vec![Vec::new(); count];
     let mut ready = VecDeque::new();
-    for (i, n) in plan.nodes.iter().enumerate() {
+    for (i, n) in plan.nodes.iter().take(count).enumerate() {
         remaining[i] = n.direct.len();
         for &d in &n.direct {
             users[d].push(i);
@@ -211,6 +229,7 @@ fn dispatch(req: &VerifyRequest, plan: &Plan, store: &Store) -> Result<Vec<Compl
                             .context("missing dependency result")?;
                         let dependency = &plan.nodes[d];
                         Ok(Dependency {
+                            key: dependency.key.clone(),
                             name: dependency.name.clone(),
                             object: store.object(&rec.object),
                             parts: dependency.parts.clone(),
@@ -219,7 +238,11 @@ fn dispatch(req: &VerifyRequest, plan: &Plan, store: &Store) -> Result<Vec<Compl
                     .collect::<Result<_>>()?;
                 let lane = idle.pop().unwrap();
                 queues[lane]
-                    .send(Job { index, deps })
+                    .send(Job {
+                        index,
+                        deps,
+                        retain: false,
+                    })
                     .context("worker queue closed")?;
             }
             let (index, result) = if let Some(f) = finished {
@@ -254,7 +277,18 @@ fn run(req: &VerifyRequest) -> Result<Report> {
     let store = Store::open(&req.artifact_dir)?;
     let prepared = elapsed(start);
     let verify_start = Instant::now();
-    let done = dispatch(req, &plan, &store)?;
+    let done = dispatch(req, &plan, &store, plan.nodes.len())?;
+    finish_report(req, &plan, done, start, prepared, verify_start)
+}
+
+fn finish_report(
+    req: &VerifyRequest,
+    plan: &Plan,
+    done: Vec<Completed>,
+    start: Instant,
+    prepared: u64,
+    verify_start: Instant,
+) -> Result<Report> {
     let mut reason = None;
     let mut outcome = if done.iter().any(|r| r.0.state == State::Incomplete) {
         Outcome::Incomplete
@@ -278,7 +312,7 @@ fn run(req: &VerifyRequest) -> Result<Report> {
     }
     Ok(Report {
         outcome,
-        targets: plan.targets,
+        targets: plan.targets.clone(),
         modules: done.into_iter().map(|r| r.0).collect(),
         timings_ms: Timings {
             build: plan.build_ms,

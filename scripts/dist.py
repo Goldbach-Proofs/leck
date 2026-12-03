@@ -39,6 +39,10 @@ def package(dest):
             raise RuntimeError("binary version differs from Cargo package")
         if output(tree / "bin/leck-worker", "version") != output("lean", "--githash"):
             raise RuntimeError("worker toolchain differs from project")
+        capabilities = json.loads(output(tree / "bin/leck-worker", "capabilities"))
+        if (capabilities.get("protocol"), capabilities.get("theoremQueries"),
+                capabilities.get("policy"), capabilities.get("goalPolicy")) != (1, 1, False, False):
+            raise RuntimeError("release worker does not implement the standard theorem query protocol")
         for file in ("LICENSE", "README.md", "lean-toolchain"):
             shutil.copy2(ROOT / file, tree / file)
         shutil.copytree(ROOT / "docs", tree / "docs")

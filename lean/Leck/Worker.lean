@@ -1,4 +1,4 @@
-import Leck.Views
+import Leck.Query
 
 namespace Leck
 open Lean System
@@ -15,25 +15,26 @@ structure CheckRequest extends ModuleInfo where
   threads : Nat
   output : FilePath
   target : Bool
+  retain : Bool := false
+  cached : Option FilePath := none
   deriving FromJson
 
-/-- An in-process consumer may inspect the target and the already checked environment.
-    The input declarations are provided for provenance, while lookups use the kernel result. -/
-structure VerifiedModule where
-  name : Name
-  env : Kernel.Environment
-  input : ModuleData
-  dependencies : Array Dependency
-  owners : NameMap Name
-
 abbrev Policy := VerifiedModule → IO (Except String Json)
+
+structure CheckedPrefix where
+  dep : Dependency
+  env : Kernel.Environment
+  owners : NameMap Name
+  uniform : Bool
 
 structure WorkerState where
   roots : Array String := #[]
   basis : Environment
+  foundation : Environment
   pinned : NameSet
-  prefixEnvs : Array (Dependency × Kernel.Environment × NameMap Name) := #[]
+  prefixEnvs : Array CheckedPrefix := #[]
   loaded : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion) := {}
+  last : Option VerifiedModule := none
 
 private def response (state : String) (fields : List (String × Json)) : Json :=
   Json.mkObj (("state", toJson state) :: fields)
@@ -56,6 +57,7 @@ private def replayError (e : IO.Error) : Json :=
 unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
     (onReplay : IO Unit := pure ()) : IO Json := do
+  state.modify fun s => {s with last := none}
   let st ← state.get
   let roots := (req.external.filter (fun s => !st.pinned.contains s.toName)).qsort (· < ·)
   if roots != st.roots then
@@ -64,14 +66,16 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
   let st ← state.get
   let mut common := 0
   while common < min st.prefixEnvs.size req.deps.size do
-    let some (prev, _, _) := st.prefixEnvs[common]? | break
+    let some prefixEnv := st.prefixEnvs[common]? | break
+    let prev := prefixEnv.dep
     let next := req.deps[common]!
-    if prev.object != next.object || prev.name != next.name then break
+    if prev.object != next.object || prev.name != next.name || prev.key != next.key then break
     common := common + 1
   let mut history := st.prefixEnvs.extract 0 common
   let mut conflict : Option String := none
-  let mut env := history.back?.map (·.2.1) |>.getD st.basis.toKernelEnv
-  let mut owners := history.back?.map (·.2.2) |>.getD {}
+  let mut env := history.back?.map (·.env) |>.getD st.basis.toKernelEnv
+  let mut owners := history.back?.map (·.owners) |>.getD {}
+  let mut uniform := history.back?.map (·.uniform) |>.getD true
   for dep in req.deps.extract common req.deps.size do
     let cached ← match (← state.get).loaded[dep.object]? with
       | some a => pure a
@@ -79,12 +83,16 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
         let a ← CompactedRegion.read (α := Array ConstantInfo) dep.object #[]
         state.modify fun s => {s with loaded := s.loaded.insert dep.object a}
         pure a
+    uniform := uniform && dep.parts.size == 1
+    for c in cached.1 do
+      if uniform then
+        if let some previous := env.find? c.name then
+          if previous != c then uniform := false
+      if !owners.contains c.name then owners := owners.insert c.name dep.name.toName
     if conflict.isNone then
       try env ← restore env cached.1
       catch e => conflict := some e.toString
-    for c in cached.1 do
-      if !owners.contains c.name then owners := owners.insert c.name dep.name.toName
-    if conflict.isNone then history := history.push (dep, env, owners)
+    if conflict.isNone then history := history.push ⟨dep, env, owners, uniform⟩
   state.modify fun s => {s with prefixEnvs := history}
   let data ← readInput req.parts
   unless data.imports == req.imports do
@@ -97,21 +105,30 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
       if (env.find? n).isNone then table else
         let owner := (env.const2ModIdx[n]?.bind (fun i => env.header.moduleNames[i.toNat]?)).getD original
         if imported.contains owner then table.insert n owner else table
-  onReplay
-  let checked ← try replay env data.constants req.threads catch e =>
-    return replayError e
+  let checked ← if let some cached := req.cached then do
+    let (delta, _) ← CompactedRegion.read (α := Array ConstantInfo) cached #[]
+    pure ⟨← restore env delta, delta, #[]⟩
+  else do
+    onReplay
+    try replay env data.constants req.threads catch e => return replayError e
   try validateExports req.parts checked.env
   catch e => return replayError e
   let mut verdict := Json.null
   if req.target then
     for c in checked.delta do owners := owners.insert c.name req.name.toName
-    let evaluated ← policy ⟨req.name.toName, checked.env, data, req.deps, owners⟩
+    let verified : VerifiedModule := {
+      name := req.name.toName, env := checked.env, input := data
+      dependencies := req.deps, owners, foundation := st.foundation
+      uniformImports := uniform && req.parts.size == 1 && conflict.isNone }
+    let evaluated ← policy verified
     match evaluated with
     | .ok report => verdict := report
     | .error reason => return err "rejected" reason
-  discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
-  return response "replayed" ([("policy", verdict), ("spans", toJson checked.spans),
-    ("declarations", toJson checked.delta.size)] ++
+    if req.retain then state.modify fun s => {s with last := some verified}
+  if req.cached.isNone then
+    discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
+  return response (if req.cached.isSome then "reused" else "replayed") ([("policy", verdict), ("spans", toJson checked.spans),
+    ("declarations", toJson checked.delta.size)] ++ (if req.retain then [("extraRoots", toJson roots)] else []) ++
     (conflict.map (fun msg => [("reason", toJson s!"rechecked import closure: {msg}")])).getD [])
 
 def decode [FromJson α] (line : String) : IO α :=
@@ -123,17 +140,27 @@ private def writeReply (j : Json) : IO Unit := do
   out.flush
 
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
-unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null)) : IO Unit := do
+unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
+    (onGoal : Option GoalPolicy := none) : IO Unit := do
   let input ← IO.getStdin
   let config : WorkerConfig ← decode (← input.getLine)
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
-  let state ← IO.mkRef {basis, pinned : WorkerState}
+  let state ← IO.mkRef {basis, pinned, foundation := basis : WorkerState}
   writeReply (response "ready" [("githash", toJson Lean.githash)])
   repeat
     let line ← input.getLine
     if line.isEmpty then break
-    try writeReply (← verifyModule config state (← decode line) policy (writeReply (response "running" [])))
+    try
+      let message ← IO.ofExcept (Json.parse line)
+      if let .ok request := message.getObjVal? "query" then
+        let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
+        let regions ← IO.mkRef #[]
+        try writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal)
+        finally for region in (← regions.get).reverse do region.free
+      else
+        writeReply (← verifyModule config state (← IO.ofExcept (fromJson? message)) policy
+          (writeReply (response "running" [])))
     catch e => writeReply (err "incomplete" e.toString)
 
 end Leck

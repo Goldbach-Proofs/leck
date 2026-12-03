@@ -55,6 +55,33 @@ A worker acquires the key's lock and checks the record and the bytes of its obje
 
 ## Share between jobs and machines
 
+### Upgrade a v0.1.0 store
+
+Point v0.2.0 at the existing store. Both versions use the same module key and format. `verify` reads the existing module records directly. The first `inspect` backfills declaration facts from the checked objects. The first `match` also issues a goal in the trusted foundation.
+
+```sh
+leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store" --json
+leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store" --json
+```
+
+With the released diamond fixture, all four modules are reused on both calls. The first audit visits declarations. The second reports `audit.visited = 0`. The regression uses records and objects produced by the published v0.1.0 executable. [Fixture fingerprints](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/tests/fixtures/v010/manifest.json)
+
+```mermaid
+flowchart LR
+    A["Submission A"] --> D["Shared checked dependency"]
+    B["Submission B"] --> D
+    D --> F["Declaration axiom facts"]
+    G["Authoritative goal text + foundation"] --> P["Frozen proposition"]
+    B --> W["New kernel witness"]
+    P --> W
+```
+
+Changing the proposition affects the goal and witness. Changing a proof can change its axioms while preserving its displayed theorem type. Leck qualifies each target audit by its module record and the effective ordered import view. When flat imports agree on the full contents of every overlapping declaration, it can also reuse the contributing module's facts across different submissions. A conflicting proof binding or split-module visibility selects the exact-view cache. A matching name and type alone cannot establish axiom provenance.
+
+The `queries/` subdirectory has its own `records/`, `objects/`, `locks/` and `staging/`. Records identify a frozen goal, a target audit, an exact import view or facts owned by a dependency. Source text, toolchain, architecture, trusted roots and foundation identity bind goal issuance. Portable goal descriptions additionally bind the resulting object's digest. Query records use independent format domains so a change in audit semantics can leave kernel replay records intact. Truncated or missing objects trigger recomputation. A failed or interrupted audit cannot supply an empty axiom set.
+
+### Shared filesystem requirements
+
 Use the same `--artifact-dir` from both checkouts. A mounted store must implement advisory file locking **across clients**, atomic rename within a filesystem and coherent reads. Only trusted verifier processes and administrators should have write access. Hashes detect damaged or mismatched objects. The authority to issue a successful record comes from the writer.
 
 The Linux release was exercised with two independent NFSv4.1 clients, a host and a KVM guest. The guest held the lock while the host requested the same missing module. The guest reported one replay and the host reported zero. With the tested VirtioFS configuration, a guest lock did not exclude a writer on the host's backing directory. Check the mount actually used by your workers and give them a common service UID or equivalent access to newly created files.
@@ -64,11 +91,12 @@ To check your mount, run `flock -x "$store/probe.lock" sleep 30` on one machine.
 For offline transfer, copy a completed store's records and objects to another compatible machine. This example takes a copy after writers have finished:
 
 ```sh
-tar -C "$store" -czf leck-cache.tar.gz records objects
+leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store"
+tar -C "$store" -czf leck-cache.tar.gz records objects queries/records queries/objects
 # On the receiving machine, with the matching Lean toolchain and compiled project:
 mkdir -p "$HOME/leck-cache"
 tar -C "$HOME/leck-cache" -xzf leck-cache.tar.gz
-leck +Diamond.Main --no-build --artifact-dir "$HOME/leck-cache" --json
+leck inspect +Diamond.Main --no-build --theorem Diamond.result --artifact-dir "$HOME/leck-cache" --json
 ```
 
 The receiver recreates its lock and staging directories. An exported `.leck` file is a single record. Include its object and the record/object pairs for its full dependency closure. Compilation artifacts are supplied separately through Lake or a prepared manifest.
