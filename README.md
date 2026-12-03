@@ -83,6 +83,19 @@ leck match +Submission --theorem Submission.answer --expect target.txt
 
 The first match returns `matched`, `matches_goal: true` and `axioms: []`. The second returns `goal_mismatch` and exits with status 1. Each platform can apply its own allowlist to the reported axioms. [Theorems and goals](docs/theorems-and-goals.md)
 
+### Batch judging with the experimental Rust example
+
+The `judge` Cargo example checks several submissions against one goal in a single session. From the root of an `experiment/resident-imports` checkout, give it a prepared manifest for the shared dependencies (`library.json`), the artifact store, the expected proposition and a manifest/theorem pair for each submission.
+
+```sh
+lake build leck-worker
+LECK_WORKER="$PWD/.lake/build/bin/leck-worker" cargo run --release --example judge -- \
+  --pin-imports library.json ./store expected.txt \
+  first.json First.answer second.json Second.answer
+```
+
+`--pin-imports` snapshots the verified dependencies once. Use `--warm-imports` to also load them into the first worker during setup. `--max-requests N` sets how many submissions a worker handles before replacement. [Prepared manifests and session API](docs/pinned-imports.md)
+
 ## How verification works
 
 ![Algebra and Bounds reuse Shared and run in parallel. Once their checks finish, four threads can replay independent declaration groups inside Main.](docs/architecture.svg)
