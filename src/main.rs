@@ -1,10 +1,47 @@
-use anyhow::{Context, Result, ensure};
-use clap::Parser;
-use leck::{Inputs, PreparedModules, Report, State, TargetReplay, VerifyRequest};
-use std::{fs::File, path::PathBuf, process::ExitCode};
+use anyhow::{Result, ensure};
+use clap::{Args as ClapArgs, Parser, Subcommand};
+use leck::{Inputs, PreparedModules, Report, State, TargetReplay, TheoremReport, VerifyRequest};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
-#[command(version, about = "Incremental kernel verification for Lean 4")]
+#[command(
+    version,
+    about = "Incremental kernel verification for Lean 4",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    legacy: Args,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Replay project declarations with Lean's kernel (also the default command).
+    Verify(Args),
+    /// Report a target theorem's checked type and transitive axioms.
+    Inspect(TheoremArgs),
+    /// Check a theorem against an authoritative proposition. The host decides which axioms it allows.
+    Match {
+        #[command(flatten)]
+        query: TheoremArgs,
+        /// UTF-8 file containing one Lean proposition in the trusted foundation.
+        #[arg(long, value_name = "FILE")]
+        expect: PathBuf,
+    },
+}
+
+#[derive(ClapArgs)]
+struct TheoremArgs {
+    #[command(flatten)]
+    input: Args,
+    /// Fully qualified theorem declared by the selected target.
+    #[arg(long, value_name = "NAME")]
+    theorem: String,
+}
+
+#[derive(ClapArgs)]
 struct Args {
     /// A Lake module (+Foo.Bar) or source path. Omit to check the root package.
     target: Option<String>,
@@ -40,21 +77,7 @@ fn request(a: &Args) -> Result<VerifyRequest> {
         "parallelism limits must be positive"
     );
     let inputs = if let Some(path) = &a.prepared {
-        let mut input: PreparedModules = serde_json::from_reader(
-            File::open(path).with_context(|| format!("reading {}", path.display()))?,
-        )?;
-        let directory = path
-            .canonicalize()?
-            .parent()
-            .context("manifest has no parent directory")?
-            .to_owned();
-        for binding in &mut input.modules {
-            binding.path = directory.join(&binding.path);
-        }
-        for root in &mut input.baseline.search_path {
-            *root = directory.join(&*root);
-        }
-        Inputs::PreparedModules(input)
+        Inputs::PreparedModules(PreparedModules::read(path)?)
     } else {
         Inputs::LakeProject {
             directory: std::env::current_dir()?,
@@ -80,8 +103,7 @@ fn request(a: &Args) -> Result<VerifyRequest> {
         worker: None,
     })
 }
-fn main() -> ExitCode {
-    let args = Args::parse();
+fn verify(args: Args) -> ExitCode {
     let report = match request(&args) {
         Ok(r) => leck::verify(&r),
         Err(e) => Report::incomplete(format!("{e:#}")),
@@ -114,4 +136,42 @@ fn main() -> ExitCode {
         );
     }
     ExitCode::from(report.exit_code())
+}
+
+fn query(args: TheoremArgs, expect: Option<PathBuf>) -> ExitCode {
+    let report = match request(&args.input) {
+        Ok(req) => leck::query_theorem(&req, &args.theorem, expect.as_deref()),
+        Err(e) => TheoremReport::incomplete(&args.theorem, "setup", format!("{e:#}")),
+    };
+    if args.input.json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).expect("serializable theorem report")
+        );
+    } else {
+        if let Some(ty) = &report.ty {
+            println!("{} : {ty}", report.theorem);
+        }
+        if let Some(axioms) = &report.axioms {
+            println!("axioms: [{}]", axioms.join(", "));
+        }
+        println!("{:?} ({})", report.verification.outcome, report.code);
+        if let Some(reason) = &report.verification.reason {
+            eprintln!("{reason}");
+        }
+    }
+    ExitCode::from(report.verification.exit_code())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        None => verify(cli.legacy),
+        Some(Command::Verify(args)) => verify(args),
+        Some(Command::Inspect(args)) => query(args, None),
+        Some(Command::Match {
+            query: args,
+            expect,
+        }) => query(args, Some(expect)),
+    }
 }

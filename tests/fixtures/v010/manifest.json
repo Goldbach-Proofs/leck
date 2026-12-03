@@ -1,0 +1,27 @@
+{
+  "release": "v0.1.0",
+  "archive_sha256": "5f5d66c3cb2efa061a760bdbefb93969f78314c607755f2468fdda365e2768a3",
+  "fixture_sha256": "8107d2cf1e0d06d56df5c3259f8e37087724a0ef4ae7fe231350caeb83c31ad8",
+  "modules": {
+    "Diamond.Bounds": {
+      "key": "621f53d5605b129f15902a6c83ac54c241b8da1db949bff54ba5a7b1a298b2f6",
+      "object": "818dfc643593802b461b601094ce1ba67680c5c7727f0109d285a478f163ccc8",
+      "bytes": 1616
+    },
+    "Diamond.Main": {
+      "key": "69e0c286be41431dbd8f0ba1c329d56b5c92094875112476a3a1bad5e303134c",
+      "object": "b21575711be5833ee00f37ac94e64853921ee882f944cc884285e170a7096319",
+      "bytes": 3176
+    },
+    "Diamond.Shared": {
+      "key": "6ddbdc9d727c8b131eeb418819cec7b31de3823c165edcb35f42d4e76d49d024",
+      "object": "91b434ca9cbfebafcbd5515393b7578261d1b61fd74cdd8cd3803ce6a77a2e47",
+      "bytes": 29144
+    },
+    "Diamond.Algebra": {
+      "key": "b0c9aa591ce438254e019afecd8c066c41291fd09d34283fc64d46e88da7c7bd",
+      "object": "6e119b8595f953b63b8006a1b9c01cd439556c21b687543e1048abc80a85875e",
+      "bytes": 2256
+    }
+  }
+}

@@ -28,6 +28,27 @@ pub struct PreparedModules {
     pub baseline: Baseline,
 }
 
+impl PreparedModules {
+    /// Read a controller-owned manifest. Resolve artifact paths relative to that file.
+    pub fn read(path: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let mut input: Self = serde_json::from_reader(
+            std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?,
+        )?;
+        let absolute = path.canonicalize()?;
+        let directory = absolute
+            .parent()
+            .context("manifest has no parent directory")?;
+        for binding in &mut input.modules {
+            binding.path = directory.join(&binding.path);
+        }
+        for root in &mut input.baseline.search_path {
+            *root = directory.join(&*root);
+        }
+        Ok(input)
+    }
+}
+
 /// The host owns these immutable directories. Identity is its independently established
 /// SHA-256 digest of the complete trusted foundation, including its transitive inputs.
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +125,7 @@ pub struct ModuleReport {
     pub policy: serde_json::Value,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Timings {
     pub build: u64,
     pub prepare: u64,
@@ -112,7 +133,7 @@ pub struct Timings {
     pub total: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub outcome: Outcome,
     pub targets: Vec<String>,

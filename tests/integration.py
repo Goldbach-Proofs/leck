@@ -185,6 +185,14 @@ def main(tmp):
     (source / "Left.lean").write_text("theorem sharedTheorem : True := True.intro\n")
     (source / "Right.lean").write_text("axiom Alternative.assumption : True\ntheorem sharedTheorem : True := Alternative.assumption\n")
     (source / "Join.lean").write_text("import Overlap.Left\nimport Overlap.Right\ntheorem result : True := sharedTheorem\n")
+    def inspected(module, name):
+        return json.loads(command([CLI, "inspect", "+" + module, "--theorem", name,
+                                   "--artifact-dir", store, "--json"], overlap))["axioms"]
+    assert inspected("Overlap.Left", "sharedTheorem") == []
+    assert inspected("Overlap.Right", "sharedTheorem") == ["Alternative.assumption"]
+    assert inspected("Overlap.Join", "result") == ["Alternative.assumption"]
+    (source / "Reverse.lean").write_text("import Overlap.Right\nimport Overlap.Left\ntheorem reverseResult : True := sharedTheorem\n")
+    assert inspected("Overlap.Reverse", "reverseResult") == []
     probe = ROOT / "tests/fixtures/Provenance.lean"
     env = dict(env, LECK_TEST_POLICY=str(probe))
     conflict = run(overlap, store, "+Overlap.Join", env=env)

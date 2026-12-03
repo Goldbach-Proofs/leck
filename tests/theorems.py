@@ -1,0 +1,116 @@
+"""Exercise theorem provenance, frozen goals, independent axiom oracles and shared caches."""
+import json
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+
+from integration import CLI, FIXTURE, binding, command, row
+
+
+def suite(tmp):
+    project, store = tmp / "project", tmp / "store"
+    shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns(".lake"))
+    src = project / "Diamond"
+    (src / "Trust.lean").write_text(
+        "axiom Trust.first : True\naxiom Trust.unused : False\n"
+        "theorem Trust.indirect : True := Trust.first\n")
+    (src / "Extra.lean").write_text("def unrelatedValue : Nat := 42\n")
+    (src / "One.lean").write_text(
+        "import Diamond.Trust\n"
+        "theorem One.good : 1 + 1 = 2 := rfl\n"
+        "theorem One.assumed : True := Trust.indirect\n"
+        "theorem One.unfinished : True := by sorry\n"
+        "theorem One.poly.{u} : ∀ (α : Type u) (x : α), x = x := fun _ _ => rfl\n")
+    (src / "Two.lean").write_text(
+        "import Diamond.Extra\nimport Diamond.Trust\ntheorem Two.other : True := Trust.indirect\n")
+    goal = tmp / "official.txt"
+    goal.write_text("Nat.succ 1 = 2\n")
+
+    legacy = FIXTURE.parent / "v010"
+    old_store = tmp / "old-store"
+    metadata = json.loads((legacy / "manifest.json").read_text())
+    archive = legacy / "diamond.tar.gz"
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == metadata["fixture_sha256"]
+    with tarfile.open(archive) as cache:
+        cache.extractall(old_store, filter="data")
+    initial = json.loads(command([CLI,"inspect","+Diamond.Main","--theorem","Diamond.result",
+                                  "--artifact-dir",old_store,"--json"],project))
+    assert initial["audit"]["visited"] > 0 and all(m["state"] == "reused" and
+        m["key"] == metadata["modules"][m["name"]]["key"] for m in initial["modules"]), initial
+    repeated = json.loads(command([CLI,"inspect","+Diamond.Main","--theorem","Diamond.result",
+                                   "--artifact-dir",old_store,"--json"],project))
+    assert repeated["audit"]["visited"] == 0 and repeated["axioms"] == initial["axioms"]
+
+    def query(mode, target, name, *opts, code=0, cache=store):
+        data = json.loads(command([CLI, mode, target, "--theorem", name, "--artifact-dir", cache,
+                                   "--json", *opts], project, status=code))
+        assert data["outcome"] == {0:"verified",1:"rejected",2:"incomplete"}[code], data
+        return data
+
+    first = query("match", "+Diamond.One", "One.good", "--expect", goal, "--fresh")
+    assert first["matches_goal"] and first["axioms"] == [] and not first["goal_cache_hit"], first
+    assert first["audit"]["visited"] > 0 and first["goal_references"], first
+    moved = tmp / "same-statement.txt"
+    shutil.copyfile(goal, moved)
+    warm = query("match", "Diamond/One.lean", "One.good", "--expect", moved, "--no-build")
+    assert warm["goal"] == first["goal"] and warm["goal_cache_hit"] and not warm["audit"]["visited"]
+    assert all(m["replay_count"] == 0 for m in warm["modules"])
+    moved.write_text("False")
+    wrong = query("match", "+Diamond.One", "One.good", "--expect", moved, code=1)
+    assert wrong["code"] == "goal_mismatch" and wrong["matches_goal"] is False
+    assert wrong["goal"] != first["goal"] and row(wrong, "Diamond.One")["state"] == "reused"
+
+    for value in ["Nat", "True\ntheorem smuggled : True := trivial", "Trust.indirect"]:
+        moved.write_text(value)
+        bad = query("match", "+Diamond.One", "One.good", "--expect", moved, code=2)
+        assert bad["stage"] == "goal" and "matches_goal" not in bad and "axioms" not in bad, bad
+    moved.write_bytes(b"\xff")
+    assert query("match", "+Diamond.One", "One.good", "--expect", moved, code=2)["stage"] == "goal"
+    for name, reason in [("Trust.indirect","wrong_owner"), ("Trust.noSuch","unknown_theorem")]:
+        assert query("inspect", "+Diamond.One", name, code=1)["code"] == reason
+    assert query("inspect", "+Diamond.Trust", "Trust.first", code=1)["code"] == "not_a_theorem"
+
+    isolated = tmp / "shared"
+    assumed = query("inspect", "+Diamond.One", "One.assumed", cache=isolated)
+    assert assumed["axioms"] == ["Trust.first"], assumed
+    second = query("inspect", "+Diamond.Two", "Two.other", cache=isolated)
+    assert second["axioms"] == assumed["axioms"] and second["audit"]["shared"] > 0, second
+    assert query("inspect", "+Diamond.One", "One.unfinished")["axioms"] == ["sorryAx"]
+    probe = tmp / "Axioms.lean"
+    probe.write_text("import Diamond.One\n#print axioms One.assumed\n#print axioms One.unfinished\n")
+    oracle = command(["lake","env","lean",probe], project)
+    assert "[Trust.first]" in oracle and "[sorryAx]" in oracle, oracle
+    moved.write_text("∀ (α : Type v) (x : α), x = x")
+    assert query("match", "+Diamond.One", "One.poly", "--expect", moved)["matches_goal"]
+
+    manifest = tmp / "prepared.json"
+    manifest.write_text(json.dumps({"targets":["Diamond.One"],"modules":[
+        binding(project, m) for m in ("Diamond.One","Diamond.Trust")]}))
+    prepared = json.loads(command([CLI,"inspect","--prepared",manifest,"--theorem","One.assumed",
+                                   "--artifact-dir",isolated,"--json"],project))
+    assert prepared["axioms"] == assumed["axioms"] and not prepared["audit"]["visited"]
+
+    concurrent = tmp / "concurrent"
+    def inspect(_):
+        return query("inspect", "+Diamond.One", "One.assumed", "--no-build", cache=concurrent)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pair = list(pool.map(inspect, range(2)))
+    assert all(r["axioms"] == ["Trust.first"] for r in pair)
+    for record in (concurrent / "queries/records").glob("*.leck"):
+        r = json.loads(record.read_text())
+        if r["module"] in {"target-audit","import-audit","owner-audit"}:
+            (concurrent / "queries/objects" / r["object"]).write_bytes(b"damage")
+    repaired = inspect(None)
+    assert repaired["axioms"] == ["Trust.first"] and repaired["audit"]["visited"] > 0, repaired
+    (src / "Trust.lean").write_text("axiom Trust.second : True\ntheorem Trust.indirect : True := Trust.second\n")
+    changed = query("inspect", "+Diamond.One", "One.assumed", cache=isolated)
+    assert changed["axioms"] == ["Trust.second"] and changed["audit"]["visited"] > 0, changed
+    print("independent axiom oracle, target ownership, goal binding and cache recovery passed", flush=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        suite(Path(temp))

@@ -93,6 +93,9 @@ def compare(args, env):
                        + ' "$@" ;;\n*) exec ' + shlex.quote(str(args.worker)) + ' "$@" ;;\nesac\n')
     wrapper.chmod(0o755)
     rows = json.loads((scratch / "fixtures/cases.json").read_text())
+    # The host admits the immutable definitions root before issuing statements against it.
+    measured([args.policy_worker, "validate-foundation"], env, scratch,
+             scratch / "logs" / (args.phase + ".foundation"), {0})
     results = []
     for label, name, kind, accepted in rows:
         if args.phase == "small" and label in ("grh", "mixed"):
@@ -106,16 +109,23 @@ def compare(args, env):
             mode = ["--check-with-grh" if label == "grh" else "--check-with-mixed"]
         log = scratch / "logs" / (label + ".gold")
         expected = {0} if accepted else {1}
-        golden, reference = measured([checker, *mode, name, stmt, kind], env, scratch, log, expected | {4})
+        if args.reference_log_dir:
+            prior = args.reference_log_dir
+            golden = (prior / (label + ".out")).read_text()
+            reference = json.loads((prior / (label + ".json")).read_bytes())
+            assert reference["exit"] in expected and golden.strip(), label
+        else:
+            golden, reference = measured([checker, *mode, name, stmt, kind], env, scratch, log, expected | {4})
         if reference["exit"] == 4:
             reference["cache_fallback"] = True
             fallback_log = scratch / "logs" / (label + ".gold.full")
             golden, fallback = measured([checker, name, stmt, kind], env, scratch, fallback_log, expected)
             reference["fallback"] = fallback
         runs = []
-        for attempt in range(2 if accepted else 1):
+        for attempt in range(4 if label in ("grh", "mixed") else 2 if accepted else 1):
             log = scratch / "logs" / f"{label}.leck.{attempt}.json"
-            data, cost = measured([args.cli, "--prepared", scratch / "fixtures" / (label + ".json"),
+            data, cost = measured([args.cli, "match", "--theorem", name, "--expect", stmt,
+                                   "--prepared", scratch / "fixtures" / (label + ".json"),
                                    "--artifact-dir", scratch / "store", "--fresh", "-j1", "-t1", "--json"],
                 dict(env, LECK_WORKER=str(scratch / "policy-worker"), FIXTURE_STATEMENT=str(stmt), FIXTURE_KIND=kind),
                 scratch, log, expected)
@@ -130,22 +140,30 @@ def compare(args, env):
                         return local.read_bytes()
                     return manifest.trusted_source(args.project, n).read_bytes()
                 expected_manifest = manifest.build_manifest(golden, name, proof, read, kind)
-                actual_manifest = manifest.build_manifest("\n".join(target["policy"]), name, proof, read, kind)
+                assert reply["matches_goal"] and reply["code"] == "matched", reply
+                actual_manifest = manifest.build_manifest("\n".join(reply["policy"]), name, proof, read, kind)
                 assert expected_manifest == actual_manifest, label
+                reference_axioms = re.search(r"; axioms \[([^\]]*)\]", golden).group(1)
+                assert sorted(filter(None, map(str.strip, reference_axioms.split(",")))) == sorted(reply["axioms"])
                 if label == "cut":
                     assert len(actual_manifest["children"]) == 2
                 cost["manifest_sha256"] = hashlib.sha256(json.dumps(actual_manifest, sort_keys=True).encode()).hexdigest()
             else:
                 def reject(text):
                     return re.search(r"REJECTED \(([^)]+)\)", text).group(1)
-                assert reject(golden) == reject(target["reason"]), (golden, target)
+                actual = "statement" if reply["code"] == "goal_mismatch" else reject(reply["reason"])
+                assert reject(golden) == actual, (golden, reply)
                 cost["class"] = reject(golden)
             deps = [m for m in reply["modules"] if m["name"] != name]
-            cost.update(dependencies=len(deps), replayed_imports=sum(m["replay_count"] for m in deps))
+            cost.update(dependencies=len(deps), replayed_imports=sum(m["replay_count"] for m in deps),
+                        target_replays=target["replay_count"], audit=reply["audit"], code=reply["code"],
+                        goal_cache_hit=reply["goal_cache_hit"], axioms=reply.get("axioms"),
+                        timings_ms=reply["timings_ms"])
             if label in ("grh", "mixed"):
                 assert len(deps) == (803 if label == "grh" else 805), (label, len(deps))
-            if attempt == 1:
+            if attempt >= 1:
                 assert all(m["state"] == "reused" and m["replay_count"] == 0 for m in deps), label
+                assert reply["audit"]["visited"] == 0 and reply["goal_cache_hit"], label
             if label == "mixed":
                 assert {m["name"] for m in deps} >= {"Main", *COMMUNITY}
             runs.append(cost)
@@ -160,6 +178,8 @@ def main():
     for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
         p.add_argument("--" + n, type=Path, required=True)
     p.add_argument("--reference-cache", action="store_true", help="use the reference checker's /replay-in view")
+    p.add_argument("--reference-log-dir", type=Path,
+                   help="compare against previously measured .out and .json files from the same immutable inputs")
     p.add_argument("--policy-worker", type=Path, required=True, help="native executable built by build-policy.sh")
     args = p.parse_args()
     for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):

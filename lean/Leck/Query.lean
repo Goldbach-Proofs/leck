@@ -1,0 +1,149 @@
+import Leck.Audit
+import Leck.Goal
+import Leck.Views
+
+namespace Leck
+open Lean System
+
+structure VerifiedModule where
+  name : Name
+  env : Kernel.Environment
+  input : ModuleData
+  dependencies : Array Dependency
+  owners : NameMap Name
+  /-- The host-selected authority before adding any submission dependencies. -/
+  foundation : Environment
+  /-- A flat import union in which every occurrence of a declaration has identical content. -/
+  uniformImports : Bool
+
+/-- A host may derive its requested goal and add a receipt using verified facts.
+    The worker always checks the resulting witness in the retained kernel environment. -/
+abbrev GoalPolicy := VerifiedModule → TheoremVal → Goal → Array Name →
+    IO (Except String (Goal × Json))
+
+structure AuditFiles where
+  input : Option FilePath := none
+  output : FilePath
+  deriving FromJson
+
+structure TheoremRequest where
+  theoremName : String
+  goal : Option FilePath := none
+  importsCache : AuditFiles
+  targetCache : AuditFiles
+  shared : Array (String × AuditFiles) := #[]
+  deriving FromJson
+
+private abbrev Entries := Array (Name × Array Name)
+
+private unsafe def mapObject {α : Type} [Nonempty α] (regions : IO.Ref (Array CompactedRegion))
+    (path : FilePath) : IO α := do
+  let (value, region) ← CompactedRegion.read (α := α) path #[]
+  regions.modify (·.push region)
+  return value
+
+private unsafe def readFacts (regions : IO.Ref (Array CompactedRegion)) (source : Option FilePath) : IO AxiomTable := do
+  let some p := source | return {}
+  let items : Entries ← mapObject regions p
+  return Std.HashMap.ofList items.toList
+
+private unsafe def saveFacts (p : FilePath) (table : AxiomTable) : IO Unit := do
+  let entries : Entries := table.toArray
+  discard <| CompactedRegion.save p `Leck.audit entries #[] none
+
+private def printType (env : Kernel.Environment) (type : Expr) : IO String := do
+  let ctx : Core.Context := {fileName := "<verified theorem>", fileMap := default}
+  let (fmt, _) ← ((Meta.ppExpr type).run' {} {}).toIO ctx {env := .ofKernelEnv env}
+  return toString fmt
+
+private def result (state code : String) (fields : List (String × Json)) : Json :=
+  Json.mkObj <| [("state", toJson state), ("code", toJson code)] ++ fields
+
+unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
+    (regions : IO.Ref (Array CompactedRegion))
+    (policy : Option GoalPolicy := none) : IO Json := do
+  let n := req.theoremName.toName
+  let some raw := v.input.constants.find? (·.name == n)
+    | return result "rejected" (if (v.env.find? n).isSome then "wrong_owner" else "unknown_theorem") []
+  unless raw matches .thmInfo _ do return result "rejected" "not_a_theorem" []
+  unless v.owners.find? n == some v.name do return result "rejected" "wrong_owner" []
+  let some (.thmInfo thm) := v.env.find? n | return result "incomplete" "missing_checked_theorem" []
+  let start ← IO.monoMsNow
+  let trace := (← IO.getEnv "LECK_TRACE_QUERY") == some "1"
+  let mark (phase : String) : IO Unit := if trace then IO.eprintln s!"leck: {phase}" else pure ()
+  let previous ← readFacts regions req.importsCache.input
+  let localFacts ← readFacts regions req.targetCache.input
+  let mut known := previous
+  for (k, val) in localFacts do known := known.insert k val
+  let mut packs : Std.HashMap Name AxiomTable := {}
+  if v.uniformImports && !known.contains n then
+    for (owner, files) in req.shared do
+      if files.input.isSome then
+        let pack ← readFacts regions files.input
+        packs := packs.insert (if owner.isEmpty then .anonymous else owner.toName) pack
+        for (key, val) in pack do known := known.insert key val
+  mark "auditing checked declarations"
+  let (axs, state) ← match auditDeclaration v.env n known with
+    | .ok pair => pure pair
+    | .error why => return result "incomplete" "incomplete_axiom_audit" [("reason", toJson why)]
+  mark s!"audit complete ({state.visited} declarations visited)"
+  -- Keep foundation entry points and project facts, without serializing the entire mathlib map.
+  let mut boundaries : NameSet := {}
+  let mut own := localFacts
+  let mut imported := previous
+  if state.visited > 0 then
+    for (key, facts) in state.facts do
+      if known.contains key then continue
+      if v.owners.contains key then
+        if v.owners.find? key == some v.name then own := own.insert key facts
+        else imported := imported.insert key facts
+        if let some info := v.env.find? key then
+          for dep in info.getUsedConstantsAsSet do
+            unless v.owners.contains dep do boundaries := boundaries.insert dep
+    for k in boundaries do
+      if let some facts := state.facts[k]? then imported := imported.insert k facts
+  let writeImports : Bool := imported.size > previous.size
+  let writeTarget : Bool := own.size > localFacts.size
+  mark s!"writing audit summaries ({imported.size} import facts, {own.size} target facts)"
+  if writeImports then saveFacts req.importsCache.output imported
+  if writeTarget then saveFacts req.targetCache.output own
+  let mut changed : NameSet := {}
+  if v.uniformImports && !req.shared.isEmpty && state.visited > 0 then
+    for (key, facts) in imported do
+      let owner := (v.owners.find? key).getD Name.anonymous
+      let pack := packs.getD owner {}
+      unless pack.contains key do
+        packs := packs.insert owner (pack.insert key facts)
+        changed := changed.insert owner
+    for (owner, files) in req.shared do
+      let origin := if owner.isEmpty then .anonymous else owner.toName
+      if changed.contains origin then saveFacts files.output (packs.getD origin {})
+  mark "formatting checked type"
+  let fields := [("type", toJson (← printType v.env thm.type)), ("axioms", toJson axs),
+    ("visited", toJson state.visited), ("hits", toJson state.hits),
+    ("cached", toJson state.used.toList.length),
+    ("sharedHits", toJson (state.used.toList.filter fun k => !previous.contains k && !localFacts.contains k).length),
+    ("auditMs", toJson ((← IO.monoMsNow) - start)),
+    ("writeImports", toJson writeImports), ("writeTarget", toJson writeTarget)]
+  let some path := req.goal | return result "verified" "inspected" fields
+  let expected : Goal ← mapObject regions path
+  let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields
+  let policyStart ← IO.monoMsNow
+  mark "checking host policy"
+  let (goal, receipt) ← if let some host := policy then do
+    match ← host v thm expected axs with
+    | .ok g => pure g
+    | .error why => return result "rejected" "host_policy" (("reason", toJson why) :: fields)
+  else pure (expected, Json.null)
+  let witnessStart ← IO.monoMsNow
+  mark "checking kernel witness"
+  let fields := ("policyMs", toJson (witnessStart - policyStart)) :: fields
+  match matchesGoal v.env thm goal with
+  | .ok yes =>
+    return result (if yes then "verified" else "rejected") (if yes then "matched" else "goal_mismatch")
+      ([("matchesGoal", toJson yes), ("policy", if yes then receipt else Json.null),
+        ("witnessMs", toJson ((← IO.monoMsNow) - witnessStart))] ++ fields)
+  | .error e =>
+    return result "incomplete" "kernel_error" (("reason", toJson (← (e.toMessageData {}).toString)) :: fields)
+
+end Leck

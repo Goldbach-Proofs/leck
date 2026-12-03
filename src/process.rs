@@ -48,7 +48,7 @@ fn checked(result: std::process::Output) -> Result<Vec<u8>> {
 
 pub(crate) const LEAN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 
-pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool)> {
+pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool, bool)> {
     let path = if let Some(p) = explicit {
         p.to_owned()
     } else if let Some(p) = std::env::var_os("LECK_WORKER") {
@@ -65,6 +65,8 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool)> {
         protocol: u32,
         githash: String,
         policy: bool,
+        #[serde(default, rename = "theoremQueries")]
+        queries: u32,
     }
     let actual: Capabilities =
         serde_json::from_slice(&output(Command::new(&path).arg("capabilities"), None)?)?;
@@ -72,7 +74,7 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, bool)> {
         actual.protocol == 1 && actual.githash == LEAN_COMMIT,
         "worker protocol or toolchain does not match Leck"
     );
-    Ok((path, actual.policy))
+    Ok((path, actual.policy, actual.queries == 1))
 }
 
 #[derive(Deserialize)]
@@ -86,12 +88,15 @@ pub(crate) struct Reply {
     pub spans: Vec<Span>,
     #[serde(default)]
     pub policy: Value,
+    #[serde(flatten)]
+    pub fields: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     githash: Option<String>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Dependency {
+    pub key: String,
     pub name: String,
     pub object: PathBuf,
     pub parts: Vec<PathBuf>,
@@ -103,6 +108,23 @@ pub(crate) struct Worker {
     reader: BufReader<ChildStdout>,
 }
 impl Worker {
+    pub fn resident_bytes(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let status =
+                std::fs::read_to_string(format!("/proc/{}/status", self.child.id())).ok()?;
+            let line = status.lines().find_map(|s| s.strip_prefix("VmRSS:"))?;
+            line.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
     pub fn start(path: &Path, sysroot: &Path, baseline: &Baseline, threads: usize) -> Result<Self> {
         let mut command = Command::new(path);
         #[cfg(target_os = "linux")]
@@ -150,7 +172,7 @@ impl Worker {
         Ok(worker)
     }
 
-    fn request(&mut self, request: &impl Serialize) -> Result<Reply> {
+    pub(crate) fn request(&mut self, request: &impl Serialize) -> Result<Reply> {
         serde_json::to_writer(&mut self.input, request)?;
         self.input.write_all(b"\n")?;
         self.input.flush()?;
@@ -168,6 +190,7 @@ impl Worker {
                     replay_count,
                     spans: Vec::new(),
                     policy: Value::Null,
+                    fields: Default::default(),
                     githash: None,
                 });
             }
@@ -186,16 +209,21 @@ impl Worker {
         &mut self,
         node: &Node,
         deps: &[Dependency],
-        external: &[String],
         threads: usize,
         target: bool,
-        out: &Path,
+        output: &CheckOutput<'_>,
     ) -> Result<Reply> {
         self.request(
             &json!({"name":node.name,"parts":node.parts,"imports":node.imports,
-            "external":external,"deps":deps,"threads":threads,"target":target,"output":out}),
+            "external":node.external,"deps":deps,"threads":threads,"target":target,
+            "output":output.path,"retain":output.retain,"cached":output.cached}),
         )
     }
+}
+pub(crate) struct CheckOutput<'a> {
+    pub path: &'a Path,
+    pub retain: bool,
+    pub cached: Option<PathBuf>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
