@@ -31,6 +31,7 @@ structure WorkerState where
   roots : Array String := #[]
   basis : Environment
   foundation : Environment
+  goalEnvironment : IO Environment
   pinned : NameSet
   prefixEnvs : Array CheckedPrefix := #[]
   loaded : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion) := {}
@@ -135,7 +136,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     for c in checked.delta do owners := owners.insert c.name req.name.toName
     let verified : VerifiedModule := {
       name := req.name.toName, env := checked.env, input := data
-      dependencies := req.deps, owners, foundation := st.foundation
+      dependencies := req.deps, owners, foundation := st.foundation, goalEnvironment := st.goalEnvironment
       uniformImports := prepared.uniform && req.parts.size == 1 && conflict.isNone }
     let evaluated ← policy verified
     match evaluated with
@@ -179,6 +180,18 @@ private def classifyImports (config : WorkerConfig) (pinned : NameSet) (req : Im
   finally
     searchPathRef.set oldPath
 
+private unsafe def issuerEnvironment (config : WorkerConfig) (slot : IO.Ref (Option Environment)) :
+    IO Environment := do
+  if let some env ← slot.get then return env
+  let original ← searchPathRef.get
+  try
+    searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
+    enableInitializersExecution
+    let env ← goalEnvironment config.foundation
+    slot.set (some env)
+    return env
+  finally searchPathRef.set original
+
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
 unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
     (onGoal : Option GoalPolicy := none) (inspector : Option TheoremInspector := none) : IO Unit := do
@@ -186,8 +199,8 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let config : WorkerConfig ← decode (← input.getLine)
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
-  let state ← IO.mkRef {basis, pinned, foundation := basis : WorkerState}
-  let goalEnv ← IO.mkRef (none : Option Environment)
+  let goalEnv := issuerEnvironment config (← IO.mkRef none)
+  let state ← IO.mkRef {basis, pinned, foundation := basis, goalEnvironment := goalEnv : WorkerState}
   writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat
     let line ← input.getLine
@@ -199,13 +212,7 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
         let originalPath ← searchPathRef.get
         try
           searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
-          let env ← match ← goalEnv.get with
-            | some env => pure env
-            | none => do
-              enableInitializersExecution
-              let env ← goalEnvironment config.foundation
-              goalEnv.set (some env)
-              pure env
+          let env ← goalEnv
           let parsed : Except IO.Error Goal ←
             try pure (.ok (← prepareGoal env goal.text)) catch e => pure (.error e)
           match parsed with

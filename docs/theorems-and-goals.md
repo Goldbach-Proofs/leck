@@ -31,6 +31,13 @@ The goal environment contains the configured foundational modules. Verifying a s
 
 The batch example accepts `--reuse-goal-environment`. A service can also prepare and save official goals when publishing a specification and share their records across workers.
 
+Native policies and inspectors can borrow the same issuer environment with
+`let env ← verified.goalEnvironment`. Use it to elaborate a reference proposition
+or render terms in the foundation's notation. The worker loads its extensions on
+first use and owns the environment for the lifetime of the session. Each call to
+`Leck.prepareGoal env text` starts a fresh elaborator state. The independently
+verified target is available through `verified.env`.
+
 ## What establishes a match?
 
 ```mermaid
