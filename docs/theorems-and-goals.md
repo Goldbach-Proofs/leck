@@ -27,6 +27,17 @@ flowchart TD
 
 In this graph the reported axiom set contains only the axiom reached through the imported lemma. Importing an unrelated assumption leaves the result unchanged. An indirect use of `sorryAx` appears in the same report as any other axiom. A host can reject that proof under its own policy.
 
+For the theorem `Submission.answer : 1 + 1 = 2`, try both goal files against the same compiled module and store.
+
+```sh
+printf 'Nat.succ 1 = 2\n' > equal.txt
+printf 'False\n' > different.txt
+leck match +Submission --theorem Submission.answer --expect equal.txt --json
+leck match +Submission --theorem Submission.answer --expect different.txt --json
+```
+
+The first report contains `"code":"matched"`. The second contains `"code":"goal_mismatch"` and `"matches_goal":false`. Both report the theorem's empty axiom set. The second call reuses the same module record and audit.
+
 ## Issuing a proposition
 
 The default goal scope imports `Init`. For Mathlib notation or a platform definitions library, use a prepared manifest with the trusted roots, search directories and the host's content identity for the full foundation. Set the roots to, for example, `["Mathlib", "MyProject.Definitions"]`. The submission's own declarations and notation stay outside the goal's elaboration scope. The proposition must type-check in that original foundation, including after elaboration has introduced any temporary names. Universe parameters bind positionally when the kernel checks the witness.
@@ -40,6 +51,7 @@ A Rust host can issue a goal once with `Session::prepare_goal`, save its portabl
 | `module`, `theorem`, `type` | Selected owner, qualified name and printed checked type. |
 | `axioms` | Complete sorted proof axiom set. An empty array means the audit completed and found none. An unavailable result omits the field. |
 | `goal`, `goal_references`, `goal_axioms` | Frozen goal identity, its direct name/module pairs, and the axioms of the proposition itself. |
+| `goal_cache_hit` | Whether preparing or loading the supplied goal restored a stored object. A Rust session can use the same issued goal for many submissions after one preparation. |
 | `matches_goal` | `true` after a successful witness; `false` after a definite mismatch. An unavailable verdict omits the field. |
 | `code`, `stage` | Machine-readable result such as `matched`, `goal_mismatch`, `wrong_owner`, `not_a_theorem` or `goal_error`. |
 | `audit` | `visited` counts newly inspected declarations. `hits` includes memoization within the traversal. `cached` counts distinct previously stored facts used and `shared` counts those supplied by another compatible import view. |

@@ -10,6 +10,8 @@ Leck grew out of our work on the Goldbach proof platform, where the volume of pr
 
 We wanted one job to verify a dependency and other jobs to reuse that result, even in another checkout or on another machine. When all the remaining work was inside one large module, we also wanted idle cores to help check its independent proofs.
 
+The offline compatibility suite compares complete judgments against the original checker, including the cost of checking a fresh submission against previously verified imports. [GRH and mixed-import measurements](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/tests/compat/goldbach/README.md#v020-results)
+
 ## Quick start
 
 The Linux x86-64 release archive targets glibc 2.39 or later (Ubuntu 24.04). Install `bin/leck` and `bin/leck-worker` next to each other on your path and select Lean 4.36.0 in the project. [Downloads and SHA-256 checksum](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.2.0)
@@ -87,7 +89,6 @@ The first match returns `matched`, `matches_goal: true` and `axioms: []`. The se
 ## Guides
 
 - Inspect a theorem, freeze a proposition and interpret a mismatch. [Theorems and goals](docs/theorems-and-goals.md)
-
 - Follow a four-module project through cold replay, a warm run and a dependency change. [Artifact cache and sharing](docs/artifact-cache.md)
 - Reproduce the one- and four-thread benchmark and inspect the kernel task intervals. [Parallel replay](docs/parallel-replay.md)
 - Supply prepared inputs and check a host-defined goal in the verified environment. [Embedding Leck](docs/integration.md)

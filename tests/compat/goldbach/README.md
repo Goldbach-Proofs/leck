@@ -25,6 +25,8 @@ All results, logs, receipts and new cache entries stay in the scratch directory.
 
 To retain a baseline for multiple candidate runs on the same immutable fixtures, run the `reference` phase once. Pass `--reference-log-dir "$scratch/logs/reference"` to the following phases. For upgrade testing, seed `$scratch/store/records` and `objects` using the v0.1.0 release executable. Use a separate empty scratch store for the cold comparison. The GRH and mixed phases each contain one initial judgment and three new-process repeats. Every repeat must freshly replay the target, reuse all imports and the frozen goal, and visit zero declarations during the audit.
 
+Use `--pair-reference` for alternating wall-clock measurements. The harness runs the original checker in a fresh process before each hot candidate and compares its full output with the saved reference.
+
 The resident-session experiment uses ten different short submissions importing the same full GRH closure. Build `cargo build --release --example judge` and run the following after a successful GRH phase. The harness compiles each candidate, records one JSON report per submission and measures the session's RSS.
 
 ```sh
@@ -33,6 +35,41 @@ python3 tests/compat/goldbach/session_bench.py --scratch "$scratch" --project "$
 ```
 
 On a prepared test image, `--reference-cache` also exercises the original checker's optional `/replay-in` interface. This requires a private copy of compatible reference certificates and the original checker's expected immutable project layout. The reference's fallback status, original judgment, new judgment, elapsed time, peak RSS and dependency replay counts appear in `logs/*.results.json`.
+
+## v0.2.0 results
+
+All 11 platform judgments matched the original checker. The eight accepted submissions produced the same receipt digests and the same transitive theorem axioms. A proof of the wrong goal, an incorrect refutation and a malformed cut each returned the original refusal class. The complete wall time includes a fresh replay of the submitted module, the theorem query and the platform policy's verdict. [Per-case results and input fingerprints](results/v0.2.0.json) · [71 individual reports, measurements and original checker outputs (gzip)](results/v0.2.0-runs.jsonl.gz)
+
+| Full judgment, warm disk | Leck v0.2.0 | Original checker | Speedup | Median peak RSS, Leck / original |
+| --- | ---: | ---: | ---: | ---: |
+| Full GRH, 803 imports | 8.281 s | 39.360 s | 4.75× | 7.61 / 16.97 GiB |
+| Mixed, 805 imports | 8.525 s | 38.501 s | 4.52× | 7.62 / 16.96 GiB |
+
+Every hot candidate replayed its target once, reused every import and the frozen goal, and visited zero declarations during the audit. Generic `leck match` with the standard worker took median times of 8.15 s and 8.40 s on the same inputs (three processes per case). Ordinary module-only `verify` created no query records. On a separate two-module fixture its median over five warm processes was 167.6 ms, compared with 165.3 ms using v0.1.0.
+
+![Wall time for the original checker and Leck on full GRH and mixed imports, followed by a breakdown of a warm GRH check in a new process and in a resident session.](results/v0.2.0-warm.svg)
+
+### Cold starts and upgrades
+
+| Starting store | Complete judgment | Imports replayed | Newly audited declarations |
+| --- | ---: | ---: | ---: |
+| Empty, full GRH | 23 min 17.00 s | 803 | 219,538 |
+| v0.1.0 module records, full GRH | 61.40 s | 0 | 219,538 |
+| v0.1.0 module records plus the previous GRH audit, mixed submission | 12.90 s | 0 | 22,768 |
+
+Each row includes one fresh target replay. The v0.1.0 Linux release populated the upgrade store before these runs. On the first full GRH query, building declaration summaries took 47.09 s. Issuing the official proposition took 4.58 s. The subsequent mixed submission reused 8,671 distinct facts across a different import set. A cold GRH run added 807 query records and 806 query objects (16.52 MiB combined, excluding locks and temporary files).
+
+### Ten distinct submissions in one session
+
+Initial setup took 139 ms. The ten full GRH judgments had a median of **6.741 s**, a maximum of **8.185 s** and a process peak of **7.64 GiB RSS**. Each submission used one fresh target replay and zero dependency replays. The exploratory one-second target remains open. Median input preparation took 4.27 s, including scanning, copying and hashing the compiled inputs. Checking the dependency records and preparing target dispatch took another 1.78 s. The retained worker's target operation took a median of 59 ms.
+
+A separate two-machine test copied the verified records, audited declarations and frozen goal from one Linux environment to another. The receiver matched the same goal with zero new declaration visits. It replayed zero modules under ordinary reuse and exactly one with `--fresh`.
+
+### Measurement conditions
+
+Both checkers ran on the same Linux host with one CPU and a 24 GiB memory limit, including swap. Each disk-hot measurement started a new process with precompiled inputs and a normally populated OS page cache. The original checker had its compatible native certificates. The three pairs for each case alternated original then candidate. Fixture compilation, admission of the immutable foundation and the Python comparison of the two manifests ran outside both timers. The JSON gives the two manifest-generation times for each paired measurement.
+
+The original fixture checkout had rotated. The available built project at `6c980d5192e253f2927d610a7055855caa485c39` reproduced the pinned checker, foundation and ordered inputs. The complete sets of 804 GRH and 806 mixed module keys, including the targets, matched the archived v0.1.0 release runs. The comparison also verifies the mixed submission's source and official statement digests. The alternating runs used the exact CLI from the v0.2.0 Linux distribution. The cold and upgrade runs used the release candidate. Both used identical Lean worker and host-policy sources. The v0.2.0 CLI also passed a fresh module replay with the genuine v0.1.0 worker and returned an explicit capability error when asked to inspect a theorem with it.
 
 ## v0.1.0 results
 

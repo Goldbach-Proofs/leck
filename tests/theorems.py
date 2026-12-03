@@ -1,13 +1,14 @@
 """Exercise theorem provenance, frozen goals, independent axiom oracles and shared caches."""
 import json
 import hashlib
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import tarfile
 import tempfile
 
-from integration import CLI, FIXTURE, binding, command, row
+from integration import CLI, FIXTURE, WORKER, binding, command, row
 
 
 def suite(tmp):
@@ -34,6 +35,19 @@ def suite(tmp):
         "import Diamond.Extra\nimport Diamond.Trust\ntheorem Two.other : True := Trust.indirect\n")
     goal = tmp / "official.txt"
     goal.write_text("Nat.succ 1 = 2\n")
+
+    # A v0.1 worker may replay modules. A theorem query must stop at capability negotiation.
+    legacy_worker = tmp / "old-worker"
+    caps = json.loads(command([WORKER, "capabilities"], project))
+    caps.pop("theoremQueries")
+    caps.pop("goalPolicy")
+    legacy_worker.write_text("#!/bin/sh\n[ \"$1\" = capabilities ] || exit 87\n"
+                             "printf '%s\\n' '" + json.dumps(caps) + "'\n")
+    legacy_worker.chmod(0o755)
+    refused = json.loads(command([CLI, "inspect", "+Diamond.One", "--theorem", "One.good",
+                                  "--artifact-dir", store, "--json"], project,
+                                 dict(os.environ, LECK_WORKER=str(legacy_worker)), status=2))
+    assert refused["code"] == "setup_error" and "capability" in refused["reason"]
 
     legacy = FIXTURE.parent / "v010"
     old_store = tmp / "old-store"

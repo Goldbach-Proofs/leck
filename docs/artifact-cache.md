@@ -64,7 +64,7 @@ leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store" --js
 leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store" --json
 ```
 
-With the released diamond fixture, all four modules are reused on both calls. The first audit visits declarations. The second reports `audit.visited = 0`. The regression uses records and objects produced by the published v0.1.0 executable. [Fixture fingerprints](../tests/fixtures/v010/manifest.json)
+With the released diamond fixture, all four modules are reused on both calls. The first audit visits declarations. The second reports `audit.visited = 0`. The regression uses records and objects produced by the published v0.1.0 executable. [Fixture fingerprints](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/tests/fixtures/v010/manifest.json)
 
 ```mermaid
 flowchart LR

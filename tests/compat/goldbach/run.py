@@ -114,10 +114,10 @@ def compare(args, env):
             prior = args.reference_log_dir
             golden = (prior / (label + ".out")).read_text()
             reference = json.loads((prior / (label + ".json")).read_bytes())
-            assert reference["exit"] in expected and golden.strip(), label
+            assert reference.get("fallback", reference)["exit"] in expected and golden.strip(), label
         else:
             golden, reference = measured([checker, *mode, name, stmt, kind], env, scratch, log, expected | {4})
-        if reference["exit"] == 4:
+        if not args.reference_log_dir and reference["exit"] == 4:
             reference["cache_fallback"] = True
             fallback_log = scratch / "logs" / (label + ".gold.full")
             golden, fallback = measured([checker, name, stmt, kind], env, scratch, fallback_log, expected)
@@ -130,6 +130,20 @@ def compare(args, env):
             continue
         runs = []
         for attempt in range(4 if label in ("grh", "mixed") else 2 if accepted else 1):
+            paired = None
+            if args.pair_reference and attempt:
+                pair_log = scratch / "logs" / f"{label}.reference.{attempt}"
+                pair_output, paired = measured([checker, *mode, name, stmt, kind], env, scratch,
+                                               pair_log, expected | {4})
+                if paired["exit"] == 4:
+                    fast_path = paired
+                    pair_output, full = measured([checker, name, stmt, kind], env, scratch,
+                                                 pair_log.with_suffix(".full." + str(attempt)), expected)
+                    paired = dict(exit=full["exit"], seconds=round(fast_path["seconds"] + full["seconds"], 3),
+                                  rss_kib=max(fast_path["rss_kib"], full["rss_kib"]), cache_fallback=True,
+                                  fast_path=fast_path, fallback=full)
+                    pair_log.write_text(pair_output)
+                assert pair_output == golden, f"{label}: reference result changed between runs"
             log = scratch / "logs" / f"{label}.leck.{attempt}.json"
             data, cost = measured([args.cli, "match", "--theorem", name, "--expect", stmt,
                                    "--prepared", scratch / "fixtures" / (label + ".json"),
@@ -137,6 +151,8 @@ def compare(args, env):
                 dict(env, LECK_WORKER=str(scratch / "policy-worker"), FIXTURE_STATEMENT=str(stmt), FIXTURE_KIND=kind),
                 scratch, log, expected)
             reply = json.loads(data)
+            if paired:
+                cost["paired_reference"] = paired
             target = next(m for m in reply["modules"] if m["name"] == name)
             assert target["replay_count"] == 1, target
             if accepted:
@@ -146,9 +162,14 @@ def compare(args, env):
                     if local.exists():
                         return local.read_bytes()
                     return manifest.trusted_source(args.project, n).read_bytes()
-                expected_manifest = manifest.build_manifest(golden, name, proof, read, kind)
                 assert reply["matches_goal"] and reply["code"] == "matched", reply
+                start = time.monotonic_ns()
+                expected_manifest = manifest.build_manifest(golden, name, proof, read, kind)
+                reference_ns = time.monotonic_ns() - start
+                start = time.monotonic_ns()
                 actual_manifest = manifest.build_manifest("\n".join(reply["policy"]), name, proof, read, kind)
+                cost["manifest_ms"] = {"reference": round(reference_ns / 1e6, 3),
+                                       "candidate": round((time.monotonic_ns() - start) / 1e6, 3)}
                 assert expected_manifest == actual_manifest, label
                 reference_axioms = re.search(r"; axioms \[([^\]]*)\]", golden).group(1)
                 assert sorted(filter(None, map(str.strip, reference_axioms.split(",")))) == sorted(reply["axioms"])
@@ -185,6 +206,8 @@ def main():
     for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
         p.add_argument("--" + n, type=Path, required=True)
     p.add_argument("--reference-cache", action="store_true", help="use the reference checker's /replay-in view")
+    p.add_argument("--pair-reference", action="store_true",
+                   help="run the reference in a fresh process before each hot repeat")
     p.add_argument("--reference-log-dir", type=Path,
                    help="compare against previously measured .out and .json files from the same immutable inputs")
     p.add_argument("--policy-worker", type=Path, required=True, help="native executable built by build-policy.sh")
