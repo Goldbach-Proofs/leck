@@ -4,21 +4,15 @@ use leck::{Inputs, PreparedModules, Report, State, TargetReplay, TheoremReport, 
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Incremental kernel verification for Lean 4",
-    args_conflicts_with_subcommands = true
-)]
+#[command(version, about = "Incremental kernel verification for Lean 4")]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
-    #[command(flatten)]
-    legacy: VerifyArgs,
+    command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Replay project declarations with Lean's kernel (also the default command).
+    /// Replay project declarations with Lean's kernel.
     Verify(VerifyArgs),
     /// Report a target theorem's checked type and transitive axioms.
     Inspect(TheoremArgs),
@@ -170,14 +164,12 @@ fn query(args: TheoremArgs, expect: Option<PathBuf>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.command {
-        None => verify(cli.legacy),
-        Some(Command::Verify(args)) => verify(args),
-        Some(Command::Inspect(args)) => query(args, None),
-        Some(Command::Match {
+    match Cli::parse().command {
+        Command::Verify(args) => verify(args),
+        Command::Inspect(args) => query(args, None),
+        Command::Match {
             query: args,
             expect,
-        }) => query(args, Some(expect)),
+        } => query(args, Some(expect)),
     }
 }

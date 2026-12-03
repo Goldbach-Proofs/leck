@@ -28,7 +28,7 @@ def command(args, cwd, env=None, status=0):
 
 
 def run(project, store, *args, status=0, env=None):
-    data = command([CLI, "--artifact-dir", store, "--json", *args], project, env, status)
+    data = command([CLI, "verify", "--artifact-dir", store, "--json", *args], project, env, status)
     report = json.loads(data)
     assert report["outcome"] == {0: "verified", 1: "rejected", 2: "incomplete"}[status], report
     return report
@@ -56,6 +56,17 @@ def main(tmp):
     project, store = tmp / "project", tmp / "store"
     shutil.copytree(FIXTURE, project)
     command([CLI, "--version"], tmp)
+    subcommands = ("verify", "inspect", "match")
+    help_text = command([CLI, "--help"], project)
+    assert all(name in help_text for name in subcommands)
+    env = dict(os.environ, XDG_CACHE_HOME=str(tmp / "implicit-cache"))
+    for args in ([], ["+" + MAIN], ["Diamond/Main.lean"], ["--jobs", "1"], ["--prepared", "input.json"]):
+        result = subprocess.run([CLI, *args], cwd=project, env=env, text=True, capture_output=True)
+        assert result.returncode == 2 and "Usage:" in result.stderr, (args, result)
+        assert not result.stdout
+        if not args:
+            assert all(name in result.stderr for name in subcommands)
+    assert not (tmp / "implicit-cache" / "leck").exists()
     cold = run(project, store, "+" + MAIN, "-j2", "-t2")
     assert states(cold) == dict.fromkeys([SHARED, ALGEBRA, BOUNDS, MAIN], "replayed"), cold
     for module in (SHARED, ALGEBRA, BOUNDS, MAIN):
@@ -212,7 +223,7 @@ def main(tmp):
     marker = tmp / "lock-held"
     env = dict(os.environ, LECK_WORKER=str(ROOT / "tests/interrupted-worker.py"),
                LECK_DEFAULT_WORKER=str(WORKER), LECK_TEST_STARTED=str(marker))
-    proc = subprocess.Popen([CLI, "+" + MAIN, "--artifact-dir", interrupted], cwd=project,
+    proc = subprocess.Popen([CLI, "verify", "+" + MAIN, "--artifact-dir", interrupted], cwd=project,
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         deadline = time.monotonic() + 40

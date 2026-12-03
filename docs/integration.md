@@ -39,7 +39,7 @@ binding = {"name": "Diamond.Independent", "path": str(p),
            "sha256": [hashlib.sha256(p.read_bytes()).hexdigest()]}
 pathlib.Path("prepared.json").write_text(json.dumps({"targets": [binding["name"]], "modules": [binding]}))
 PY
-leck --prepared prepared.json --fresh --json
+leck verify --prepared prepared.json --fresh --json
 ```
 
 For split modules, append the digests of `.olean.server` and `.olean.private`, in that order. The worker reads the actual imports, checks digest-bound snapshots of the input parts and rejects missing bindings. By default only modules supplied by the pinned Lean system installation are trusted. A host can supply an explicit `baseline` with `modules`, immutable `search_path` directories and a SHA-256 `identity` covering its validated foundation and transitive inputs.
