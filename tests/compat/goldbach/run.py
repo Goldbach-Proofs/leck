@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import time
 
-from fixtures import CHECKER_SHA256, COMMUNITY, CUT_PREMISES, FAMILY, MIXED, effective_proposition, generate, sha
+from fixtures import CHECKER_SHA256, COMMUNITY, FAMILY, MIXED, effective_proposition, generate, sha
 
 def measured(argv, env, cwd, log, allowed):
     start = time.monotonic()
@@ -131,7 +131,8 @@ def compare(args, env):
             continue
         original = stmt.read_text()
         effective = scratch / "fixtures" / (label + ".expect")
-        effective.write_text(effective_proposition(kind, original, CUT_PREMISES.get(label, ())))
+        if kind != "reduce":
+            effective.write_text(effective_proposition(kind, original))
         policy_input = scratch / "fixtures" / (label + ".request.json")
         policy_input.write_text(json.dumps({"kind": kind, "statement": original}))
         runs = []
@@ -151,17 +152,35 @@ def compare(args, env):
                     pair_log.write_text(pair_output)
                 assert pair_output == golden, f"{label}: reference result changed between runs"
             log = scratch / "logs" / f"{label}.leck.{attempt}.json"
-            data, cost = measured([args.cli, "match", "--theorem", name, "--expect", effective, "--policy-input", policy_input,
-                                   "--prepared", scratch / "fixtures" / (label + ".json"),
-                                   "--artifact-dir", scratch / "store", "--fresh", "-j1", "-t1", "--json"],
-                dict(env, LECK_WORKER=str(scratch / "policy-worker")),
-                scratch, log, expected)
-            reply = json.loads(data)
-            assert reply["schema_version"] == 2 and reply["module_outcome"] == "verified", reply
-            assert reply["goal_policy"]["id"] == "goldbach.fixture/v1", reply
-            assert reply["goal_source"]["text"] == effective.read_text(), label
-            cost["original_sha256"], cost["effective_sha256"] = sha(stmt), sha(effective)
-            cost["frozen_goal"] = reply["goal"]
+            prepared = scratch / "fixtures" / (label + ".json")
+            if kind == "reduce":
+                requests = scratch / "fixtures" / (label + ".jsonl")
+                requests.write_text(json.dumps(dict(id=label, op="match", manifest=prepared.name,
+                    theorem=name, expect=stmt.name, policy_input=json.loads(policy_input.read_text()),
+                    inspect_premises_with="goldbach.premises/v1")) + "\n")
+                argv = [args.judge, "--requests", requests, "--authority", prepared, scratch / "store"]
+            else:
+                argv = [args.cli, "match", "--theorem", name, "--expect", effective, "--policy-input", policy_input,
+                        "--prepared", prepared, "--artifact-dir", scratch / "store", "--fresh", "-j1", "-t1", "--json"]
+            data, cost = measured(argv, dict(env, LECK_WORKER=str(scratch / "policy-worker")), scratch, log, expected)
+            if kind == "reduce":
+                setup, result = map(json.loads, data.splitlines())
+                assert setup["issued_imports"] == 0 and result["id"] == label
+                reply = result["report"]
+                inspection = reply["inspection"]
+                assert inspection["inspector"] == "goldbach.premises/v1" and inspection["theorem"] == name
+                cost["reference_goal"] = inspection["reference"]
+                if inspection["state"] == "inspected":
+                    effective.write_text(" → ".join(f"({p})" for p in [*inspection["value"], original]))
+            else:
+                reply = json.loads(data)
+            assert reply["module_outcome"] == "verified", reply
+            cost["original_sha256"] = sha(stmt)
+            if reply.get("stage") != "inspection":
+                assert reply["schema_version"] == 2 and reply["goal_policy"]["id"] == "goldbach.fixture/v1", reply
+                assert reply["goal_source"]["text"] == effective.read_text(), label
+                cost["effective_sha256"] = sha(effective)
+                cost["frozen_goal"] = reply["goal"]
             if paired:
                 cost["paired_reference"] = paired
             target = next(m for m in reply["modules"] if m["name"] == name)
@@ -184,8 +203,9 @@ def compare(args, env):
                 assert expected_manifest == actual_manifest, label
                 reference_axioms = re.search(r"; axioms \[([^\]]*)\]", golden).group(1)
                 assert sorted(filter(None, map(str.strip, reference_axioms.split(",")))) == sorted(reply["axioms"])
-                if label == "cut":
-                    assert len(actual_manifest["children"]) == 2
+                if kind == "reduce":
+                    assert actual_manifest["children"] == reply["inspection"]["value"]
+                    assert 2 <= len(actual_manifest["children"]) <= 4
                 cost["manifest_sha256"] = hashlib.sha256(json.dumps(actual_manifest, sort_keys=True).encode()).hexdigest()
             else:
                 def reject(text):
@@ -195,9 +215,9 @@ def compare(args, env):
                 cost["class"] = reject(golden)
             deps = [m for m in reply["modules"] if m["name"] != name]
             cost.update(dependencies=len(deps), replayed_imports=sum(m["replay_count"] for m in deps),
-                        target_replays=target["replay_count"], audit=reply["audit"], code=reply["code"],
-                        goal_cache_hit=reply["goal_cache_hit"], axioms=reply.get("axioms"),
-                        timings_ms=reply["timings_ms"], query_ms=reply["query_ms"])
+                        target_replays=target["replay_count"], audit=reply.get("audit"), code=reply["code"],
+                        goal_cache_hit=reply.get("goal_cache_hit"), axioms=reply.get("axioms"),
+                        timings_ms=reply.get("timings_ms"), query_ms=reply.get("query_ms"))
             if label in ("grh", "mixed"):
                 assert len(deps) == (803 if label == "grh" else 805), (label, len(deps))
             if attempt >= 1:
@@ -222,7 +242,9 @@ def main():
     p.add_argument("--reference-log-dir", type=Path,
                    help="compare against previously measured .out and .json files from the same immutable inputs")
     p.add_argument("--policy-worker", type=Path, required=True, help="native executable built by build-policy.sh")
+    p.add_argument("--judge", type=Path, help="Rust judge example built from the same revision (source-only reductions)")
     args = p.parse_args()
+    args.judge = (args.judge or args.cli.parent / "examples/judge").resolve()
     for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
         setattr(args, n, getattr(args, n).resolve())
     assert sha(args.project / "CheckLemma.lean") == CHECKER_SHA256

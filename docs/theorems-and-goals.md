@@ -53,7 +53,7 @@ A goal policy runs after a successful witness. It can veto the operation or atta
 | `matches_goal` | True after a successful witness, false after a definite type mismatch, absent when no comparison completed. |
 | `goal_policy`, `policy` | Named goal policy and state. States are `not_configured`, `not_run`, `passed`, `rejected` or `incomplete`. `policy` carries the successful worker's optional payload. |
 | `stage`, `code`, `reason` | Machine-readable stage and code, with a human-readable reason when available. |
-| `goal_cache_hit`, `audit`, `query_ms`, `timings_ms` | Goal-object reuse, newly visited declarations and audit hits, measured query intervals, and operation timings in milliseconds. Query intervals are partial and can omit skipped stages. |
+| `goal_cache_hit`, `audit`, `query_ms`, `timings_ms` | Goal-object reuse, newly visited declarations and audit hits, query intervals and operation timings in milliseconds. `query_ms.audit_lock_wait` counts time acquiring audit publication locks. Each module reports its own cache `lock_wait_ms`. Skipped stages may be absent. |
 
 The following outcomes can occur for the same compiled module.
 

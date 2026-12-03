@@ -59,6 +59,8 @@ pub(crate) struct Capabilities {
     pub queries: u32,
     #[serde(default, rename = "goalPolicyId")]
     pub goal_policy_id: Option<String>,
+    #[serde(default, rename = "theoremInspectorId")]
+    pub theorem_inspector_id: Option<String>,
     #[serde(default, rename = "goalPolicy")]
     goal_policy: bool,
     #[serde(default, rename = "pinnedImports")]
@@ -87,7 +89,11 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilit
         let named = |id: &Option<String>| id.as_ref().is_some_and(|s| !s.trim().is_empty());
         ensure!(
             actual.goal_policy == named(&actual.goal_policy_id)
-                && actual.policy == named(&actual.module_policy_id),
+                && actual.policy == named(&actual.module_policy_id)
+                && actual
+                    .theorem_inspector_id
+                    .as_ref()
+                    .is_none_or(|s| !s.trim().is_empty()),
             "worker capabilities disagree with named policies"
         );
     }

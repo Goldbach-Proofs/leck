@@ -47,17 +47,21 @@ The admission of a new replay rule can be controlled by changing its compatibili
 ```text
 records/<input-key>.leck    JSON record with module, key, predecessor keys, object SHA-256 and size
 objects/<object-sha256>     Standalone Lean compacted region containing checked declarations
-locks/<input-key>           Advisory file lock shared by readers that may need to rebuild
+locks/<input-key>           Advisory lock for one exact cache key
 staging/                   Temporary output for the current writer
 ```
 
-A worker acquires the key's lock and checks the record and the bytes of its object. On a miss, it publishes the complete object, then atomically replaces the record. A killed process releases its lock. A later process can retry. A surviving lock filename is normal. An unreadable record, missing object or digest mismatch causes a replay with a diagnostic in the module report.
+A reader validates the record and hashes its object without taking a lock. On a miss it locks that key and checks again. The first producer replays the dependency and publishes the object followed by its record. Other workers waiting for that exact dependency can then reuse it. A fresh target replays independently and locks only to publish. Different keys can progress concurrently. The operating system releases the lock when the producer exits, even if its lock file remains. A missing or damaged object is rebuilt.
+
+Theorem queries read an immutable snapshot of each audit summary. A query can audit, check a witness and run its host policy while another query uses the same imports. A writer hashes and syncs the new object privately, then takes the record lock to compare the previous digest and atomically publish. If another writer advanced the record, its version stays current. Either query returns its own result. Facts absent after a concurrent update can be computed on demand. A hot query with no new facts skips publication.
+
+Each module reports `lock_wait_ms`, the time spent acquiring its cache lock, in milliseconds. A theorem report's `query_ms.audit_lock_wait` sums its audit-publication waits. Sub-millisecond waits round down to zero. These counters exclude replay, audit computation and object hashing.
 
 ## Share between jobs and machines
 
 ### Open an existing store
 
-Point v0.3.0 at the artifact directory from v0.1.0 or v0.2.0. These releases share the same module key and format. `verify` reads the existing module records directly. The first `inspect` backfills declaration facts from the checked objects. The first `match` also issues a goal in the trusted foundation.
+Point v0.3.1 at an existing v0.3.0 store to reuse its module, goal and audit records directly. Module keys and objects are also compatible with v0.1.0 and v0.2.0. When these older stores lack declaration facts, the first `inspect` backfills them from the checked objects. The first `match` also issues a goal in the trusted foundation.
 
 ```sh
 leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store" --json

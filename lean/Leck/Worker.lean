@@ -185,7 +185,7 @@ private def classifyImports (config : WorkerConfig) (pinned : NameSet) (req : Im
 
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
 unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
-    (onGoal : Option GoalPolicy := none) : IO Unit := do
+    (onGoal : Option GoalPolicy := none) (inspector : Option TheoremInspector := none) : IO Unit := do
   let input ← IO.getStdin
   let config : WorkerConfig ← decode (← input.getLine)
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
@@ -197,7 +197,12 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
     if line.isEmpty then break
     try
       let message ← IO.ofExcept (Json.parse line)
-      if let .ok request := message.getObjVal? "query" then
+      if let .ok request := message.getObjVal? "inspectWith" then
+        let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
+        let regions ← IO.mkRef #[]
+        try writeReply (← inspectTheoremWith v (← IO.ofExcept (fromJson? request)) regions inspector)
+        finally for region in (← regions.get).reverse do region.free
+      else if let .ok request := message.getObjVal? "query" then
         let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
         try writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal)

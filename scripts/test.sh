@@ -12,5 +12,6 @@ cargo test --locked --test session -- --ignored
 python3 tests/integration.py
 python3 tests/theorems.py
 python3 tests/public_api.py
+python3 tests/concurrency.py
 python3 scripts/benchmark.py --binary "$LECK_BIN" --runs 1 --depth 8 --require-overlap
 bash "$root/scripts/test-dist.sh"

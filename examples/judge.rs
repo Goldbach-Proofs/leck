@@ -2,8 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use leck::{
-    Goal, Inputs, Outcome, PinnedImports, PreparedModules, Session, SessionConfig, TargetReplay,
-    VerifyRequest,
+    Goal, Inputs, InspectionResult, Outcome, PinnedImports, PreparedModules, Session,
+    SessionConfig, TargetReplay, VerifyRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -67,6 +67,8 @@ enum Operation {
         expect: PathBuf,
         context: Option<String>,
         policy_input: Option<Value>,
+        /// A named inspector returning an ordered JSON array of premise texts for this reference.
+        inspect_premises_with: Option<String>,
     },
 }
 
@@ -123,22 +125,55 @@ fn execute(
             theorem,
             context,
             policy_input,
+            inspect_premises_with,
             ..
         } => {
             let contextual;
-            let goal = if let Some(name) = context {
-                contextual = module.prepare_imported_goal(
-                    &name,
-                    text.as_deref().context("missing proposition")?,
-                )?;
+            let reference = if let Some(name) = &context {
+                contextual = module
+                    .prepare_imported_goal(name, text.as_deref().context("missing proposition")?)?;
                 &contextual
             } else {
                 shared_goal.or(issued.as_ref()).context("missing goal")?
             };
+            if let Some(id) = inspect_premises_with {
+                let input = policy_input
+                    .as_ref()
+                    .context("inspection requires a final goal policy input")?;
+                let inspection = module
+                    .theorem(&theorem)
+                    .inspect_with(&id, reference, input)?;
+                let mut report = match &inspection.result {
+                    InspectionResult::Inspected { value } => {
+                        let premises: Vec<String> = serde_json::from_value(value.clone())?;
+                        ensure!(!premises.is_empty(), "the inspector returned no premises");
+                        let effective = premises
+                            .iter()
+                            .map(String::as_str)
+                            .chain(std::iter::once(reference.source().text.as_str()))
+                            .map(|p| format!("({p})"))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        let goal = match &context {
+                            Some(name) => module.prepare_imported_goal(name, &effective)?,
+                            None => module.prepare_goal(&effective)?,
+                        };
+                        let checked = module.theorem(&theorem).check_with_policy(&goal, input);
+                        (serde_json::to_value(&checked)?, checked.exit_code())
+                    }
+                    InspectionResult::Rejected { code, reason } => (
+                        json!({"module_outcome":module.report().outcome,"modules":module.report().modules,
+                            "outcome":Outcome::Rejected,"stage":"inspection","code":code,"reason":reason}),
+                        1,
+                    ),
+                };
+                report.0["inspection"] = serde_json::to_value(inspection)?;
+                return Ok((report.0, report.1, pinned));
+            }
             let mut selected = module.theorem(&theorem);
             match policy_input {
-                Some(input) => selected.check_with_policy(goal, &input),
-                None => selected.check(goal),
+                Some(input) => selected.check_with_policy(reference, &input),
+                None => selected.check(reference),
             }
         }
     };

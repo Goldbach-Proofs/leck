@@ -16,6 +16,8 @@ P = "∀ k : ℕ, 0 + k = k"
 A = "∀ n : ℕ, n = 0"
 B = "∀ n : ℕ, n + 0 = n"
 C = "∀ n : ℕ, n = n"
+D = "∀ n : ℕ, n * 1 = n"
+E = "∀ n : ℕ, n ≤ n + 1"
 FAMILY = "Conjectures.Cuts."
 CASES = [
     ("prove", "AddZero", "check", B, f": ({B}) := fun _ => rfl", True),
@@ -24,6 +26,12 @@ CASES = [
     ("wrong-refutation", "Trivial", "refute", A, ": True := True.intro", False),
     ("cut", "TwoPremises", "reduce", P, f" : ({C}) → ({B}) → ({P}) := by\n  intro _ _ n\n  exact Nat.zero_add n", True),
     ("bad-cut", "BadCut", "reduce", P, f"(h : True) : ({P}) := Nat.zero_add", False),
+    ("cut-reversed", "Reordered", "reduce", P, f": ({B}) → ({C}) → ({P}) := fun _ _ => Nat.zero_add", True),
+    ("cut-three", "ThreePremises", "reduce", P, f": ({C}) → ({D}) → ({B}) → ({P}) := fun _ _ _ => Nat.zero_add", True),
+    ("cut-four", "FourPremises", "reduce", P, f": ({E}) → ({C}) → ({D}) → ({B}) → ({P}) := fun _ _ _ _ => Nat.zero_add", True),
+    ("cut-duplicate", "Repeated", "reduce", P, f": ({C}) → ({C}) → ({P}) := fun _ _ => Nat.zero_add", False),
+    ("cut-defeq", "ChangedConclusion", "reduce", P,
+     f": ({C}) → ({B}) → (∀ k : ℕ, 0 + (k + 0) = k) := fun _ _ n => Nat.zero_add n", False),
     ("child-b", "ChildB", "check", B, f": ({B}) := fun _ => rfl", True),
     ("child-c", "ChildC", "check", C, f": ({C}) := fun _ => rfl", True),
     ("assembly", "Assembled", "check", P, f": ({P}) := {FAMILY}TwoPremises {FAMILY}ChildC {FAMILY}ChildB", True),
@@ -31,18 +39,11 @@ CASES = [
 ]
 
 
-# Premises supplied with the fixture submission. The native host checks their actual
-# shape and reconstructs the published children independently from the compiled theorem.
-CUT_PREMISES = {"cut": [C, B], "bad-cut": ["True"]}
-
-
-def effective_proposition(kind, statement, premises=()):
+def effective_proposition(kind, statement):
     if kind == "check":
         return statement
     if kind == "refute":
         return f"¬ ({statement})"
-    if kind == "reduce" and premises:
-        return " → ".join(f"({p})" for p in [*premises, statement])
     raise ValueError(f"missing effective proposition for {kind}")
 
 

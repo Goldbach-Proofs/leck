@@ -130,6 +130,8 @@ pub struct ModuleReport {
     pub state: State,
     pub replay_count: usize,
     pub duration_ms: u64,
+    /// Milliseconds waiting for this module's cache key, across lookup and publication.
+    pub lock_wait_ms: u64,
     /// Monotonic offsets from the start of module scheduling, including cache and worker I/O.
     pub started_us: u64,
     pub finished_us: u64,

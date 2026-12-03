@@ -38,7 +38,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
-use store::{Record, Store};
+use store::{Claim, Record, Store};
 
 type Completed = (ModuleReport, Option<Record>);
 struct Job {
@@ -55,6 +55,7 @@ fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleRepo
         key: None,
         replay_count: 0,
         duration_ms: 0,
+        lock_wait_ms: 0,
         started_us: 0,
         finished_us: 0,
         spans: Vec::new(),
@@ -78,23 +79,26 @@ fn check_one(
         .iter()
         .map(|&d| plan.nodes[d].key.clone())
         .collect::<Vec<_>>();
-    let _guard = store.lock(&node.key)?;
-    let mut reason = None;
-    let mut cached = None;
-    if !target || (req.target_replay == TargetReplay::Reuse && !plan.policy) {
-        match store.lookup(&node.key, &node.name, &direct) {
-            Ok(Some(record)) => {
-                let mut report = module_report(&node.name, State::Reused, None);
-                report.key = Some(node.key.clone());
-                report.duration_ms = elapsed(start);
-                if !job.retain {
-                    return Ok((report, Some(record)));
-                }
-                cached = Some(record);
+    let reusable = !target || (req.target_replay == TargetReplay::Reuse && !plan.policy);
+    let (cached, writer, wait_ms, reason) = if reusable {
+        match store.claim(&node.key, &node.name, &direct)? {
+            Claim::Hit(record, waited) => (Some(record), None, waited, None),
+            Claim::Build(lock, reason) => {
+                let waited = lock.wait_ms;
+                (None, Some(lock), waited, reason)
             }
-            Ok(None) => (),
-            Err(e) => reason = Some(format!("rebuilding unusable record: {e:#}")),
         }
+    } else {
+        (None, None, 0, None)
+    };
+    if !job.retain
+        && let Some(record) = cached
+    {
+        let mut report = module_report(&node.name, State::Reused, None);
+        report.key = Some(node.key.clone());
+        report.duration_ms = elapsed(start);
+        report.lock_wait_ms = wait_ms;
+        return Ok((report, Some(record)));
     }
     if worker.is_none() {
         *worker = Some(Worker::start(
@@ -127,7 +131,7 @@ fn check_one(
         worker.take();
     }
     let mut report = module_report(&node.name, state, reply.reason.or(reason));
-    report.duration_ms = elapsed(start);
+    report.lock_wait_ms = wait_ms;
     report.key = Some(node.key.clone());
     report.replay_count = reply.replay_count;
     report.spans = reply.spans;
@@ -153,7 +157,19 @@ fn check_one(
         });
     }
     let record = if state == State::Replayed {
-        match store.publish(tmp, &node.name, &node.key, direct) {
+        let publish = || -> Result<Record> {
+            let object = store.prepare_object(tmp)?;
+            let _writer = match writer {
+                Some(lock) => lock,
+                None => {
+                    let lock = store.lock(&node.key)?;
+                    report.lock_wait_ms += lock.wait_ms;
+                    lock
+                }
+            };
+            store.publish_prepared(object, &node.name, &node.key, direct)
+        };
+        match publish() {
             Ok(record) => Some(record),
             Err(e) => {
                 report.state = State::Incomplete;
@@ -166,6 +182,7 @@ fn check_one(
     } else {
         None
     };
+    report.duration_ms = elapsed(start);
     Ok((report, record))
 }
 

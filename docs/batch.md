@@ -35,6 +35,14 @@ The first line includes `setup_ms`, `issued_imports`, `warmed_prefix` and `warm_
 
 A setup failure is reported on standard error. A code of 1 can accompany later successful rows. Consume every output line before interpreting the process status.
 
+## Derive ordered premises
+
+A `match` row can set `inspect_premises_with` to a trusted worker's inspector ID. The `expect` file supplies the independent conclusion. The inspector reads the already checked theorem and returns an ordered array of premise texts. The example issues the resulting implication chain in the same specification context, then checks its kernel witness and final goal policy on the retained target. Supply `policy_input` explicitly. An inspection refusal ends that row before matching. Its receipt identifies the inspector, module, theorem and frozen reference. [Rust and Lean extension interfaces](integration.md#inspect-a-retained-theorem-before-matching)
+
+```json
+{"id":"conditional","op":"match","manifest":"proof.json","theorem":"Lab.conditional","expect":"conclusion.txt","inspect_premises_with":"example.propositional-premises/v1","policy_input":{"allow":[]}}
+```
+
 ## Choosing a lifetime
 
 | Option | Effect |

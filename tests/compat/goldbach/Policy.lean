@@ -24,9 +24,36 @@ private unsafe def validateFoundation : IO UInt32 := do
   | .ok _ => return 0
   | .error r => emitResult r
 
+private unsafe def reduction (v : Leck.VerifiedModule) (thm : TheoremVal) (original : Leck.Goal)
+    (stmtEnv : Environment) : IO (Except String (Array (Expr × String))) := do
+  unless original.levels.length == thm.levelParams.length do
+    return .error (refusal "statement" "universe arity differs")
+  let recorded := original.type.instantiateLevelParams original.levels (thm.levelParams.map mkLevelParam)
+  let others := v.input.constants.filter (·.name != v.name)
+  let extras ← if others.any (fun c => v.name.isPrefixOf c.name) then do
+    let imported ← importModules #[{module := v.name}] {} (loadExts := false)
+    try pure (others.filterMap fun c => if generatedFor imported v.name c then none else some c.name)
+    finally imported.freeRegions
+  else pure (others.map (·.name))
+  let checked := fun n => (v.env.find? n).filter fun c => !c.isUnsafe && !c.isPartial
+  let result ← reduceShape stmtEnv (some extras) v.foundation.toKernelEnv checked v.name thm recorded
+  return result.mapError fun (cls, msg) => refusal cls msg
+
+private unsafe def statementContext (slot : IO.Ref (Option StmtContext)) : IO StmtContext := do
+  if let some ctx ← slot.get then return ctx
+  match ← loadStmtContext with
+  | .error (_, lines) => throw <| IO.userError ("\n".intercalate lines.toList)
+  | .ok ctx =>
+    slot.set (some ctx)
+    return ctx
+
+private unsafe def premises (context : IO StmtContext) (v : Leck.VerifiedModule) (thm : TheoremVal)
+    (parent : Leck.Goal) (_ : Json) : IO (Except String Json) := do
+  return (← reduction v thm parent (← context).stmtEnv).map (fun cs => toJson (cs.map (·.2)))
+
 /-- Goldbach owns namespace restrictions, its axiom allowlist, reduction rules and receipts.
     Leck supplies the actual theorem, exact axiom set, frozen proposition and kernel witness. -/
-unsafe def judge (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal) (axs : Array Name) (request : Json) :
+unsafe def judge (context : IO StmtContext) (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal) (axs : Array Name) (request : Json) :
     IO (Except String Json) := do
   -- A plain match is a proof. Task metadata belongs only to this offline caller.
   let kind ← if request == Json.null then pure "check" else IO.ofExcept (request.getObjValAs? String "kind")
@@ -48,24 +75,15 @@ unsafe def judge (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal)
   if goal.levels.length != thm.levelParams.length then return .error (refusal "statement" "universe arity differs")
   let mut children : Array (Expr × String) := #[]
   if kind != "check" then
-    let ctx ← match ← loadStmtContext with
-      | .ok ctx => pure ctx
-      | .error (_, lines) => throw <| IO.userError ("\n".intercalate lines.toList)
+    let ctx ← context
     let source ← IO.ofExcept (request.getObjValAs? String "statement")
     let original ← Leck.prepareGoal ctx.stmtEnv source
     unless original.levels.length == thm.levelParams.length do return .error (refusal "statement" "universe arity differs")
     let recorded := original.type.instantiateLevelParams original.levels (thm.levelParams.map mkLevelParam)
     let mut expected := mkApp (mkConst ``Not) recorded
     if kind == "reduce" then
-      let others := v.input.constants.filter (·.name != v.name)
-      let extras ← if others.any (fun c => v.name.isPrefixOf c.name) then do
-        let imported ← importModules #[{module := v.name}] {} (loadExts := false)
-        try pure (others.filterMap fun c => if generatedFor imported v.name c then none else some c.name)
-        finally imported.freeRegions
-      else pure (others.map (·.name))
-      let checked := fun n => (v.env.find? n).filter fun c => !c.isUnsafe && !c.isPartial
-      match ← reduceShape ctx.stmtEnv (some extras) libEnv checked v.name thm recorded with
-      | .error (cls, msg) => return .error (refusal cls msg)
+      match ← reduction v thm original ctx.stmtEnv with
+      | .error why => return .error why
       | .ok cs =>
         children := cs
         expected := cs.foldr (fun (t, _) b => mkForall `h .default t b) recorded
@@ -84,4 +102,6 @@ unsafe def judge (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal)
 
 unsafe def main (args : List String) : IO UInt32 := do
   if args == ["validate-foundation"] then return ← validateFoundation
-  Leck.workerMain args none (some ⟨"goldbach.fixture/v1", judge⟩)
+  let context := statementContext (← IO.mkRef none)
+  Leck.workerMain args none (some ⟨"goldbach.fixture/v1", judge context⟩)
+    (inspector := some ⟨"goldbach.premises/v1", premises context⟩)

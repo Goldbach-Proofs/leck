@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tempfile::NamedTempFile;
 
 pub(crate) fn valid_digest(s: &str) -> bool {
@@ -45,6 +46,29 @@ pub(crate) struct Record {
 pub(crate) struct Store {
     pub root: PathBuf,
 }
+
+pub(crate) struct KeyLock {
+    _file: File,
+    pub wait_ms: u64,
+}
+
+pub(crate) enum Claim {
+    Hit(Record, u64),
+    Build(KeyLock, Option<String>),
+}
+
+pub(crate) struct PreparedObject {
+    file: NamedTempFile,
+    digest: String,
+    size: u64,
+}
+
+/// Metadata observed before a query. A damaged object is a miss, but its index
+/// identity is retained so another writer's repair cannot be overwritten.
+pub(crate) struct AuditSnapshot {
+    previous: Option<String>,
+    pub input: Option<PathBuf>,
+}
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         for dir in ["objects", "records", "locks", "staging"] {
@@ -63,18 +87,35 @@ impl Store {
         self.root.join("records").join(format!("{key}.leck"))
     }
 
-    pub fn lock(&self, key: &str) -> Result<File> {
+    pub fn lock(&self, key: &str) -> Result<KeyLock> {
         let f = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.root.join("locks").join(key))?;
+        let start = Instant::now();
         f.lock().context("locking the verification record")?;
-        Ok(f)
+        Ok(KeyLock {
+            _file: f,
+            wait_ms: crate::prepare::elapsed(start),
+        })
     }
 
     pub fn lookup(&self, key: &str, name: &str, dependencies: &[String]) -> Result<Option<Record>> {
+        let record = self.read_record(key, name, dependencies)?;
+        if let Some(r) = &record {
+            self.validate_object(r)?;
+        }
+        Ok(record)
+    }
+
+    fn read_record(
+        &self,
+        key: &str,
+        name: &str,
+        dependencies: &[String],
+    ) -> Result<Option<Record>> {
         let f = match File::open(self.path(key)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -89,12 +130,62 @@ impl Store {
                 && valid_digest(&r.object),
             "record identity mismatch"
         );
+        Ok(Some(r))
+    }
+
+    fn validate_object(&self, r: &Record) -> Result<()> {
         let path = self.object(&r.object);
         ensure!(
             fs::metadata(&path)?.len() == r.bytes && copy_digest(&path, io::sink())? == r.object,
             "certificate digest mismatch"
         );
-        Ok(Some(r))
+        Ok(())
+    }
+
+    /// Hot readers need no lock. A cold writer owns only this exact input key.
+    pub fn claim(&self, key: &str, name: &str, deps: &[String]) -> Result<Claim> {
+        if let Ok(Some(record)) = self.lookup(key, name, deps) {
+            return Ok(Claim::Hit(record, 0));
+        }
+        let lock = self.lock(key)?;
+        Ok(match self.lookup(key, name, deps) {
+            Ok(Some(record)) => Claim::Hit(record, lock.wait_ms),
+            Ok(None) => Claim::Build(lock, None),
+            Err(e) => Claim::Build(lock, Some(format!("rebuilding unusable record: {e:#}"))),
+        })
+    }
+
+    pub fn audit_snapshot(&self, key: &str, name: &str) -> AuditSnapshot {
+        let record = self.read_record(key, name, &[]).ok().flatten();
+        let input = record
+            .as_ref()
+            .filter(|r| self.validate_object(r).is_ok())
+            .map(|r| self.object(&r.object));
+        AuditSnapshot {
+            previous: record.map(|r| r.object),
+            input,
+        }
+    }
+
+    /// Never replace a newer cumulative summary with facts derived from an older snapshot.
+    pub fn commit_audit(
+        &self,
+        source: NamedTempFile,
+        name: &str,
+        key: &str,
+        snapshot: AuditSnapshot,
+    ) -> Result<u64> {
+        let object = self.prepare_object(source)?;
+        let lock = self.lock(key)?;
+        let current = self
+            .read_record(key, name, &[])
+            .ok()
+            .flatten()
+            .map(|r| r.object);
+        if current == snapshot.previous {
+            self.publish_prepared(object, name, key, vec![])?;
+        }
+        Ok(lock.wait_ms)
     }
 
     pub fn temporary(&self) -> Result<NamedTempFile> {
@@ -108,14 +199,33 @@ impl Store {
         key: &str,
         dependencies: Vec<String>,
     ) -> Result<Record> {
+        self.publish_prepared(self.prepare_object(source)?, name, key, dependencies)
+    }
+
+    pub fn prepare_object(&self, source: NamedTempFile) -> Result<PreparedObject> {
         let produced = File::open(source.path())?;
         let size = produced.metadata()?.len();
         ensure!(size > 0, "worker did not produce a certificate");
         let digest = copy_digest(source.path(), io::sink())?;
-        let dest = self.object(&digest);
         produced.sync_all()?;
+        Ok(PreparedObject {
+            file: source,
+            digest,
+            size,
+        })
+    }
+
+    pub fn publish_prepared(
+        &self,
+        object: PreparedObject,
+        name: &str,
+        key: &str,
+        dependencies: Vec<String>,
+    ) -> Result<Record> {
+        let PreparedObject { file, digest, size } = object;
+        let dest = self.object(&digest);
         // Identical object names denote identical bytes. Atomic replacement also repairs a damaged object.
-        source.persist(&dest)?;
+        file.persist(&dest)?;
         sync_directory(&self.root.join("objects"))?;
         let record = Record {
             format: 1,
@@ -174,6 +284,34 @@ mod tests {
         assert!(store.lookup(&key, "Example", &[]).is_err());
         fs::write(store.object(&record.object), b"different but same!!")?;
         assert!(store.lookup(&key, "Example", &deps).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_audit_writers_preserve_newer_facts_and_damaged_objects_can_be_repaired() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path())?;
+        let key = hash(b"same import view");
+        let commit = |snapshot, contents: &[u8]| -> Result<()> {
+            let mut object = store.temporary()?;
+            object.write_all(contents)?;
+            store.commit_audit(object, "audit", &key, snapshot)?;
+            Ok(())
+        };
+        let stale = store.audit_snapshot(&key, "audit");
+        commit(store.audit_snapshot(&key, "audit"), b"winning facts")?;
+        commit(stale, b"competing facts")?;
+        let path = store.audit_snapshot(&key, "audit").input.unwrap();
+        assert_eq!(fs::read(&path)?, b"winning facts");
+        fs::write(&path, b"damaged")?;
+        let damaged = store.audit_snapshot(&key, "audit");
+        assert!(damaged.input.is_none());
+        commit(damaged, b"repaired")?;
+        assert_eq!(
+            fs::read(store.audit_snapshot(&key, "audit").input.unwrap())?,
+            b"repaired"
+        );
         Ok(())
     }
 
