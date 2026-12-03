@@ -327,8 +327,49 @@ impl Session {
         &'s mut self,
         req: &VerifyRequest,
     ) -> Result<VerifiedModule<'s>, Box<Report>> {
-        let result = self.retain(req);
-        let (plan, report, view) =
+        self.verify_using(req, None)
+    }
+
+    /// Verify and privately snapshot a prepared set of dependency roots once.
+    pub fn pin_imports(
+        &mut self,
+        req: &VerifyRequest,
+    ) -> Result<crate::PinnedImports, Box<Report>> {
+        let start = Instant::now();
+        let mut issue = || -> Result<_> {
+            ensure!(
+                matches!(req.inputs, Inputs::PreparedModules(_)) && req.output.is_none(),
+                "pinning imports requires a prepared manifest without an output record"
+            );
+            let plan = Plan::resolve(req)?;
+            self.check_context(req, &plan)?;
+            ensure!(
+                self.ready_lane(req.threads_per_module)?.pinned_imports,
+                "worker lacks pinned imports support"
+            );
+            crate::PinnedImports::issue(req, plan, &self.store, start)
+        };
+        issue().map_err(|e| Box::new(Report::incomplete(format!("{e:#}"))))?
+    }
+
+    /// Use an issued import snapshot when the manifest requests those exact digests.
+    /// A new or changed dependency uses ordinary resolution. The submitted file is
+    /// always read, digest-checked and subjected to the request's target replay policy.
+    pub fn verify_with_imports<'s>(
+        &'s mut self,
+        imports: &'s crate::PinnedImports,
+        req: &VerifyRequest,
+    ) -> Result<VerifiedModule<'s>, Box<Report>> {
+        self.verify_using(req, Some(imports))
+    }
+
+    fn verify_using<'s>(
+        &'s mut self,
+        req: &VerifyRequest,
+        imports: Option<&'s crate::PinnedImports>,
+    ) -> Result<VerifiedModule<'s>, Box<Report>> {
+        let result = self.retain(req, imports);
+        let (plan, report, view, pinned_imports) =
             result.map_err(|e| Box::new(Report::incomplete(format!("{e:#}"))))?;
         if report.outcome != Outcome::Verified {
             return Err(Box::new(report));
@@ -338,12 +379,10 @@ impl Session {
             plan,
             report,
             view,
+            pinned_imports,
         })
     }
-    fn retain(&mut self, req: &VerifyRequest) -> Result<(Plan, Report, String)> {
-        let start = Instant::now();
-        single_target(req)?;
-        let plan = Plan::resolve(req)?;
+    fn check_context(&self, req: &VerifyRequest, plan: &Plan) -> Result<()> {
         ensure!(
             plan.queries
                 && plan.worker == self.program
@@ -353,6 +392,75 @@ impl Session {
                 && req.artifact_dir.canonicalize()? == self.store.root,
             "request does not match session foundation, store or worker"
         );
+        Ok(())
+    }
+
+    fn rotate_lane(&mut self, threads: usize) {
+        let over_memory = self.limits.max_resident_bytes.is_some_and(|limit| {
+            self.lane
+                .as_ref()
+                .and_then(Worker::resident_bytes)
+                .is_some_and(|bytes| bytes >= limit)
+        });
+        if self.uses >= self.limits.max_requests || over_memory || self.lane_threads != threads {
+            self.lane.take();
+            self.uses = 0;
+        }
+        self.lane_threads = threads;
+    }
+
+    fn ready_lane(&mut self, threads: usize) -> Result<&mut Worker> {
+        self.rotate_lane(threads);
+        if self.lane.is_none() {
+            self.lane = Some(Worker::start(
+                &self.program,
+                &self.sysroot,
+                &self.baseline,
+                threads,
+            )?);
+        }
+        self.lane.as_mut().context("missing resident worker")
+    }
+
+    fn retain(
+        &mut self,
+        req: &VerifyRequest,
+        pin: Option<&crate::PinnedImports>,
+    ) -> Result<(Plan, Report, String, usize)> {
+        let start = Instant::now();
+        single_target(req)?;
+        ensure!(
+            req.jobs > 0 && req.threads_per_module > 0,
+            "parallelism limits must be positive"
+        );
+        let fast = if let (Some(pin), Inputs::PreparedModules(input)) = (pin, &req.inputs) {
+            self.check_context(req, &pin.plan)?;
+            ensure!(
+                pin.store_root == self.store.root
+                    && foundation_id(&input.baseline)? == self.foundation
+                    && input.baseline.search_path == self.baseline.search_path
+                    && process::worker_path(req.worker.as_deref())?.0 == self.program,
+                "pinned request has a different foundation, store or worker"
+            );
+            let worker = self.ready_lane(req.threads_per_module)?;
+            ensure!(worker.pinned_imports, "worker lacks pinned imports support");
+            match pin.target(input, worker) {
+                Ok(result) => result.map(|(plan, done)| (plan, done, pin.objects().to_owned())),
+                Err(e) => {
+                    self.lane.take();
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let (plan, prior, objects) = if let Some((plan, done, objects)) = fast {
+            (plan, Some(done), objects)
+        } else {
+            let plan = Plan::resolve(req)?;
+            self.check_context(req, &plan)?;
+            (plan, None, self.store.root.join("objects"))
+        };
         let index = plan.nodes.len().checked_sub(1).context("missing module")?;
         let node = &plan.nodes[index];
         ensure!(
@@ -361,10 +469,14 @@ impl Session {
         );
         let prepared = elapsed(start);
         let verify = Instant::now();
-        let mut done = crate::dispatch(req, &plan, &self.store, index)?;
+        let pinned_imports = prior.as_ref().map_or(0, Vec::len);
+        let mut done = match prior {
+            Some(done) => done,
+            None => crate::dispatch(req, &plan, &self.store, index)?,
+        };
         let mut view = String::new();
         if done.iter().all(|r| r.1.is_some()) {
-            let deps = dependencies(&plan, &node.closure, &done, &self.store)?;
+            let deps = dependencies(&plan, &node.closure, &done, &objects)?;
             let bindings = deps
                 .iter()
                 .map(|d| {
@@ -383,21 +495,9 @@ impl Session {
                 node.parts.len() > 1,
                 bindings,
             ))?);
-            // Bound retained compacted regions across requests and reset on a thread-limit change.
-            let over_memory = self.limits.max_resident_bytes.is_some_and(|limit| {
-                self.lane
-                    .as_ref()
-                    .and_then(Worker::resident_bytes)
-                    .is_some_and(|bytes| bytes >= limit)
-            });
-            if self.uses >= self.limits.max_requests
-                || over_memory
-                || self.lane_threads != req.threads_per_module
-            {
-                self.lane.take();
-                self.uses = 0;
+            if pinned_imports == 0 {
+                self.rotate_lane(req.threads_per_module);
             }
-            self.lane_threads = req.threads_per_module;
             let started = elapsed(verify) * 1000;
             let job = Job {
                 index,
@@ -427,7 +527,7 @@ impl Session {
             ));
         }
         let report = crate::finish_report(req, &plan, done, start, prepared, verify)?;
-        Ok((plan, report, view))
+        Ok((plan, report, view, pinned_imports))
     }
 }
 
@@ -435,7 +535,7 @@ fn dependencies(
     plan: &Plan,
     closure: &[usize],
     done: &[Completed],
-    store: &Store,
+    objects: &Path,
 ) -> Result<Vec<Dependency>> {
     closure
         .iter()
@@ -445,7 +545,7 @@ fn dependencies(
             Ok(Dependency {
                 name: n.name.clone(),
                 key: n.key.clone(),
-                object: store.object(&rec.object),
+                object: objects.join(&rec.object),
                 parts: n.parts.clone(),
             })
         })
@@ -459,8 +559,13 @@ pub struct VerifiedModule<'s> {
     plan: Plan,
     report: Report,
     view: String,
+    pinned_imports: usize,
 }
 impl<'s> VerifiedModule<'s> {
+    /// Number of dependencies supplied by the explicitly pinned snapshot.
+    pub fn pinned_imports(&self) -> usize {
+        self.pinned_imports
+    }
     pub fn report(&self) -> &Report {
         &self.report
     }

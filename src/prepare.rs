@@ -27,6 +27,7 @@ struct Scanned {
     imports: Vec<Import>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     pub name: String,
     pub parts: Vec<PathBuf>,
@@ -46,7 +47,7 @@ pub(crate) struct Plan {
     pub policy: bool,
     pub queries: bool,
     pub build_ms: u64,
-    _snapshots: TempDir,
+    pub(crate) _snapshots: TempDir,
 }
 
 #[derive(Deserialize)]
@@ -236,50 +237,73 @@ fn make_nodes(
                 src.name
             );
         }
-        let mut direct = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut closure = Vec::new();
-        let mut external = BTreeSet::new();
-        let mut edges = Vec::new();
         for imp in &src.imports {
-            if let Some(&d) = indices.get(&imp.module) {
-                let d: usize = d;
-                direct.push(d);
-                for &ancestor in nodes[d].closure.iter().chain(std::iter::once(&d)) {
-                    if seen.insert(ancestor) {
-                        closure.push(ancestor);
-                    }
-                }
-                external.extend(nodes[d].external.iter().cloned());
-                edges.push((imp, Some(&nodes[d].key)));
-            } else {
-                if all.contains(&imp.module) {
-                    bail!("cycle or out-of-order dependency {}", imp.module);
-                }
-                external.insert(imp.module.clone());
-                edges.push((imp, None));
+            if all.contains(&imp.module) && !indices.contains_key(&imp.module) {
+                bail!("cycle or out-of-order dependency {}", imp.module);
             }
         }
-        let key = hash(&serde_json::to_vec(&(
-            "leck.kernel.v1",
-            LEAN_COMMIT,
-            std::env::consts::ARCH,
-            &base.modules,
-            &base.identity,
-            &src.name,
-            &hashes,
-            &edges,
-        ))?);
-        indices.insert(src.name.clone(), i);
-        nodes.push(Node {
-            name: src.name,
+        let node = compose_node(
+            src.name,
             parts,
-            imports: src.imports,
-            key,
-            direct,
-            closure,
-            external: external.into_iter().collect(),
-        });
+            &hashes,
+            src.imports,
+            base,
+            &nodes,
+            &indices,
+        )?;
+        indices.insert(node.name.clone(), i);
+        nodes.push(node);
     }
     Ok(nodes)
+}
+
+/// Derive the same ordered closure and replay identity for ordinary and pinned inputs.
+pub(crate) fn compose_node(
+    name: String,
+    parts: Vec<PathBuf>,
+    hashes: &[String],
+    imports: Vec<Import>,
+    base: &Baseline,
+    nodes: &[Node],
+    indices: &BTreeMap<String, usize>,
+) -> Result<Node> {
+    let mut direct = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut closure = Vec::new();
+    let mut external = BTreeSet::new();
+    let mut edges = Vec::new();
+    for imp in &imports {
+        if let Some(&d) = indices.get(&imp.module) {
+            direct.push(d);
+            for &ancestor in nodes[d].closure.iter().chain(std::iter::once(&d)) {
+                if seen.insert(ancestor) {
+                    closure.push(ancestor);
+                }
+            }
+            external.extend(nodes[d].external.iter().cloned());
+            edges.push((imp, Some(&nodes[d].key)));
+        } else {
+            external.insert(imp.module.clone());
+            edges.push((imp, None));
+        }
+    }
+    let key = hash(&serde_json::to_vec(&(
+        "leck.kernel.v1",
+        LEAN_COMMIT,
+        std::env::consts::ARCH,
+        &base.modules,
+        &base.identity,
+        &name,
+        hashes,
+        &edges,
+    ))?);
+    Ok(Node {
+        name,
+        parts,
+        imports,
+        key,
+        direct,
+        closure,
+        external: external.into_iter().collect(),
+    })
 }

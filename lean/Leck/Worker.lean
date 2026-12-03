@@ -139,6 +139,29 @@ private def writeReply (j : Json) : IO Unit := do
   out.putStrLn j.compress
   out.flush
 
+structure ImportQuery where
+  name : String
+  imports : Array Import
+  deriving FromJson
+
+/-- Classify the header against the resident authority without loading another foundation. -/
+private def classifyImports (config : WorkerConfig) (pinned : NameSet) (req : ImportQuery) : IO Json := do
+  let trusted (name : Name) := do
+    return pinned.contains name || (← (modToFilePath (libDir config.sysroot) name "olean").pathExists)
+  if ← trusted req.name.toName then
+    throw <| IO.userError s!"target shadows trusted module {req.name}"
+  let oldPath ← searchPathRef.get
+  try
+    searchPathRef.set (config.basePath.push (libDir config.sysroot)).toList
+    let mut external : Array Name := #[]
+    for imp in req.imports do
+      if ← trusted imp.module then
+        validateTrustedPath config.sysroot config.basePath imp.module
+        external := external.push imp.module
+    return response "classified" [("trusted", toJson external)]
+  finally
+    searchPathRef.set oldPath
+
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
 unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
     (onGoal : Option GoalPolicy := none) : IO Unit := do
@@ -147,7 +170,7 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
   let state ← IO.mkRef {basis, pinned, foundation := basis : WorkerState}
-  writeReply (response "ready" [("githash", toJson Lean.githash)])
+  writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat
     let line ← input.getLine
     if line.isEmpty then break
@@ -158,6 +181,8 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
         let regions ← IO.mkRef #[]
         try writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal)
         finally for region in (← regions.get).reverse do region.free
+      else if let .ok request := message.getObjVal? "classifyImports" then
+        writeReply (← classifyImports config pinned (← IO.ofExcept (fromJson? request)))
       else
         writeReply (← verifyModule config state (← IO.ofExcept (fromJson? message)) policy
           (writeReply (response "running" [])))

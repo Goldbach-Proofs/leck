@@ -17,6 +17,9 @@ unsafe def workerMain (args : List String) (policy : Option Policy := none)
     | ["inspect"] =>
       let req ← decode (← (← IO.getStdin).getLine)
       IO.println (toJson (← inspect req)).compress
+    | ["target-header"] =>
+      let parts ← decode (← (← IO.getStdin).getLine)
+      IO.println (toJson (← readInput parts).imports).compress
     | ["goal"] => writeGoal (← decode (← (← IO.getStdin).getLine))
     | ["serve"] => serve (policy.getD fun _ => pure (.ok Json.null)) onGoal
     | _ => throw <| IO.userError "expected version, capabilities, workspace, inspect, goal or serve"

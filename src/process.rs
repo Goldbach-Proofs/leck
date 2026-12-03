@@ -107,6 +107,7 @@ pub(crate) struct Worker {
     input: ChildStdin,
     reader: BufReader<ChildStdout>,
     pub retained_external: Option<Vec<String>>,
+    pub pinned_imports: bool,
 }
 impl Worker {
     pub fn resident_bytes(&self) -> Option<u64> {
@@ -161,6 +162,7 @@ impl Worker {
             input,
             reader,
             retained_external: None,
+            pinned_imports: false,
         };
         let reply = worker.request(&json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules}))?;
         ensure!(
@@ -171,6 +173,8 @@ impl Worker {
                 .as_deref()
                 .unwrap_or("unexpected protocol response")
         );
+        worker.pinned_imports =
+            reply.fields.get("pinnedImports").and_then(Value::as_u64) == Some(1);
         Ok(worker)
     }
 

@@ -52,6 +52,18 @@ private structure ScanState where
   active : NameSet := {}
   graph : Array ModuleInfo := #[]
 
+/-- Check the selected file for a trusted import against the authority's resolution order. -/
+def validateTrustedPath (sysroot : FilePath) (basePath : Array FilePath) (name : Name) : IO Unit := do
+  let pinned := modToFilePath (libDir sysroot) name "olean"
+  let expected ← if ← pinned.pathExists then pure pinned else do
+    let some p ← basePath.findSomeM? fun d => do
+      let p := modToFilePath d name "olean"
+      return if ← p.pathExists then some p else none
+      | throw <| IO.userError s!"missing foundation file {name}"
+    pure p
+  unless (← IO.FS.realPath (← findOLean name)) == (← IO.FS.realPath expected) do
+    throw <| IO.userError s!"shadowed trusted import {name}"
+
 partial def inspect (request : ScanRequest) : IO (Array ModuleInfo) := do
   let foundation ← trustedEnvironment request.sysroot request.basePath request.foundation
   let trusted := foundation.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
@@ -70,15 +82,7 @@ where
       if root || (overrides.find? name).isSome then
         throw <| IO.userError s!"target or binding shadows trusted module {name}"
       -- Trusted imports must resolve to the same files as the isolated foundation.
-      let selected ← IO.FS.realPath (← findOLean name)
-      let expected ← if isSystem then pure pinned else do
-        let some p ← request.basePath.findSomeM? fun d => do
-          let p := modToFilePath d name "olean"
-          return if ← p.pathExists then some p else none
-          | throw <| IO.userError s!"missing foundation file {name}"
-        pure p
-      unless selected == (← IO.FS.realPath expected) do
-        throw <| IO.userError s!"shadowed trusted import {name}"
+      validateTrustedPath request.sysroot request.basePath name
       modify fun st => {st with done := st.done.insert name}
       return
     let path ← match overrides.find? name with

@@ -22,6 +22,7 @@
 //! ```
 mod audit_cache;
 mod model;
+mod pinned;
 mod prepare;
 mod process;
 mod query;
@@ -29,6 +30,7 @@ mod store;
 
 use anyhow::{Context, Result, ensure};
 pub use model::*;
+pub use pinned::PinnedImports;
 use prepare::{Plan, elapsed};
 use process::{Dependency, Worker};
 pub use query::*;
