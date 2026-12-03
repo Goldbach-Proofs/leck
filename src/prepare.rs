@@ -45,6 +45,7 @@ pub(crate) struct Plan {
     pub baseline: Baseline,
     pub worker: PathBuf,
     pub policy: bool,
+    pub module_policy_id: Option<String>,
     pub queries: bool,
     pub pinned: bool,
     pub build_ms: u64,
@@ -71,6 +72,13 @@ fn lake(dir: &Path, args: &[String]) -> Result<Vec<u8>> {
 
 impl Plan {
     pub fn resolve(req: &VerifyRequest) -> Result<Self> {
+        Self::resolve_with_sysroot(req, None)
+    }
+
+    pub(crate) fn resolve_with_sysroot(
+        req: &VerifyRequest,
+        selected: Option<&Path>,
+    ) -> Result<Self> {
         ensure!(
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
@@ -120,14 +128,21 @@ impl Plan {
                 (ws, Baseline::default(), Vec::new(), false)
             }
             Inputs::PreparedModules(input) => {
-                let prefix = process::output(Command::new("lean").arg("--print-prefix"), None)?;
-                let sysroot = PathBuf::from(std::str::from_utf8(&prefix)?.trim());
+                let sysroot = match selected {
+                    Some(root) => root.to_path_buf(),
+                    None => {
+                        let prefix =
+                            process::output(Command::new("lean").arg("--print-prefix"), None)?;
+                        PathBuf::from(std::str::from_utf8(&prefix)?.trim())
+                    }
+                };
+                let compiler = sysroot.join("bin/lean");
                 let ws = Workspace {
                     targets: input.targets.clone(),
                     search_path: Vec::new(),
                     sysroot,
                     githash: String::from_utf8(process::output(
-                        Command::new("lean").arg("--githash"),
+                        Command::new(compiler).arg("--githash"),
                         None,
                     )?)?
                     .trim()
@@ -192,7 +207,8 @@ impl Plan {
             baseline,
             worker,
             policy: capabilities.policy,
-            queries: capabilities.queries == 1,
+            module_policy_id: capabilities.module_policy_id,
+            queries: capabilities.queries == 2,
             pinned: capabilities.pinned == 1,
             build_ms,
             _snapshots: snapshots,

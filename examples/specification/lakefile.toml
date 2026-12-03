@@ -1,0 +1,5 @@
+name = "specification"
+defaultTargets = ["Lab"]
+
+[[lean_lib]]
+name = "Lab"

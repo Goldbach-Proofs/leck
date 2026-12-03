@@ -44,7 +44,9 @@ unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
       else `(declId| $(mkIdent name).{$levels,*})
     -- Elaborating in declaration-type position preserves proof arguments in the proposition.
     -- A definition's value can be compiled with hoisted auxiliary proofs.
-    let stx ← `(command| axiom $id:declId : $(⟨term⟩):term)
+    let stx ← if env.header.isModule then
+      `(command| public axiom $id:declId : $(⟨term⟩):term)
+    else `(command| axiom $id:declId : $(⟨term⟩):term)
     Elab.Command.elabCommandTopLevel stx
   let ctx : Elab.Command.Context := {
     cmdPos := 0, fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
@@ -85,10 +87,39 @@ def matchesGoal (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :
   | .error (.declTypeMismatch ..) => return false
   | .error e => throw e
 
+/-- The controller supplies privately snapshotted, already verified files for the specification
+    and its ordered dependency closure. The importer's public view defines the goal's scope. -/
+structure GoalContext where
+  root : String
+  modules : Array (String × Array FilePath)
+  deriving FromJson
+
+private unsafe def importContext (ctx : GoalContext) (extensions : Bool) : IO Environment := do
+  let arts := ctx.modules.foldl (fun m (n, parts) => m.insert n.toName (.ofArrays #[parts])) ({} : NameMap ImportArtifacts)
+  let some (_, parts) := ctx.modules.back? | throw <| IO.userError "missing specification artifacts"
+  let level : OLeanLevel := if parts.size > 1 then .exported else .private
+  importModules #[{module := ctx.root.toName}] {} (loadExts := extensions) (level := level) (arts := arts)
+
+/-- A theorem must see the same meanings the issuer used, including definitions underneath a
+    direct reference. Compare the kernel declarations, never their pretty-printed names. -/
+private partial def firstDifference (spec actual : Kernel.Environment) (todo : List Name)
+    (seen : NameSet := {}) : Option Name := Id.run do
+  let n :: rest := todo | return none
+  if seen.contains n then return firstDifference spec actual rest seen
+  let some original := spec.find? n | return some n
+  if actual.find? n != some original then return some n
+  return firstDifference spec actual (original.getUsedConstantsAsSet.toList ++ rest) (seen.insert n)
+
+unsafe def checkGoalContext (ctx : GoalContext) (goal : Goal) (actual : Kernel.Environment) : IO (Option Name) := do
+  let spec ← importContext ctx false
+  try return firstDifference spec.toKernelEnv actual (goal.references.map (·.1)).toList
+  finally spec.freeRegions
+
 structure GoalRequest where
   sysroot : FilePath
   basePath : Array FilePath
   foundation : Array String
+  context : Option GoalContext := none
   text : String
   output : FilePath
   deriving FromJson
@@ -97,7 +128,9 @@ unsafe def writeGoal (r : GoalRequest) : IO Unit := do
   searchPathRef.set (libDir r.sysroot :: r.basePath.toList)
   enableInitializersExecution
   let roots := if r.foundation.isEmpty then #["Init"] else r.foundation
-  let env ← importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
+  let env ← match r.context with
+    | some ctx => importContext ctx true
+    | none => importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
   let goal ← prepareGoal env r.text
   discard <| CompactedRegion.save r.output `Leck.goal goal #[] none
 

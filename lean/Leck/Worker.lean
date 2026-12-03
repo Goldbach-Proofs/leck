@@ -144,7 +144,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     let evaluated ← policy verified
     match evaluated with
     | .ok report => verdict := report
-    | .error reason => return err "rejected" reason
+    | .error reason => return response "rejected" [("reason", toJson reason), ("modulePolicyRejected", toJson true)]
     if req.retain then state.modify fun s => {s with last := some verified}
   if req.cached.isNone then
     discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none

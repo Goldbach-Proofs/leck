@@ -26,9 +26,10 @@ private unsafe def validateFoundation : IO UInt32 := do
 
 /-- Goldbach owns namespace restrictions, its axiom allowlist, reduction rules and receipts.
     Leck supplies the actual theorem, exact axiom set, frozen proposition and kernel witness. -/
-unsafe def judge (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal) (axs : Array Name) :
-    IO (Except String (Leck.Goal × Json)) := do
-  let some kind ← IO.getEnv "FIXTURE_KIND" | throw <| IO.userError "missing fixture kind"
+unsafe def judge (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal) (axs : Array Name) (request : Json) :
+    IO (Except String Json) := do
+  -- A plain match is a proof. Task metadata belongs only to this offline caller.
+  let kind ← if request == Json.null then pure "check" else IO.ofExcept (request.getObjValAs? String "kind")
   unless ["check", "refute", "reduce"].contains kind do throw <| IO.userError "invalid fixture kind"
   if thm.name != v.name then return .error (refusal "no-theorem" s!"expected {v.name}")
   let libEnv := v.foundation.toKernelEnv
@@ -45,26 +46,33 @@ unsafe def judge (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal)
   let extra := axs.filter (!allowedAxioms.contains ·)
   unless extra.isEmpty do return .error (refusal "axiom" s!"unapproved axioms {extra.toList}")
   if goal.levels.length != thm.levelParams.length then return .error (refusal "statement" "universe arity differs")
-  let recorded := goal.type.instantiateLevelParams goal.levels (thm.levelParams.map mkLevelParam)
-  let mut expected := if kind == "refute" then mkApp (mkConst ``Not) recorded else recorded
   let mut children : Array (Expr × String) := #[]
-  if kind == "reduce" then
-    -- Only cut needs the delaborator, typeclass instances and round-trip parser for children.
+  if kind != "check" then
     let ctx ← match ← loadStmtContext with
       | .ok ctx => pure ctx
       | .error (_, lines) => throw <| IO.userError ("\n".intercalate lines.toList)
-    let others := v.input.constants.filter (·.name != v.name)
-    let extras ← if others.any (fun c => v.name.isPrefixOf c.name) then do
-      let imported ← importModules #[{module := v.name}] {} (loadExts := false)
-      try pure (others.filterMap fun c => if generatedFor imported v.name c then none else some c.name)
-      finally imported.freeRegions
-    else pure (others.map (·.name))
-    let checked := fun n => (v.env.find? n).filter fun c => !c.isUnsafe && !c.isPartial
-    match ← reduceShape ctx.stmtEnv (some extras) libEnv checked v.name thm recorded with
-    | .error (cls, msg) => return .error (refusal cls msg)
-    | .ok cs =>
-      children := cs
-      expected := cs.foldr (fun (t, _) b => mkForall `h .default t b) recorded
+    let source ← IO.ofExcept (request.getObjValAs? String "statement")
+    let original ← Leck.prepareGoal ctx.stmtEnv source
+    unless original.levels.length == thm.levelParams.length do return .error (refusal "statement" "universe arity differs")
+    let recorded := original.type.instantiateLevelParams original.levels (thm.levelParams.map mkLevelParam)
+    let mut expected := mkApp (mkConst ``Not) recorded
+    if kind == "reduce" then
+      let others := v.input.constants.filter (·.name != v.name)
+      let extras ← if others.any (fun c => v.name.isPrefixOf c.name) then do
+        let imported ← importModules #[{module := v.name}] {} (loadExts := false)
+        try pure (others.filterMap fun c => if generatedFor imported v.name c then none else some c.name)
+        finally imported.freeRegions
+      else pure (others.map (·.name))
+      let checked := fun n => (v.env.find? n).filter fun c => !c.isUnsafe && !c.isPartial
+      match ← reduceShape ctx.stmtEnv (some extras) libEnv checked v.name thm recorded with
+      | .error (cls, msg) => return .error (refusal cls msg)
+      | .ok cs =>
+        children := cs
+        expected := cs.foldr (fun (t, _) b => mkForall `h .default t b) recorded
+    match Leck.matchesGoal v.env thm { original with levels := thm.levelParams, type := expected } with
+    | .ok true => pure ()
+    | .ok false => return .error (refusal "statement" "theorem differs from catalogue judgment")
+    | .error e => throw <| IO.userError (← (e.toMessageData {}).toString)
   let mut lines := #[]
   if kind == "reduce" then lines := lines.push s!"CHILDREN {children.size}"
   for h : i in [0:children.size] do lines := lines.push s!"CHILD {i+1} {children[i].2}"
@@ -72,8 +80,8 @@ unsafe def judge (v : Leck.VerifiedModule) (thm : TheoremVal) (goal : Leck.Goal)
   let defs := v.foundation.header.moduleNames.filter isDefs
   lines := lines.push s!"DEFS {" ".intercalate (defs.toList.map toString)}"
   lines := lines.push s!"ACCEPTED ({kind}): {v.name}; axioms {axs.toList}"
-  return .ok ({goal with levels := thm.levelParams, type := expected}, toJson lines)
+  return .ok (toJson lines)
 
 unsafe def main (args : List String) : IO UInt32 := do
   if args == ["validate-foundation"] then return ← validateFoundation
-  Leck.workerMain args none (some judge)
+  Leck.workerMain args none (some ⟨"goldbach.fixture/v1", judge⟩)

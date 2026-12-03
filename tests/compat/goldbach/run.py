@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import time
 
-from fixtures import CHECKER_SHA256, COMMUNITY, FAMILY, MIXED, generate, sha
+from fixtures import CHECKER_SHA256, COMMUNITY, CUT_PREMISES, FAMILY, MIXED, effective_proposition, generate, sha
 
 def measured(argv, env, cwd, log, allowed):
     start = time.monotonic()
@@ -29,7 +29,8 @@ def measured(argv, env, cwd, log, allowed):
 def environment(args):
     roots = [args.project / ".lake/build/lib/lean", args.scratch / "lib", args.worker.parent]
     roots += sorted((args.project / ".lake/packages").glob("*/.lake/build/lib/lean"))
-    path = os.pathsep.join(map(str, roots))
+    # A Lean package is selected by its root. Prefer the freshly compiled fixture copies.
+    path = os.pathsep.join(map(str, [roots[1], roots[0], *roots[2:]]))
     env = dict(os.environ, LEAN_PATH=path, LEAN_NUM_THREADS="1", TMPDIR=str(args.scratch / "tmp"))
     return env, roots
 
@@ -128,6 +129,11 @@ def compare(args, env):
             (out / (label + ".out")).write_text(golden)
             (out / (label + ".json")).write_text(json.dumps(reference))
             continue
+        original = stmt.read_text()
+        effective = scratch / "fixtures" / (label + ".expect")
+        effective.write_text(effective_proposition(kind, original, CUT_PREMISES.get(label, ())))
+        policy_input = scratch / "fixtures" / (label + ".request.json")
+        policy_input.write_text(json.dumps({"kind": kind, "statement": original}))
         runs = []
         for attempt in range(4 if label in ("grh", "mixed") else 2 if accepted else 1):
             paired = None
@@ -145,12 +151,17 @@ def compare(args, env):
                     pair_log.write_text(pair_output)
                 assert pair_output == golden, f"{label}: reference result changed between runs"
             log = scratch / "logs" / f"{label}.leck.{attempt}.json"
-            data, cost = measured([args.cli, "match", "--theorem", name, "--expect", stmt,
+            data, cost = measured([args.cli, "match", "--theorem", name, "--expect", effective, "--policy-input", policy_input,
                                    "--prepared", scratch / "fixtures" / (label + ".json"),
                                    "--artifact-dir", scratch / "store", "--fresh", "-j1", "-t1", "--json"],
-                dict(env, LECK_WORKER=str(scratch / "policy-worker"), FIXTURE_STATEMENT=str(stmt), FIXTURE_KIND=kind),
+                dict(env, LECK_WORKER=str(scratch / "policy-worker")),
                 scratch, log, expected)
             reply = json.loads(data)
+            assert reply["schema_version"] == 2 and reply["module_outcome"] == "verified", reply
+            assert reply["goal_policy"]["id"] == "goldbach.fixture/v1", reply
+            assert reply["goal_source"]["text"] == effective.read_text(), label
+            cost["original_sha256"], cost["effective_sha256"] = sha(stmt), sha(effective)
+            cost["frozen_goal"] = reply["goal"]
             if paired:
                 cost["paired_reference"] = paired
             target = next(m for m in reply["modules"] if m["name"] == name)
@@ -162,7 +173,7 @@ def compare(args, env):
                     if local.exists():
                         return local.read_bytes()
                     return manifest.trusted_source(args.project, n).read_bytes()
-                assert reply["matches_goal"] and reply["code"] == "matched", reply
+                assert reply["matches_goal"] and reply["code"] == "matched" and reply["goal_policy"]["state"] == "passed", reply
                 start = time.monotonic_ns()
                 expected_manifest = manifest.build_manifest(golden, name, proof, read, kind)
                 reference_ns = time.monotonic_ns() - start

@@ -1,0 +1,49 @@
+# Independent requests in one session
+
+Use the Rust `Session` API in an application that receives already compiled modules. The `judge` Cargo example is a serial reader for JSON Lines and a practical starting point for a controller. Build it from the source checkout. The release archive contains the standalone `leck` CLI and worker. [Runnable setup](../README.md#process-several-requests) · [Example source](../examples/judge.rs)
+
+## Input
+
+Use `judge [OPTIONS] STORE --requests FILE`. Each line is one JSON object. Paths inside a row are relative to the request file. Paths to compiled parts inside a manifest are relative to that manifest.
+
+```jsonl
+{"id":"library","op":"verify","manifest":"library.json"}
+{"id":"facts","op":"inspect","manifest":"proof.json","theorem":"Lab.refutes"}
+{"id":"reading","op":"match","manifest":"proof.json","theorem":"Lab.answer","expect":"expected.txt","context":"Lab.Spec"}
+```
+
+| Field | Accepted value |
+| --- | --- |
+| `id` | Nonempty caller-supplied string echoed in the result. The one-based line number also identifies a row. |
+| `op`, `manifest` | Every row selects `verify`, `inspect` or `match` and a prepared manifest with one target. |
+| `theorem` | Required by `inspect` and `match`. The target must own the declaration. |
+| `expect` | Required by `match`. Names a UTF-8 file containing a single Lean proposition. |
+| `context` | Optional logical import name for `match`, such as `Lab.Spec`. On the standalone CLI the equivalent is `--context +Lab.Spec`. |
+| `policy_input` | Optional per-match JSON for a configured host goal policy. A controller chooses both the worker and the authority. |
+
+Use distinct IDs when joining these receipts to a job database. A controller owns the file paths, expected goals and manifest bindings. Keep submitted proofs separate from controller configuration.
+
+## Output and process status
+
+The first line includes `setup_ms`, `issued_imports`, `warmed_prefix` and `warm_ms`. Each following line has `line`, `id`, `elapsed_ms`, `pinned_imports` and `report`. A match reports the same theorem facts as the standalone CLI. A malformed JSON row has `id: null` when its ID cannot be recovered. An unreadable manifest or invalid row produces an incomplete receipt. The reader proceeds to the next row.
+
+| Receipts observed | Process status |
+| --- | ---: |
+| Every operation verified, including an empty input after successful setup | 0 |
+| At least one rejection and all other checks completed | 1 |
+| Any incomplete operation, malformed request or setup failure | 2 |
+
+A setup failure is reported on standard error. A code of 1 can accompany later successful rows. Consume every output line before interpreting the process status.
+
+## Choosing a lifetime
+
+| Option | Effect |
+| --- | --- |
+| `--toolchain-dir DIR` | Select the Lean toolchain in this directory when starting outside the package. Defaults to the current directory. |
+| `--authority MANIFEST` | Use a controller-owned manifest's foundation to open the session. The default is the pinned toolchain with no additional trusted roots. |
+| `--pin-imports MANIFEST` | Select its foundation and privately retain its verified dependency closure. |
+| `--warm-imports MANIFEST` | Pin the same closure and load its ordered prefix into the first worker during setup. |
+| `--max-requests N` | Replace the worker between requests after the configured number of target uses. The default is 16. |
+| `--jobs N`, `--threads-per-module N` | Control module and intra-module replay parallelism within each request. Both default to 1 in this example. |
+
+The example freshly replays each target and reuses compatible imports. A worker replacement drops its in-memory environment. The private pin and the store continue serving subsequent requests. Start with pinning when imports repeat, and measure setup, first receipt and steady receipts separately before enabling preloading. [Import ownership and recovery](pinned-imports.md)

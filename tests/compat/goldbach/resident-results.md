@@ -1,5 +1,7 @@
 # Full judgments with pinned imports
 
+These are historical measurements of the resident-imports experiment against v0.2.0. The v0.3.0 release integrates that optimization and changes the theorem-query contract. The timings below refer to the measured revisions. [Current session API](../../../docs/pinned-imports.md)
+
 A resident session judged ten different short proofs importing the 803-module GRH library. Pinning those imports once reduced the median complete judgment from **6.61 s to 0.60 s**. Including setup and shutdown, the ten judgments took **16.15 s** on the experimental branch and **67.95 s** on v0.2.0. In each of the three paired runs the release finished the first submission sooner and the pinned session finished the first two sooner.
 
 ## Complete request latency

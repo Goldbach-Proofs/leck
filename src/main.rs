@@ -16,17 +16,24 @@ enum Command {
     Verify(VerifyArgs),
     /// Report a target theorem's checked type and transitive axioms.
     Inspect(TheoremArgs),
-    /// Return verified when the kernel matches the theorem to the goal. The host chooses allowed axioms.
+    /// Check the selected theorem against exactly the proposition in FILE.
     Match {
         #[command(flatten)]
         query: TheoremArgs,
-        /// UTF-8 file containing one Lean proposition in the trusted foundation.
+        /// UTF-8 file containing one Lean proposition.
         #[arg(long, value_name = "FILE")]
         expect: PathBuf,
+        /// Elaborate the proposition in this verified import's public scope (e.g. +Spec).
+        #[arg(long, value_name = "+MODULE")]
+        context: Option<String>,
+        /// JSON input for a trusted worker's named goal policy, scoped to this match.
+        #[arg(long, value_name = "FILE")]
+        policy_input: Option<PathBuf>,
     },
 }
 
 #[derive(ClapArgs)]
+#[command(group(clap::ArgGroup::new("theorem_input").args(["target", "prepared"]).required(true)))]
 struct TheoremArgs {
     #[command(flatten)]
     input: Args,
@@ -46,7 +53,7 @@ struct VerifyArgs {
 
 #[derive(ClapArgs)]
 struct Args {
-    /// A Lake module (+Foo.Bar) or source path. Verify defaults to all root-package modules.
+    /// Lake module (+Foo.Bar) or source path. Only verify accepts an omitted input.
     target: Option<String>,
     /// Require existing, up-to-date Lake artifacts.
     #[arg(long)]
@@ -66,8 +73,8 @@ struct Args {
     /// Replay each target afresh while reusing verified imports.
     #[arg(long)]
     fresh: bool,
-    /// Read a trusted host's prepared-module manifest.
-    #[arg(long,conflicts_with_all=["target","no_build"])]
+    /// Prepared input manifest. Inspect and match require exactly one target.
+    #[arg(long, value_name = "MANIFEST", conflicts_with_all=["target","no_build"])]
     prepared: Option<PathBuf>,
 }
 
@@ -138,9 +145,34 @@ fn verify(args: VerifyArgs) -> ExitCode {
     ExitCode::from(report.exit_code())
 }
 
-fn query(args: TheoremArgs, expect: Option<PathBuf>) -> ExitCode {
-    let report = match request(&args.input, None) {
-        Ok(req) => leck::query_theorem(&req, &args.theorem, expect.as_deref()),
+fn query(
+    args: TheoremArgs,
+    expect: Option<PathBuf>,
+    context: Option<String>,
+    policy_file: Option<PathBuf>,
+) -> ExitCode {
+    let setup = || -> Result<_> {
+        let policy = policy_file
+            .map(|p| -> Result<_> { Ok(serde_json::from_reader(std::fs::File::open(p)?)?) })
+            .transpose()?;
+        let context = context
+            .as_deref()
+            .map(|arg| {
+                arg.strip_prefix('+')
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("--context expects +MODULE, for example +Spec"))
+            })
+            .transpose()?;
+        Ok((request(&args.input, None)?, context, policy))
+    };
+    let report = match setup() {
+        Ok((req, context, policy)) => leck::query_theorem_in(
+            &req,
+            &args.theorem,
+            expect.as_deref(),
+            context,
+            policy.as_ref(),
+        ),
         Err(e) => TheoremReport::incomplete(&args.theorem, "setup", format!("{e:#}")),
     };
     if args.input.json {
@@ -155,21 +187,23 @@ fn query(args: TheoremArgs, expect: Option<PathBuf>) -> ExitCode {
         if let Some(axioms) = &report.axioms {
             println!("axioms: [{}]", axioms.join(", "));
         }
-        println!("{:?} ({})", report.verification.outcome, report.code);
-        if let Some(reason) = &report.verification.reason {
+        println!("{:?} ({})", report.outcome, report.code);
+        if let Some(reason) = &report.reason {
             eprintln!("{reason}");
         }
     }
-    ExitCode::from(report.verification.exit_code())
+    ExitCode::from(report.exit_code())
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Verify(args) => verify(args),
-        Command::Inspect(args) => query(args, None),
+        Command::Inspect(args) => query(args, None, None, None),
         Command::Match {
             query: args,
             expect,
-        } => query(args, Some(expect)),
+            context,
+            policy_input,
+        } => query(args, Some(expect), context, policy_input),
     }
 }

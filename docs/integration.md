@@ -1,107 +1,102 @@
 # Embedding Leck
 
-A host can give Leck compiled modules with pinned identities, require fresh replay of its candidate and apply its own judgment to the resulting kernel environment.
-
-```mermaid
-sequenceDiagram
-    participant Host
-    participant Leck
-    participant Store
-    participant Kernel
-    Host->>Leck: Prepared modules, foundation and candidate
-    Leck->>Store: Resolve records for ordered imports
-    Leck->>Kernel: Restore checked imports and replay candidate
-    Kernel->>Host: VerifiedModule in the worker process
-    Host-->>Leck: Current policy result
-    Leck-->>Host: Structured report and outcome
-```
-
-## Rust entry point
-
-Add the tagged library to your host's `Cargo.toml` and install the matching native worker alongside the host or select it through `VerifyRequest::worker`.
+A service can use the same kernel checks as the CLI while choosing its own input authority, admission rules and scheduling. The Rust library runs a native Lean worker on the same machine. Pin the tag and install its matching worker.
 
 ```toml
 [dependencies]
-leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.2.0" }
+leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.3.0" }
 ```
 
-`leck::verify(&VerifyRequest) -> Report` is the same entry point used by the CLI. Use `Inputs::LakeProject` to resolve a package or `Inputs::PreparedModules` to supply artifacts from an immutable build. `TargetReplay::Fresh` requests a new kernel check for each explicit target. Setting `worker` selects a trusted executable that can apply a host policy.
+## Select the authority once
 
-A prepared JSON manifest needs a logical name, file path and ordered SHA-256 values for each non-trusted module in the closure. The CLI resolves relative paths from the manifest's directory. This example generates a complete manifest for one module from the included diamond fixture.
+`SessionConfig` holds the toolchain directory, trusted foundation, artifact store, worker and resource limits. Opening a session does not require a target. A `VerifyRequest` selects the actual Lake or prepared inputs, replay behavior and degree of parallelism for one operation. It must agree with the session's worker, store, toolchain and foundation.
+
+```rust
+use leck::{Goal, Inputs, Outcome, PreparedModules, Session, SessionConfig, TargetReplay, VerifyRequest};
+use std::{error::Error, path::Path};
+
+fn judge(project: &Path, store: &Path, input: &Path) -> Result<bool, Box<dyn Error>> {
+    let config = SessionConfig::new(project, store);
+    let mut session = Session::new(config)?;
+    let goal: Goal = session.prepare_goal("∀ n : Nat, n = n")?;
+    let request = VerifyRequest {
+        inputs: Inputs::PreparedModules(PreparedModules::read(input)?),
+        artifact_dir: store.into(), worker: None, jobs: 1, threads_per_module: 1,
+        target_replay: TargetReplay::Fresh, output: None,
+    };
+    let mut module = session.verify_module(&request)
+        .map_err(|r| format!("module verification {:?}: {:?}", r.outcome, r.reason))?;
+    let report = module.theorem("Submission.answer").check(&goal);
+    Ok(report.outcome == Outcome::Verified)
+}
+```
+
+Choose the matching worker through the config and request, by putting it next to the host binary, or by setting `LECK_WORKER`. A service that changes authorities opens another session. Use `leck::verify(&request)` for a one-shot module report or `Session::open(&request)` when the first input is already available. A verified module borrows the session for the lifetime of its theorem handles.
+
+## Own the prepared input
+
+The host supplies a manifest with `targets`, `modules`, and an optional `baseline`. Each module has a logical `name`, a `path` to its compiled file, and an ordered array of SHA-256 digests. A legacy module has one digest. A split module has three, for `.olean`, `.olean.server` and `.olean.private`, in that order. The worker follows actual import headers. Required non-foundation modules must have bindings. Paths are relative to the manifest file.
 
 ```sh
-cd tests/fixtures/diamond
-lake build +Diamond.Independent:olean
-python3 - <<'PY'
-import hashlib, json, pathlib
-p = pathlib.Path(".lake/build/lib/lean/Diamond/Independent.olean").resolve()
-binding = {"name": "Diamond.Independent", "path": str(p),
-           "sha256": [hashlib.sha256(p.read_bytes()).hexdigest()]}
-pathlib.Path("prepared.json").write_text(json.dumps({"targets": [binding["name"]], "modules": [binding]}))
-PY
-leck verify --prepared prepared.json --fresh --json
+cd examples/specification
+lake build +Lab.Proof:olean
+python3 prepare.py
+leck verify --prepared proof.json --fresh --json
 ```
 
-For split modules, append the digests of `.olean.server` and `.olean.private`, in that order. The worker reads the actual imports, checks digest-bound snapshots of the input parts and rejects missing bindings. By default only modules supplied by the pinned Lean system installation are trusted. A host can supply an explicit `baseline` with `modules`, immutable `search_path` directories and a SHA-256 `identity` covering its validated foundation and transitive inputs.
+That example uses the toolchain foundation. For additional trusted roots, configure `baseline.modules`, `baseline.search_path`, and `baseline.identity` from a host-validated snapshot. The identity is a SHA-256 digest covering the entire trusted foundation, including transitive inputs. Keep its directories immutable for the session. The example generator and a full working manifest recipe are in the source checkout. [Manifest generator](../examples/specification/prepare.py)
 
-## Apply a current judgment
+## Issue an independent specification
 
-Implement `Leck.Policy` in Lean and call `Leck.workerMain args (some policy)` from the executable's main function. The CLI also accepts its path in `LECK_WORKER`. The driver detects policy workers and forces fresh targets even with a warm store. Dependencies keep their ordinary reuse behavior. A rejected policy result cannot publish a new successful record for the attempt.
+Issue a foundation goal with `session.prepare_goal(text)`. For a separately supplied project specification, first call `verify_module` on its operator-owned manifest, then `spec.prepare_goal_in("Lab.Spec", text)`. Keep the returned goal, release the spec handle, and check each future target using `module.theorem(name).check(&goal)`. A target with another revision of `Lab.Spec` receives `context_mismatch`. To issue and check within a trusted project in one call, select a verified import with `--context +Lab.Spec`.
 
-The callback receives the checked `Kernel.Environment`, the target's raw compiled declarations for provenance, its dependency list and the declaration ownership map. Look up the checked theorem in the environment. A host can check its expected type by submitting a witness declaration to the same kernel, inspect its axioms and serialize its own result in the module report. Keep authoritative goals and allowed axioms under host control. Raw declarations alone do not carry a kernel judgment.
+```mermaid
+sequenceDiagram
+    participant H as Controller
+    participant S as Session
+    participant K as Lean kernel
+    H->>S: Independent specification and expected proposition
+    S-->>H: Frozen goal
+    loop Each target and theorem
+        H->>S: Compiled inputs and digests
+        S->>K: Restore verified imports and replay target
+        S->>K: Check theorem as witness for the frozen goal
+        S-->>H: Module verdict, theorem facts, match and policy result
+    end
+```
 
-The example worker checks that a theorem declared by the target proves a specified proposition. The regression suite runs it against the same compiled proof of `True` twice. The `True` request passes and the `False` request is rejected. [Complete example](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/examples/Policy.lean)
+## Attach a host policy
 
-To build that example in your own Lake project, copy it to `Policy.lean`, select Leck's pinned toolchain and add the following entries to `lakefile.toml`.
+| Callback | Inputs and effect | Receipt |
+| --- | --- | --- |
+| Module `Leck.Policy` | Examines the checked target and its provenance. A configured module policy forces fresh target replay. A refusal prevents publication of a new successful target record. | The target's `modules[]` entry carries `module_policy` and any successful `policy` payload. |
+| Named `Leck.GoalPolicy` | Runs after the kernel has matched an explicit goal. Receives the verified target, selected theorem, frozen goal, audited axioms and this request's JSON. It can accept with a receipt or refuse with a reason. | The theorem report carries `goal_policy`, optional `policy`, and the independent witness result. |
+
+A named example compares the theorem's transitive axioms against an operator-supplied allowlist. Copy `examples/AxiomPolicy.lean` to the root of a Lean project with Leck's pinned toolchain. Add the following dependency and executable to its `lakefile.toml`. Its entry point is `Leck.workerMain args none (some ⟨"example.axiom-allowlist/v1", allowlist⟩)`. For a module policy use `Leck.workerMain args (some policy) (modulePolicyId := "your-policy/v1")`. Give a changed rule set a recognizable policy identity or record its input version in your own receipt. [Goal policy example](../examples/AxiomPolicy.lean) · [Module policy example](../examples/Policy.lean)
 
 ```toml
 [[require]]
 name = "leck"
 git = "https://github.com/Goldbach-Proofs/leck.git"
-rev = "v0.2.0"
+rev = "v0.3.0"
 
 [[lean_exe]]
 name = "policy-worker"
-root = "Policy"
+root = "AxiomPolicy"
 supportInterpreter = true
 ```
 
-Run `lake build policy-worker`. Pass the absolute path of `.lake/build/bin/policy-worker` to the driver and set `EXAMPLE_THEOREM` and `EXAMPLE_GOAL` for the current request.
-
-| Exit | Outcome | Host interpretation |
-| ---: | --- | --- |
-| 0 | `verified` | The selected closure passed under the declared trust assumptions, including the configured target policy. |
-| 1 | `rejected` | The kernel or host policy rejected the input. |
-| 2 | `incomplete` | Input preparation, tool execution or storage could not complete. Inspect the module or report reason. |
-
-The host owns request isolation, limits, the build environment and the set of principals allowed to write the store. Lake loads project configuration as part of resolving a workspace. A service accepting third-party submissions can compile them in isolation and give Leck a controller-owned prepared manifest. Keep the worker executable, foundation identities and writable store under that same authority. An externally terminated CLI may produce no final JSON. Treat that process outcome as incomplete.
-
-## Issue a goal and judge multiple submissions
-
-```mermaid
-sequenceDiagram
-    participant H as Host
-    participant S as Leck session
-    participant K as Lean kernel
-    H->>S: Authoritative proposition and foundation
-    S-->>H: Frozen goal
-    loop Each submission
-        H->>S: Prepared module and theorem name
-        S->>K: Restore verified imports and check target
-        S->>K: Check selected theorem against frozen proposition
-        S-->>H: Type, transitive axioms and match result
-    end
-```
-
-`PreparedModules::read` resolves paths relative to the manifest. `Session::open` selects the worker, toolchain, store and foundation. Call `prepare_goal` at issuance, then `verify_module`, `module.theorem(name)` and `theorem.check(&goal)` for each submission. `theorem.inspect()` returns the type and axioms without a goal. The Rust borrow prevents replacing a submission while its theorem handle is live.
-
 ```sh
-cargo run --release --example judge -- "$store" target.txt \
-  first.json Submission.answer second.json Another.answer
+lake build policy-worker
+export LECK_WORKER="$PWD/.lake/build/bin/policy-worker"
+# Set LECK_CHECKOUT to the absolute path of your Leck source checkout.
+cd "$LECK_CHECKOUT/examples/specification"
+printf '{"allow":[]}\n' > allow.json
+leck match +Lab.Proof --theorem Lab.answer --expect expected.txt --context +Lab.Spec --policy-input allow.json --json
 ```
 
-The example prints one JSON line per submission and measures each call independently. The host can apply an updated axiom allowlist to the reported facts. Fresh replay still runs once per submitted target. The default session rotates its worker after 16 module requests. `Session::with_limits` can set an earlier request count or a Linux RSS threshold. A worker failure yields an incomplete result and a later submission can start another worker. [Rust example](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/examples/judge.rs)
+Rust callers use `theorem.check_with_policy(&goal, &input)`. The operator selects the worker and writes the policy input. A mismatch skips the goal callback. A policy refusal preserves the successful witness and the module's verification record.
 
-Servers that receive many submissions with the same dependencies can also issue a verified import snapshot on the experimental branch. [Pinning verified imports](pinned-imports.md)
+## Process boundaries
 
-For custom shape rules a Lean worker can pass an `onGoal` callback to `Leck.workerMain`. It gets the checked theorem, its current import view, the caller's frozen goal and audited axioms. It may reject with a reason or return a derived goal and receipt. The driver releases the receipt only after the kernel witness succeeds. Existing module policy callbacks run at every target replay and can veto publication of a module record. A theorem mismatch has a separate lifecycle and preserves the module's previously established replay result.
+Lake project configuration, native syntax extensions and the worker executable are trusted code. A service compiles third-party submissions in its own isolated build environment, supplies controller-owned manifests and specifications, controls writers to its store and enforces resource limits. Leck returns kernel facts and policy decisions. The caller owns job identity, rate limiting, publication and durable receipts. The JSON Lines example exercises the same public SDK. [Batch processing](batch.md) · [Worker lifetime and pinning](pinned-imports.md) · [Theorem report schema](theorems-and-goals.md)

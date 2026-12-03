@@ -1,103 +1,264 @@
-//! Run a series of prepared submissions against one previously issued proposition.
+//! A serial JSON Lines consumer with one reusable worker and an operator-selected authority.
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use leck::{Inputs, PreparedModules, Session, SessionLimits, TargetReplay, VerifyRequest};
-use serde_json::json;
+use leck::{
+    Goal, Inputs, Outcome, PinnedImports, PreparedModules, Session, SessionConfig, TargetReplay,
+    VerifyRequest,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(about = "Judge a series of compiled submissions against one proposition")]
+#[command(about = "Verify independent requests in one reusable Lean session")]
 struct Args {
-    /// Freeze the verified dependencies before accepting the first submission.
-    #[arg(long, value_name = "IMPORTS.json", conflicts_with = "warm_imports")]
+    /// Directory selecting the Lean toolchain. Defaults to the current working directory.
+    #[arg(long, value_name = "DIR", default_value = ".")]
+    toolchain_dir: PathBuf,
+    /// Operator-owned manifest selecting the session foundation.
+    #[arg(long, conflicts_with_all = ["pin_imports", "warm_imports"])]
+    authority: Option<PathBuf>,
+    /// Verify and snapshot these imports before reading requests.
+    #[arg(long, value_name = "MANIFEST", conflicts_with = "warm_imports")]
     pin_imports: Option<PathBuf>,
-    /// Also restore the dependency prefix in the first kernel worker during setup.
-    #[arg(long, value_name = "IMPORTS.json")]
+    /// Also restore this dependency prefix in the first worker.
+    #[arg(long, value_name = "MANIFEST")]
     warm_imports: Option<PathBuf>,
-    /// Rotate the kernel worker after this many submissions (library default: 16).
+    /// Replace the worker between requests after this many verified targets.
     #[arg(long)]
     max_requests: Option<NonZeroUsize>,
+    #[arg(short = 'j', long, default_value = "1")]
+    jobs: NonZeroUsize,
+    #[arg(short = 't', long, default_value = "1")]
+    threads_per_module: NonZeroUsize,
+    /// JSON Lines input. Manifest and goal paths are relative to this file.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["goal", "submissions"])]
+    requests: Option<PathBuf>,
+    /// Trusted kernel artifact store.
     store: PathBuf,
-    goal: PathBuf,
-    /// Pairs of prepared manifests and theorem names, in submission order.
-    #[arg(required = true, num_args = 2.., value_name = "MANIFEST THEOREM")]
+    /// Single-goal positional form retained for published benchmark scripts.
+    #[arg(required_unless_present = "requests")]
+    goal: Option<PathBuf>,
+    #[arg(requires = "goal", value_name = "MANIFEST THEOREM", num_args = 0..)]
     submissions: Vec<String>,
 }
 
-fn request(manifest: &Path, store: &Path) -> Result<VerifyRequest> {
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Operation {
+    Verify {
+        id: String,
+        manifest: PathBuf,
+    },
+    Inspect {
+        id: String,
+        manifest: PathBuf,
+        theorem: String,
+    },
+    Match {
+        id: String,
+        manifest: PathBuf,
+        theorem: String,
+        expect: PathBuf,
+        context: Option<String>,
+        policy_input: Option<Value>,
+    },
+}
+
+fn request(manifest: &Path, args: &Args) -> Result<VerifyRequest> {
     Ok(VerifyRequest {
         inputs: Inputs::PreparedModules(PreparedModules::read(manifest)?),
-        artifact_dir: store.into(),
-        jobs: 1,
-        threads_per_module: 1,
+        artifact_dir: args.store.clone(),
+        jobs: args.jobs.get(),
+        threads_per_module: args.threads_per_module.get(),
         target_replay: TargetReplay::Fresh,
         output: None,
         worker: None,
     })
 }
-fn main() -> Result<()> {
-    let args = Args::parse();
-    ensure!(
-        args.submissions.len().is_multiple_of(2),
-        "each prepared manifest requires a theorem name"
-    );
-    let start = Instant::now();
-    let imports = args.pin_imports.as_deref().or(args.warm_imports.as_deref());
-    let authority = request(
-        imports.unwrap_or_else(|| Path::new(&args.submissions[0])),
-        &args.store,
-    )?;
-    let mut limits = SessionLimits::default();
-    if let Some(count) = args.max_requests {
-        limits.max_requests = count.get();
-    }
-    let mut session = Session::with_limits(&authority, limits)?;
-    let goal = session.prepare_goal(
-        &std::fs::read_to_string(&args.goal).context("reading the expected proposition")?,
-    )?;
-    let imports = if imports.is_some() {
-        Some(
-            session
-                .pin_imports(&authority)
-                .map_err(|r| anyhow::anyhow!("pinning imports: {:?}", r.reason))?,
-        )
-    } else {
-        None
+
+fn execute(
+    session: &mut Session,
+    imports: Option<&PinnedImports>,
+    args: &Args,
+    base: &Path,
+    op: Operation,
+    shared_goal: Option<&Goal>,
+) -> Result<(Value, u8, usize)> {
+    let (id, path) = match &op {
+        Operation::Verify { id, manifest }
+        | Operation::Inspect { id, manifest, .. }
+        | Operation::Match { id, manifest, .. } => (id, manifest),
     };
-    let (warmed_prefix, warm_ms) =
-        if let Some(pin) = imports.as_ref().filter(|_| args.warm_imports.is_some()) {
-            let warm_start = Instant::now();
-            let count = session.warm_imports(pin, authority.threads_per_module)?;
-            (count, warm_start.elapsed().as_millis())
-        } else {
-            (0, 0)
-        };
+    ensure!(!id.is_empty(), "request id must be nonempty");
+    let req = request(&base.join(path), args)?;
+    let text = match &op {
+        Operation::Match { expect, .. } if shared_goal.is_none() => {
+            Some(fs::read_to_string(base.join(expect)).context("reading expected proposition")?)
+        }
+        _ => None,
+    };
+    let issued = match (&op, text.as_deref()) {
+        (Operation::Match { context: None, .. }, Some(t)) => Some(session.prepare_goal(t)?),
+        _ => None,
+    };
+    let verified = match imports {
+        Some(pin) => session.verify_with_imports(pin, &req),
+        None => session.verify_module(&req),
+    };
+    let mut module = match verified {
+        Ok(module) => module,
+        Err(report) => return Ok((serde_json::to_value(&report)?, report.exit_code(), 0)),
+    };
+    let pinned = module.pinned_imports();
+    let report = match op {
+        Operation::Verify { .. } => return Ok((serde_json::to_value(module.report())?, 0, pinned)),
+        Operation::Inspect { theorem, .. } => module.theorem(&theorem).inspect(),
+        Operation::Match {
+            theorem,
+            context,
+            policy_input,
+            ..
+        } => {
+            let contextual;
+            let goal = if let Some(name) = context {
+                contextual = module.prepare_imported_goal(
+                    &name,
+                    text.as_deref().context("missing proposition")?,
+                )?;
+                &contextual
+            } else {
+                shared_goal.or(issued.as_ref()).context("missing goal")?
+            };
+            let mut selected = module.theorem(&theorem);
+            match policy_input {
+                Some(input) => selected.check_with_policy(goal, &input),
+                None => selected.check(goal),
+            }
+        }
+    };
+    Ok((serde_json::to_value(&report)?, report.exit_code(), pinned))
+}
+
+fn process_line(
+    session: &mut Session,
+    pin: Option<&PinnedImports>,
+    args: &Args,
+    base: &Path,
+    raw: Result<Value>,
+    line: usize,
+    goal: Option<&Goal>,
+) -> u8 {
+    let start = Instant::now();
+    let id = raw
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let result = raw
+        .and_then(|v| Ok(serde_json::from_value(v)?))
+        .and_then(|op| execute(session, pin, args, base, op, goal));
+    let (report, status, pinned) = result.unwrap_or_else(|e| {
+        (
+            json!({"outcome":Outcome::Incomplete,"code":"request_error","reason":format!("{e:#}")}),
+            2,
+            0,
+        )
+    });
     println!(
         "{}",
-        json!({"setup_ms":start.elapsed().as_millis(), "goal":goal.key,"goal_cache_hit":goal.cache_hit,
-            "issued_imports":imports.as_ref().map_or(0,|p|p.report().modules.len()),
-            "warmed_prefix":warmed_prefix, "warm_ms":warm_ms})
+        json!({"line":line,"id":id,"elapsed_ms":start.elapsed().as_millis(),"pinned_imports":pinned,"report":report})
     );
-    for pair in args.submissions.chunks_exact(2) {
-        let start = Instant::now();
-        let req = request(Path::new(&pair[0]), &args.store)?;
-        let verified = match &imports {
-            Some(pin) => session.verify_with_imports(pin, &req),
-            None => session.verify_module(&req),
-        };
-        let (pinned, report) = match verified {
-            Ok(mut module) => (
-                module.pinned_imports(),
-                serde_json::to_value(module.theorem(&pair[1]).check(&goal))?,
-            ),
-            Err(verification) => (0, serde_json::to_value(verification)?),
-        };
-        println!(
-            "{}",
-            json!({"elapsed_ms":start.elapsed().as_millis(),"pinned_imports":pinned,"report":report})
+    status
+}
+
+fn run(args: Args) -> Result<u8> {
+    let start = Instant::now();
+    if args.requests.is_none() {
+        ensure!(
+            !args.submissions.is_empty() && args.submissions.len().is_multiple_of(2),
+            "the positional form needs one manifest and theorem per submission"
         );
     }
-    Ok(())
+    let imports = args.pin_imports.as_deref().or(args.warm_imports.as_deref());
+    let authority = imports
+        .or(args.authority.as_deref())
+        .or_else(|| args.submissions.first().map(Path::new));
+    let mut config = SessionConfig::new(&args.toolchain_dir, &args.store);
+    if let Some(file) = authority {
+        config.baseline = PreparedModules::read(file)?.baseline;
+    }
+    if let Some(n) = args.max_requests {
+        config.limits.max_requests = n.get();
+    }
+    let mut session = Session::new(config)?;
+    let goal = args
+        .goal
+        .as_ref()
+        .map(|p| session.prepare_goal(&fs::read_to_string(p)?))
+        .transpose()?;
+    let pin = imports
+        .map(|file| {
+            session
+                .pin_imports(&request(file, &args)?)
+                .map_err(|r| anyhow::anyhow!("pinning imports: {:?}", r.reason))
+        })
+        .transpose()?;
+    let warm_start = Instant::now();
+    let warmed = match pin.as_ref().filter(|_| args.warm_imports.is_some()) {
+        Some(p) => session.warm_imports(p, args.threads_per_module.get())?,
+        None => 0,
+    };
+    println!(
+        "{}",
+        json!({"setup_ms":start.elapsed().as_millis(),"goal":goal.as_ref().map(|g| &g.key),
+        "goal_cache_hit":goal.as_ref().map(|g| g.cache_hit),"issued_imports":pin.as_ref().map_or(0,|p|p.report().modules.len()),
+        "warmed_prefix":warmed,"warm_ms":warm_start.elapsed().as_millis()})
+    );
+    let mut status = 0;
+    if let Some(path) = &args.requests {
+        let base = path.parent().unwrap_or(Path::new("."));
+        for (index, line) in BufReader::new(File::open(path)?).split(b'\n').enumerate() {
+            let raw = serde_json::from_slice(&line?).map_err(Into::into);
+            status = status.max(process_line(
+                &mut session,
+                pin.as_ref(),
+                &args,
+                base,
+                raw,
+                index + 1,
+                None,
+            ));
+        }
+    } else {
+        for (index, pair) in args.submissions.chunks_exact(2).enumerate() {
+            let row = json!({"id":(index+1).to_string(),"op":"match","manifest":pair[0],"theorem":pair[1],"expect":args.goal});
+            status = status.max(process_line(
+                &mut session,
+                pin.as_ref(),
+                &args,
+                Path::new("."),
+                Ok(row),
+                index + 1,
+                goal.as_ref(),
+            ));
+        }
+    }
+    Ok(status)
+}
+
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(status) => ExitCode::from(status),
+        Err(e) => {
+            eprintln!("{e:#}");
+            ExitCode::from(2)
+        }
+    }
 }

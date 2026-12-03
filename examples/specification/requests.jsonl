@@ -1,0 +1,3 @@
+{"id":"library","op":"verify","manifest":"library.json"}
+{"id":"facts","op":"inspect","manifest":"proof.json","theorem":"Lab.refutes"}
+{"id":"reading","op":"match","manifest":"proof.json","theorem":"Lab.answer","expect":"expected.txt","context":"Lab.Spec"}

@@ -2,7 +2,16 @@
 
 This suite compares Leck with the Goldbach checker from commit `67349d60ea6c30fe82b0d548d275b6add5f7aaed`. It uses a read-only, built project and matching catalogue. The input set includes valid and invalid prove, refute and cut judgments, a parent assembled from child proofs, a full GRH import and the published mixed-import submission `Conjectures.Goldbach.CubicSharedWindowResidueMass`. [Pinned checker](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/67349d60ea6c30fe82b0d548d275b6add5f7aaed/lean/CheckLemma.lean)
 
-The reference executable runs the original checker. The candidate uses `leck match --fresh` for goal elaboration, target replay, the axiom audit and the final kernel witness. Its native policy worker applies the project's namespace restrictions, axiom allowlist, refutation and cut rules, then constructs a receipt. The host admits the immutable definitions root before issuing goals. The original Python manifest builder compares source hashes, definitions, ordered modules and children. The harness also checks the exact axiom set on accepted proofs and the refusal class on negative cases.
+The reference executable runs the original checker. The candidate supplies the **effective proposition** to strict `leck match --fresh`. The fixture records the original catalogue statement, the effective file's digest and Leck's frozen goal ID. A named host callback receives this row's task metadata after a successful kernel witness. The original manifest builder is used to compare the accepted receipts, source hashes, definitions, ordered modules and children. Negative cases compare refusal classes.
+
+| Offline adapter input | Input to Leck | Project-specific judgment |
+| --- | --- | --- |
+| Prove a catalogue statement `P` | `P` | Check the owning declaration, reserved names, origin of imports and allowed axioms. |
+| Refute `P` | `¬ P` | Independently reconstruct the negation from the catalogue statement and confirm it agrees with the checked theorem. |
+| Cut `P` with proposed premises `A` and `B` | `A → B → P` | Reconstruct the children from the compiled theorem using the pinned checker's shape and round-trip rules. Verify them against the original statement before returning the child receipt. |
+| GRH and mixed imports | The effective proposition plus the real import graph | The fixture selects the input bindings. The ordinary Leck kernel and cache handle all import graphs. |
+
+The supplied test cases include a submission's proposed cut premises independently of the reference verdict. Changing an oracle output cannot change the candidate's expected proposition. The reference and candidate each admit the fixed definitions root. This directory is an offline integration test. A production controller, job queue, KProof handling, catalogue updates and publishing belong to the platform repository.
 
 ## Run
 

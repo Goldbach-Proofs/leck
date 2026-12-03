@@ -21,6 +21,67 @@ fn request(directory: &Path, store: &Path) -> VerifyRequest {
 }
 
 #[test]
+#[ignore = "requires the pinned native worker"]
+fn portable_goal_requires_the_issued_specification() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path();
+    fs::write(
+        project.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        project.join("lakefile.toml"),
+        "name=\"scope\"\n[[lean_lib]]\nname=\"Spec\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    fs::write(
+        project.join("Spec.lean"),
+        "def criterion (n : Nat) : Prop := n = 0\n",
+    )?;
+    fs::write(
+        project.join("Submission.lean"),
+        "import Spec\ntheorem Submission.answer : criterion 0 := rfl\n",
+    )?;
+    let store = project.join("store");
+    let candidate = request(project, &store);
+    let mut spec_request = candidate.clone();
+    if let Inputs::LakeProject { target, .. } = &mut spec_request.inputs {
+        *target = Some("+Spec".into());
+    }
+    let mut issuer = Session::new(leck::SessionConfig::new(project, &store))?;
+    let goal = issuer
+        .verify_module(&spec_request)
+        .expect("verified specification")
+        .prepare_goal_in("Spec", "criterion 0")?;
+    let receipt = project.join("goal.json");
+    goal.save(&receipt)?;
+    let mut reader = Session::new(leck::SessionConfig::new(project, &store))?;
+    let restored = reader.load_goal(&receipt)?;
+    assert_eq!(restored.key, goal.key);
+    assert_eq!(
+        reader
+            .verify_module(&candidate)
+            .expect("initial target")
+            .theorem("Submission.answer")
+            .check(&restored)
+            .matches_goal,
+        Some(true)
+    );
+    fs::write(
+        project.join("Spec.lean"),
+        "def criterion (n : Nat) : Prop := n + 0 = 0\n",
+    )?;
+    let changed = reader
+        .verify_module(&candidate)
+        .expect("revised target")
+        .theorem("Submission.answer")
+        .check(&restored);
+    assert_eq!(changed.module_outcome, Some(Outcome::Verified));
+    assert_eq!(changed.code, "context_mismatch");
+    assert_eq!(changed.matches_goal, None);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
 fn resident_submissions_and_frozen_goals() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -99,7 +160,7 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
             .verify_module(&client)
             .expect("check before interruption");
         let interrupted = first.theorem("Submission.answer").check(&rebuilt);
-        assert_eq!(interrupted.verification.outcome, Outcome::Incomplete);
+        assert_eq!(interrupted.outcome, Outcome::Incomplete);
         assert!(interrupted.matches_goal.is_none());
         drop(first);
         let mut next = recovering

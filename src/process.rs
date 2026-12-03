@@ -53,8 +53,14 @@ pub(crate) struct Capabilities {
     protocol: u32,
     githash: String,
     pub policy: bool,
+    #[serde(default, rename = "modulePolicyId")]
+    pub module_policy_id: Option<String>,
     #[serde(default, rename = "theoremQueries")]
     pub queries: u32,
+    #[serde(default, rename = "goalPolicyId")]
+    pub goal_policy_id: Option<String>,
+    #[serde(default, rename = "goalPolicy")]
+    goal_policy: bool,
     #[serde(default, rename = "pinnedImports")]
     pub pinned: u32,
 }
@@ -77,6 +83,14 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilit
         actual.protocol == 1 && actual.githash == LEAN_COMMIT,
         "worker protocol or toolchain does not match Leck"
     );
+    if actual.queries == 2 {
+        let named = |id: &Option<String>| id.as_ref().is_some_and(|s| !s.trim().is_empty());
+        ensure!(
+            actual.goal_policy == named(&actual.goal_policy_id)
+                && actual.policy == named(&actual.module_policy_id),
+            "worker capabilities disagree with named policies"
+        );
+    }
     Ok((path, actual))
 }
 

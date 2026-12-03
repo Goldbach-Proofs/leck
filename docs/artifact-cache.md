@@ -55,16 +55,18 @@ A worker acquires the key's lock and checks the record and the bytes of its obje
 
 ## Share between jobs and machines
 
-### Upgrade a v0.1.0 store
+### Open an existing store
 
-Point v0.2.0 at the existing store. Both versions use the same module key and format. `verify` reads the existing module records directly. The first `inspect` backfills declaration facts from the checked objects. The first `match` also issues a goal in the trusted foundation.
+Point v0.3.0 at the artifact directory from v0.1.0 or v0.2.0. These releases share the same module key and format. `verify` reads the existing module records directly. The first `inspect` backfills declaration facts from the checked objects. The first `match` also issues a goal in the trusted foundation.
 
 ```sh
 leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store" --json
 leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store" --json
 ```
 
-With the released diamond fixture, all four modules are reused on both calls. The first audit visits declarations. The second reports `audit.visited = 0`. The regression uses records and objects produced by the published v0.1.0 executable. [Fixture fingerprints](https://github.com/Goldbach-Proofs/leck/blob/v0.2.0/tests/fixtures/v010/manifest.json)
+With the released diamond fixture, all four modules are reused on both calls. The first audit visits declarations. The second reports `audit.visited = 0`. The regression uses records and objects produced by the published v0.1.0 executable. [Fixture fingerprints](https://github.com/Goldbach-Proofs/leck/blob/v0.3.0/tests/fixtures/v010/manifest.json)
+
+A contextual goal binds its source text, foundation, specification module and transitive replay key. Edits to a checked specification change that goal's identity even if another revision exports a declaration with the same name. Goal policies run per request. A stored module or audit result can support a fresh policy decision under a different allowlist. [v0.3.0 migration](migration-v0.3.md)
 
 ```mermaid
 flowchart LR

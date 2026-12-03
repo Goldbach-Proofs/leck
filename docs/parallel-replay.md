@@ -1,6 +1,6 @@
 # Parallel kernel replay
 
-`--jobs` limits the number of modules in flight. `--threads-per-module` limits simultaneous kernel replay tasks **inside each module**. Both default to one. Use `leck verify +Main -j1 -t4 --fresh` to give a single fresh target up to four kernel threads while allowing verified imports to hit the cache. `inspect` and `match` accept both limits for the module-replay stage. The declaration audit follows the chosen theorem and reuses previously checked axiom summaries.
+`--jobs` limits the number of modules in flight. `--threads-per-module` limits simultaneous kernel replay tasks **inside each module**. Both default to one. Use `leck verify +Main -j1 -t4 --fresh` to give a single fresh target up to four kernel threads while allowing verified imports to hit the cache. `inspect` and `match` accept both limits for the module-replay stage. The declaration audit follows the chosen theorem and reuses previously checked axiom summaries. Goal elaboration, checking the final witness and invoking a host policy are separate stages. In a resident session a controller can fix these limits per request while retaining the same pinned dependency handles. [Batch resource controls](batch.md#choosing-a-lifetime)
 
 ```mermaid
 flowchart LR

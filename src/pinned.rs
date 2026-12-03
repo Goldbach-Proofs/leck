@@ -236,6 +236,7 @@ impl PinnedImports {
                 baseline: self.plan.baseline.clone(),
                 worker: self.plan.worker.clone(),
                 policy: self.plan.policy,
+                module_policy_id: self.plan.module_policy_id.clone(),
                 queries: self.plan.queries,
                 pinned: self.plan.pinned,
                 build_ms: 0,

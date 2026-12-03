@@ -3,6 +3,7 @@ use crate::prepare::{Plan, elapsed};
 use crate::process::{self, Dependency, LEAN_COMMIT, Worker};
 use crate::store::{Record, Store, hash};
 use crate::{Baseline, Completed, Inputs, Job, Outcome, Report, State, VerifyRequest};
+use crate::{PolicyResult, PolicyState};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,10 +15,19 @@ use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GoalSource {
-    format: u32,
-    foundation: String,
-    text: String,
+pub struct GoalSource {
+    pub format: u32,
+    pub foundation: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextBinding {
+    pub module: String,
+    pub key: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +75,15 @@ pub struct AuditStats {
 }
 #[derive(Debug, Serialize)]
 pub struct TheoremReport {
-    #[serde(flatten)]
+    pub schema_version: u32,
+    pub outcome: Outcome,
+    /// None when setup or goal issuance failed before a module verdict existed.
+    pub module_outcome: Option<Outcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub timings_ms: crate::Timings,
+    pub goal_policy: PolicyResult,
+    #[serde(flatten, serialize_with = "module_fields")]
     pub verification: Report,
     pub module: String,
     pub theorem: String,
@@ -77,6 +95,8 @@ pub struct TheoremReport {
     pub axioms: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_source: Option<GoalSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matches_goal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,9 +112,35 @@ pub struct TheoremReport {
     pub policy: Value,
 }
 
+fn module_fields<S: serde::Serializer>(report: &Report, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Fields<'a> {
+        targets: &'a [String],
+        modules: &'a [crate::ModuleReport],
+    }
+    Fields {
+        targets: &report.targets,
+        modules: &report.modules,
+    }
+    .serialize(serializer)
+}
+
 impl TheoremReport {
+    pub fn exit_code(&self) -> u8 {
+        self.outcome.exit_code()
+    }
+
     fn initial(report: Report, name: &str) -> Self {
         Self {
+            schema_version: 2,
+            outcome: report.outcome,
+            module_outcome: (!report.modules.is_empty()).then_some(report.outcome),
+            reason: report.reason.clone(),
+            timings_ms: report.timings_ms.clone(),
+            goal_policy: PolicyResult {
+                id: None,
+                state: PolicyState::NotRun,
+            },
             module: report.targets.first().cloned().unwrap_or_default(),
             verification: report,
             theorem: name.to_owned(),
@@ -103,6 +149,7 @@ impl TheoremReport {
             ty: None,
             axioms: None,
             goal: None,
+            goal_source: None,
             matches_goal: None,
             goal_cache_hit: None,
             audit: AuditStats::default(),
@@ -127,6 +174,7 @@ pub struct Session {
     aux: Store,
     baseline: Baseline,
     foundation: String,
+    goal_policy_id: Option<String>,
     sysroot: PathBuf,
     program: PathBuf,
     lane: Option<Worker>,
@@ -147,6 +195,28 @@ impl Default for SessionLimits {
         Self {
             max_requests: 16,
             max_resident_bytes: None,
+        }
+    }
+}
+
+/// Session-wide authority and resource limits. A session can issue goals before receiving any targets.
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    pub toolchain_dir: PathBuf,
+    pub baseline: Baseline,
+    pub artifact_dir: PathBuf,
+    pub worker: Option<PathBuf>,
+    pub limits: SessionLimits,
+}
+
+impl SessionConfig {
+    pub fn new(toolchain_dir: impl Into<PathBuf>, artifact_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            toolchain_dir: toolchain_dir.into(),
+            artifact_dir: artifact_dir.into(),
+            baseline: Baseline::default(),
+            worker: None,
+            limits: SessionLimits::default(),
         }
     }
 }
@@ -193,23 +263,35 @@ impl Session {
         Self::with_limits(req, SessionLimits::default())
     }
     pub fn with_limits(req: &VerifyRequest, limits: SessionLimits) -> Result<Self> {
+        let mut config = SessionConfig::new(std::env::current_dir()?, &req.artifact_dir);
+        match &req.inputs {
+            Inputs::LakeProject { directory, .. } => config.toolchain_dir = directory.clone(),
+            Inputs::PreparedModules(inputs) => config.baseline = inputs.baseline.clone(),
+        }
+        config.worker = req.worker.clone();
+        config.limits = limits;
+        Self::new(config)
+    }
+
+    pub fn new(config: SessionConfig) -> Result<Self> {
+        let SessionConfig {
+            toolchain_dir,
+            baseline,
+            artifact_dir,
+            worker,
+            limits,
+        } = config;
         ensure!(
             limits.max_requests > 0 && limits.max_resident_bytes != Some(0),
             "session limits must be positive"
         );
-        let (program, capabilities) = process::worker_path(req.worker.as_deref())?;
+        let (program, capabilities) = process::worker_path(worker.as_deref())?;
         ensure!(
-            capabilities.queries == 1,
+            capabilities.queries == 2,
             "worker lacks theorem query capability"
         );
         let mut prefix = Command::new("lean");
-        let baseline = match &req.inputs {
-            Inputs::LakeProject { directory, .. } => {
-                prefix.current_dir(directory);
-                Baseline::default()
-            }
-            Inputs::PreparedModules(inputs) => inputs.baseline.clone(),
-        };
+        prefix.current_dir(toolchain_dir);
         let sysroot = PathBuf::from(
             std::str::from_utf8(&process::output(prefix.arg("--print-prefix"), None)?)?.trim(),
         );
@@ -221,10 +303,11 @@ impl Session {
             std::str::from_utf8(&git)?.trim() == LEAN_COMMIT,
             "incompatible goal toolchain"
         );
-        let store = Store::open(&req.artifact_dir)?;
+        let store = Store::open(&artifact_dir)?;
         let aux = Store::open(&store.root.join("queries"))?;
         Ok(Self {
             foundation: foundation_id(&baseline)?,
+            goal_policy_id: capabilities.goal_policy_id,
             baseline,
             sysroot,
             program,
@@ -238,17 +321,21 @@ impl Session {
     }
 
     pub fn prepare_goal(&self, text: &str) -> Result<Goal> {
-        self.elaborate(text, false)
+        self.elaborate(text, false, None)
     }
     /// Re-elaborate when trusted syntax extensions have external inputs not covered by the baseline.
     pub fn prepare_goal_fresh(&self, text: &str) -> Result<Goal> {
-        self.elaborate(text, true)
+        self.elaborate(text, true, None)
     }
-    fn elaborate(&self, text: &str, fresh: bool) -> Result<Goal> {
+    fn elaborate(&self, text: &str, fresh: bool, context: Option<(&Plan, usize)>) -> Result<Goal> {
         let source = GoalSource {
             format: 1,
             foundation: self.foundation.clone(),
             text: text.to_owned(),
+            context: context.map(|(plan, i)| ContextBinding {
+                module: plan.nodes[i].name.clone(),
+                key: plan.nodes[i].key.clone(),
+            }),
         };
         let key = hash(&serde_json::to_vec(&("leck.goal.v1", &source))?);
         let _lock = self.aux.lock(&key)?;
@@ -263,7 +350,7 @@ impl Session {
         } else {
             let tmp = self.aux.temporary()?;
             let req = json!({"sysroot":self.sysroot,"basePath":self.baseline.search_path,"foundation":self.baseline.modules,
-                "text":text,"output":tmp.path()});
+                "context":context.map(|(p,i)| context_input(p,i)), "text":text,"output":tmp.path()});
             process::output(
                 Command::new(&self.program)
                     .arg("goal")
@@ -318,6 +405,10 @@ impl Session {
                 });
             }
         }
+        ensure!(
+            src.context.is_none(),
+            "the frozen context object is missing; reissue the goal from the verified specification"
+        );
         let rebuilt = self.prepare_goal_fresh(&src.text)?;
         ensure!(
             rebuilt.object == object,
@@ -347,7 +438,7 @@ impl Session {
                 req.output.is_none(),
                 "pinning imports does not export a single module record"
             );
-            let plan = Plan::resolve(req)?;
+            let plan = Plan::resolve_with_sysroot(req, Some(&self.sysroot))?;
             self.check_context(req, &plan)?;
             ensure!(plan.pinned, "worker lacks pinned imports support");
             Ok((inputs, plan))
@@ -489,7 +580,7 @@ impl Session {
         let (plan, prior, objects) = if let Some((plan, done, objects)) = fast {
             (plan, Some(done), objects)
         } else {
-            let plan = Plan::resolve(req)?;
+            let plan = Plan::resolve_with_sysroot(req, Some(&self.sysroot))?;
             self.check_context(req, &plan)?;
             (plan, None, self.store.root.join("objects"))
         };
@@ -563,6 +654,18 @@ impl Session {
     }
 }
 
+fn context_input(plan: &Plan, index: usize) -> Value {
+    let root = &plan.nodes[index];
+    let modules: Vec<_> = root
+        .closure
+        .iter()
+        .copied()
+        .chain(std::iter::once(index))
+        .map(|i| (&plan.nodes[i].name, &plan.nodes[i].parts))
+        .collect();
+    json!({"root": root.name, "modules": modules})
+}
+
 fn dependencies(
     plan: &Plan,
     closure: &[usize],
@@ -601,6 +704,28 @@ impl<'s> VerifiedModule<'s> {
     pub fn report(&self) -> &Report {
         &self.report
     }
+    /// Issue a goal using this independently verified module or one of its verified imports.
+    pub fn prepare_goal_in(&self, context: &str, text: &str) -> Result<Goal> {
+        let index = self
+            .plan
+            .nodes
+            .iter()
+            .position(|n| n.name == context)
+            .with_context(|| {
+                format!("specification module {context} is outside the verified graph")
+            })?;
+        self.session
+            .elaborate(text, false, Some((&self.plan, index)))
+    }
+    /// Prepare a match against an independently supplied import. The target cannot issue its own specification here.
+    pub fn prepare_imported_goal(&self, context: &str, text: &str) -> Result<Goal> {
+        ensure!(
+            self.plan.targets.iter().all(|t| t != context),
+            "the specification must be an imported module distinct from the target"
+        );
+        self.prepare_goal_in(context, text)
+    }
+
     pub fn theorem<'a>(&'a mut self, name: &str) -> VerifiedTheorem<'a, 's> {
         VerifiedTheorem {
             module: self,
@@ -648,40 +773,82 @@ impl<'a> AuditSlot<'a> {
 
 impl VerifiedTheorem<'_, '_> {
     pub fn inspect(&mut self) -> TheoremReport {
-        self.evaluate(None)
+        self.evaluate(None, None)
     }
     pub fn check(&mut self, goal: &Goal) -> TheoremReport {
-        self.evaluate(Some(goal))
+        self.evaluate(Some(goal), None)
+    }
+    /// Pass one request's JSON to the trusted worker's named goal policy.
+    pub fn check_with_policy(&mut self, goal: &Goal, input: &Value) -> TheoremReport {
+        self.evaluate(Some(goal), Some(input))
     }
     pub fn ty(&mut self) -> Result<String> {
         let r = self.inspect();
         ensure!(
-            r.verification.outcome == Outcome::Verified,
+            r.outcome == Outcome::Verified,
             "{}",
-            r.verification.reason.unwrap_or(r.code)
+            r.reason.unwrap_or(r.code)
         );
         r.ty.context("missing checked type")
     }
 
-    fn evaluate(&mut self, goal: Option<&Goal>) -> TheoremReport {
+    fn evaluate(&mut self, goal: Option<&Goal>, policy_input: Option<&Value>) -> TheoremReport {
         let start = Instant::now();
         let mut report = TheoremReport::initial(self.module.report.clone(), &self.name);
+        report.goal_policy = PolicyResult {
+            id: self.module.session.goal_policy_id.clone(),
+            state: if self.module.session.goal_policy_id.is_some() {
+                PolicyState::NotRun
+            } else {
+                PolicyState::NotConfigured
+            },
+        };
         report.stage = if goal.is_some() { "match" } else { "inspect" }.into();
-        if let Err(e) = self.query(goal, &mut report) {
+        if let Err(e) = self.query(goal, policy_input, &mut report) {
             self.module.session.lane.take();
-            report.verification.outcome = Outcome::Incomplete;
+            report.outcome = Outcome::Incomplete;
             report.code = "query_error".into();
-            report.verification.reason = Some(format!("{e:#}"));
+            report.reason = Some(format!("{e:#}"));
         }
         let ms = elapsed(start);
-        report.verification.timings_ms.verify += ms;
-        report.verification.timings_ms.total += ms;
+        report.timings_ms.verify += ms;
+        report.timings_ms.total += ms;
         report
     }
-    fn query(&mut self, goal: Option<&Goal>, out: &mut TheoremReport) -> Result<()> {
+    fn query(
+        &mut self,
+        goal: Option<&Goal>,
+        policy_input: Option<&Value>,
+        out: &mut TheoremReport,
+    ) -> Result<()> {
         let module = &mut self.module;
         let s = &mut module.session;
+        ensure!(
+            policy_input.is_none() || s.goal_policy_id.is_some(),
+            "the selected worker has no goal policy"
+        );
+        let mut context = None;
         let goal_path = if let Some(g) = goal {
+            out.goal = Some(g.key.clone());
+            out.goal_source = Some(g.source.clone());
+            if let Some(binding) = &g.source.context {
+                let target = module.plan.nodes.last().context("missing target")?;
+                let index = target.closure.iter().copied().find(|&i| {
+                    let n = &module.plan.nodes[i];
+                    n.name == binding.module && n.key == binding.key
+                });
+                let Some(i) = index else {
+                    out.outcome = Outcome::Incomplete;
+                    out.stage = "context".into();
+                    out.code = "context_mismatch".into();
+                    out.reason = Some(format!(
+                        "target must import the issued version of {}",
+                        binding.module
+                    ));
+                    return Ok(());
+                };
+                context = Some(context_input(&module.plan, i));
+            }
             ensure!(
                 g.source.foundation == s.foundation,
                 "goal foundation mismatch"
@@ -691,7 +858,6 @@ impl VerifiedTheorem<'_, '_> {
                 crate::store::copy_digest(&obj, std::io::sink())? == g.object,
                 "damaged goal object"
             );
-            out.goal = Some(g.key.clone());
             out.goal_cache_hit = Some(g.cache_hit);
             Some(obj)
         } else {
@@ -727,7 +893,7 @@ impl VerifiedTheorem<'_, '_> {
             None
         };
         let request = json!({"query":{
-            "theoremName": self.name, "goal":goal_path,"importsCache":imports.paths(),
+            "theoremName": self.name, "context": context, "policyInput": policy_input, "goal":goal_path,"importsCache":imports.paths(),
             "targetCache":owned.paths(), "shared":packs.as_ref().map(|p|p.paths()).unwrap_or_default()
         }});
         let lane = s
@@ -735,7 +901,7 @@ impl VerifiedTheorem<'_, '_> {
             .as_mut()
             .context("verification worker is no longer available")?;
         let reply = lane.request(&request)?;
-        out.verification.outcome = match reply.state.as_str() {
+        out.outcome = match reply.state.as_str() {
             "verified" => Outcome::Verified,
             "rejected" => Outcome::Rejected,
             "incomplete" => {
@@ -753,7 +919,8 @@ impl VerifiedTheorem<'_, '_> {
         match out.code.as_str() {
             "wrong_owner" | "not_a_theorem" | "unknown_theorem" => out.stage = "theorem".into(),
             "incomplete_axiom_audit" => out.stage = "audit".into(),
-            "host_policy" => out.stage = "policy".into(),
+            "host_policy" | "policy_error" => out.stage = "policy".into(),
+            "context_mismatch" => out.stage = "context".into(),
             "kernel_error" => out.stage = "witness".into(),
             "worker_error" => out.stage = "worker".into(),
             _ => (),
@@ -783,7 +950,15 @@ impl VerifiedTheorem<'_, '_> {
             .get("goalAxioms")
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()?;
-        if out.verification.outcome == Outcome::Verified {
+        if out.goal_policy.id.is_some() && goal.is_some() {
+            out.goal_policy.state = match out.code.as_str() {
+                "matched" => PolicyState::Passed,
+                "host_policy" => PolicyState::Rejected,
+                "policy_error" => PolicyState::Incomplete,
+                _ => PolicyState::NotRun,
+            };
+        }
+        if out.outcome == Outcome::Verified {
             ensure!(
                 out.axioms.is_some()
                     && out.ty.is_some()
@@ -791,7 +966,7 @@ impl VerifiedTheorem<'_, '_> {
                 "incomplete theorem result from worker"
             );
         } else {
-            out.verification.reason = Some(reply.reason.unwrap_or_else(|| out.code.clone()));
+            out.reason = Some(reply.reason.unwrap_or_else(|| out.code.clone()));
         }
         out.policy = reply.policy;
         imports.commit(f.get("writeImports").and_then(Value::as_bool) == Some(true))?;
@@ -806,6 +981,17 @@ impl VerifiedTheorem<'_, '_> {
 }
 
 pub fn query_theorem(req: &VerifyRequest, name: &str, goal_file: Option<&Path>) -> TheoremReport {
+    query_theorem_in(req, name, goal_file, None, None)
+}
+
+/// Query a single target with an optional independent specification and per-request policy input.
+pub fn query_theorem_in(
+    req: &VerifyRequest,
+    name: &str,
+    goal_file: Option<&Path>,
+    context: Option<&str>,
+    policy_input: Option<&Value>,
+) -> TheoremReport {
     let start = Instant::now();
     if let Err(e) = single_target(req) {
         return TheoremReport::incomplete(name, "setup", e.to_string());
@@ -814,30 +1000,67 @@ pub fn query_theorem(req: &VerifyRequest, name: &str, goal_file: Option<&Path>) 
         Ok(s) => s,
         Err(e) => return TheoremReport::incomplete(name, "setup", format!("{e:#}")),
     };
+    if policy_input.is_some() && session.goal_policy_id.is_none() {
+        return TheoremReport::incomplete(
+            name,
+            "setup",
+            "the selected worker has no goal policy".into(),
+        );
+    }
     let goal_start = Instant::now();
-    let goal = match goal_file
-        .map(|p| {
-            fs::read_to_string(p)
-                .with_context(|| format!("reading goal {}", p.display()))
-                .and_then(|text| session.prepare_goal(&text))
-        })
+    if goal_file.is_none() && (context.is_some() || policy_input.is_some()) {
+        return TheoremReport::incomplete(
+            name,
+            "setup",
+            "context and policy input require a goal".into(),
+        );
+    }
+    let text = match goal_file.map(fs::read_to_string).transpose() {
+        Ok(text) => text,
+        Err(e) => {
+            return TheoremReport::incomplete(
+                name,
+                "goal",
+                format!("reading expected proposition: {e}"),
+            );
+        }
+    };
+    let mut goal = match text
+        .as_deref()
+        .filter(|_| context.is_none())
+        .map(|t| session.prepare_goal(t))
         .transpose()
     {
         Ok(g) => g,
         Err(e) => return TheoremReport::incomplete(name, "goal", format!("{e:#}")),
     };
-    let goal_ms = elapsed(goal_start);
+    let mut goal_ms = elapsed(goal_start);
     let mut module = match session.verify_module(req) {
         Ok(m) => m,
         Err(r) => return TheoremReport::initial(*r, name),
     };
+    if let (Some(ctx), Some(text)) = (context, text.as_deref()) {
+        let began = Instant::now();
+        match module.prepare_imported_goal(ctx, text) {
+            Ok(g) => goal = Some(g),
+            Err(e) => {
+                let mut r = TheoremReport::initial(module.report.clone(), name);
+                r.outcome = Outcome::Incomplete;
+                r.stage = "context".into();
+                r.code = "context_error".into();
+                r.reason = Some(format!("{e:#}"));
+                return r;
+            }
+        }
+        goal_ms += elapsed(began);
+    }
     let mut t = module.theorem(name);
-    let mut report = if let Some(g) = goal {
-        t.check(&g)
-    } else {
-        t.inspect()
+    let mut report = match (goal.as_ref(), policy_input) {
+        (Some(g), Some(input)) => t.check_with_policy(g, input),
+        (Some(g), None) => t.check(g),
+        (None, _) => t.inspect(),
     };
-    report.verification.timings_ms.total = elapsed(start);
+    report.timings_ms.total = elapsed(start);
     if goal_file.is_some() {
         report.query_ms.insert("goal".into(), goal_ms);
     }
