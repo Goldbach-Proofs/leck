@@ -25,7 +25,7 @@ namespace Bench
 
 
 def measure(binary, project, cache, threads, log):
-    argv = ["/usr/bin/time", "-f", "%M", "-o", str(log), binary, "+Bench.Proofs",
+    argv = ["/usr/bin/time", "-f", "%M", "-o", str(log), binary, "verify", "+Bench.Proofs",
             "--fresh", "--no-build", "-j1", "-t", str(threads), "--json", "--artifact-dir", str(cache)]
     proc = subprocess.run(argv, cwd=project, capture_output=True, text=True)
     if proc.returncode:
@@ -66,7 +66,7 @@ def main():
         (root / "Bench/Proofs.lean").write_text(source(args.proofs, args.depth))
         cache = root / "store"
         subprocess.run(["lake", "build", "+Bench.Proofs:olean"], cwd=root, check=True)
-        subprocess.run([args.binary, "+Bench.Base", "--artifact-dir", str(cache)], cwd=root, check=True)
+        subprocess.run([args.binary, "verify", "+Bench.Base", "--artifact-dir", str(cache)], cwd=root, check=True)
         measurements = []
         for i in range(args.runs):
             for threads in ((1, 4) if i % 2 == 0 else (4, 1)):

@@ -2,7 +2,7 @@
 
 Leck is an incremental proof checker for Lean 4. It replays proofs in the Lean kernel, checks independent work in parallel, and shares verified dependencies across runs.
 
-Leck v0.2.0 targets Lean 4.36.0. The Rust library and CLI use a native worker built against that exact kernel. [Pinned toolchain](lean-toolchain)
+Leck targets Lean 4.36.0. The Rust library and CLI use a native worker built against that exact kernel. [Pinned toolchain](lean-toolchain)
 
 ## Motivation
 
@@ -16,38 +16,44 @@ The offline compatibility suite compares complete judgments against the original
 
 The Linux x86-64 release archive targets glibc 2.39 or later (Ubuntu 24.04). Install `bin/leck` and `bin/leck-worker` next to each other on your path and select Lean 4.36.0 in the project. [Downloads and SHA-256 checksum](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.2.0)
 
-To build from source on Linux, install Rust 1.89 or later and Elan. The installer takes an optional installation prefix.
+To build the current source on Linux, install Rust 1.89 or later and Elan. The installer takes an optional installation prefix.
 
 ```sh
-git clone --branch v0.2.0 https://github.com/Goldbach-Proofs/leck.git
+git clone https://github.com/Goldbach-Proofs/leck.git
 cd leck
 ./scripts/install.sh "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 cd tests/fixtures/diamond
-leck +Diamond.Main
-leck +Diamond.Main --no-build --json
+leck verify +Diamond.Main
+leck verify +Diamond.Main --no-build --json
 ```
 
 The example verifies four modules. An empty store yields four replays on the first run and four cache hits on the second.
 
 ## Usage
 
-Run Leck from a Lake project. With no target, it checks all modules declared by the root package. A module name or source path selects that module and its transitive imports.
+Run `leck --help` to list the available subcommands. In scripts that relied on v0.2.0's implicit verification, insert `verify` before the target or options.
+
+### `leck verify`
+
+Run `leck verify` in a Lake project to check every module declared by the root package. A module name or source path selects that module and its transitive imports.
 
 ```sh
-leck                                    # Build and check the whole project
-leck +Foo.Bar                           # Check a module and its imports
-leck +Main --threads-per-module 4       # Use up to four threads inside Main
-leck --jobs 4 --artifact-dir /mnt/leck  # Check up to four modules using a shared store
-leck Foo/Bar.lean --no-build            # Use existing build artifacts
-leck +Main -o Main.leck                 # Write a verification record for Main
+leck verify                                      # Build and check the whole project
+leck verify +Diamond.Main                        # Check a module and its imports
+leck verify +Diamond.Main --threads-per-module 4 # Use up to four kernel threads per module
+leck verify --jobs 4 --artifact-dir ./shared     # Check up to four modules at once using this store
+leck verify Diamond/Main.lean --no-build         # Use existing, up-to-date build artifacts
+leck verify +Diamond.Main -o Main.leck           # Export the target's verification record
 ```
 
 Leck asks Lake to build missing or stale artifacts. With `--no-build`, Lake checks whether the existing build is current. Use `--fresh` to replay the selected target with its verified dependencies. Use `--json` for per-module judgments, replay counts and timings.
 
-### Check a theorem against a goal
+<a id="check-a-theorem-against-a-goal"></a>
 
-Create a small library with the pinned toolchain.
+### `leck inspect`
+
+`leck inspect` verifies the module and reports the checked type and transitive axioms of the named theorem. Create a small library with the pinned toolchain to try it.
 
 ```sh
 lake +leanprover/lean4:v4.36.0 new submission lib
@@ -61,15 +67,21 @@ theorem Submission.answer : 1 + 1 = 2 := rfl
 ```
 
 ```sh
-printf 'Nat.succ 1 = 2\n' > target.txt
-leck verify +Submission
 leck inspect +Submission --theorem Submission.answer
+```
+
+### `leck match`
+
+Use `--expect` to give the kernel a UTF-8 file containing one Lean proposition. Try two goals against the same theorem.
+
+```sh
+printf 'Nat.succ 1 = 2\n' > target.txt
 leck match +Submission --theorem Submission.answer --expect target.txt --json
 printf 'False\n' > target.txt
 leck match +Submission --theorem Submission.answer --expect target.txt
 ```
 
-The first match returns `matched`, `matches_goal: true` and `axioms: []`. The second returns `goal_mismatch` and exits with status 1. Lean's kernel decides whether the theorem has the expected type. Each platform can apply its own allowlist to the reported axioms. The original `leck +Submission` spelling remains available. [Theorems and goals](docs/theorems-and-goals.md)
+The first match returns `matched`, `matches_goal: true` and `axioms: []`. The second returns `goal_mismatch` and exits with status 1. Each platform can apply its own allowlist to the reported axioms. [Theorems and goals](docs/theorems-and-goals.md)
 
 ## How verification works
 
