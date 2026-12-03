@@ -1,6 +1,6 @@
 # Parallel kernel replay
 
-`--jobs` limits the number of modules in flight. `--threads-per-module` limits simultaneous kernel replay tasks **inside each module**. Both default to one. Use `leck +Main -j1 -t4 --fresh` to give a single fresh target up to four kernel threads while allowing verified imports to hit the cache.
+`--jobs` limits the number of modules in flight. `--threads-per-module` limits simultaneous kernel replay tasks **inside each module**. Both default to one. Use `leck verify +Main -j1 -t4 --fresh` to give a single fresh target up to four kernel threads while allowing verified imports to hit the cache. The original `leck +Main -j1 -t4 --fresh` invocation does the same work. `inspect` and `match` accept both limits for the module-replay stage. The declaration audit follows the chosen theorem and reuses previously checked axiom summaries.
 
 ```mermaid
 flowchart LR

@@ -89,7 +89,7 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   mark s!"audit complete ({state.visited} declarations visited)"
   -- Keep foundation entry points and project facts, without serializing the entire mathlib map.
   let mut boundaries : NameSet := {}
-  let mut own := localFacts
+  let mut own := localFacts.insert n axs
   let mut imported := previous
   if state.visited > 0 then
     for (key, facts) in state.facts do
@@ -109,12 +109,13 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   if writeTarget then saveFacts req.targetCache.output own
   let mut changed : NameSet := {}
   if v.uniformImports && !req.shared.isEmpty && state.visited > 0 then
-    for (key, facts) in imported do
-      let owner := (v.owners.find? key).getD Name.anonymous
-      let pack := packs.getD owner {}
-      unless pack.contains key do
-        packs := packs.insert owner (pack.insert key facts)
-        changed := changed.insert owner
+    for table in #[imported, own] do
+      for (key, facts) in table do
+        let owner := (v.owners.find? key).getD Name.anonymous
+        let pack := packs.getD owner {}
+        unless pack.contains key do
+          packs := packs.insert owner (pack.insert key facts)
+          changed := changed.insert owner
     for (owner, files) in req.shared do
       let origin := if owner.isEmpty then .anonymous else owner.toName
       if changed.contains origin then saveFacts files.output (packs.getD origin {})

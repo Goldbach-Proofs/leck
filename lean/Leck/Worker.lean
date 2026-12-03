@@ -128,7 +128,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
   if req.cached.isNone then
     discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
   return response (if req.cached.isSome then "reused" else "replayed") ([("policy", verdict), ("spans", toJson checked.spans),
-    ("declarations", toJson checked.delta.size)] ++
+    ("declarations", toJson checked.delta.size)] ++ (if req.retain then [("extraRoots", toJson roots)] else []) ++
     (conflict.map (fun msg => [("reason", toJson s!"rechecked import closure: {msg}")])).getD [])
 
 def decode [FromJson α] (line : String) : IO α :=

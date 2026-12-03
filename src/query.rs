@@ -171,6 +171,22 @@ fn foundation_id(b: &Baseline) -> Result<String> {
         &b.identity,
     ))?))
 }
+
+fn single_target(req: &VerifyRequest) -> Result<()> {
+    let selected = match &req.inputs {
+        Inputs::LakeProject { target, .. } => target.is_some(),
+        Inputs::PreparedModules(input) => input.targets.len() == 1,
+    };
+    ensure!(
+        selected,
+        "theorem query requires one explicit target module"
+    );
+    ensure!(
+        req.output.is_none(),
+        "use verify -o to export a module record"
+    );
+    Ok(())
+}
 impl Session {
     /// Select the same worker, toolchain and authority as a verification request.
     pub fn open(req: &VerifyRequest) -> Result<Self> {
@@ -326,6 +342,7 @@ impl Session {
     }
     fn retain(&mut self, req: &VerifyRequest) -> Result<(Plan, Report, String)> {
         let start = Instant::now();
+        single_target(req)?;
         let plan = Plan::resolve(req)?;
         ensure!(
             plan.queries
@@ -335,10 +352,6 @@ impl Session {
                 && plan.baseline.search_path == self.baseline.search_path
                 && req.artifact_dir.canonicalize()? == self.store.root,
             "request does not match session foundation, store or worker"
-        );
-        ensure!(
-            req.output.is_none(),
-            "use verify -o to export a module record"
         );
         let index = plan.nodes.len().checked_sub(1).context("missing module")?;
         let node = &plan.nodes[index];
@@ -552,6 +565,7 @@ impl VerifiedTheorem<'_, '_> {
             "leck.audit.local.v1",
             &target.key,
             &module.view,
+            &self.name,
         ))?);
         let imports = AuditSlot::open(&s.aux, module.view.clone(), "import-audit")?;
         let owned = AuditSlot::open(&s.aux, local, "target-audit")?;
@@ -559,11 +573,18 @@ impl VerifiedTheorem<'_, '_> {
             Some(crate::audit_cache::SharedAudits::open(
                 &s.aux,
                 &s.foundation,
-                &target.external,
-                target.closure.iter().map(|&i| {
-                    let node = &module.plan.nodes[i];
-                    (node.name.as_str(), node.key.as_str())
-                }),
+                s.lane
+                    .as_ref()
+                    .and_then(|w| w.retained_external.as_deref())
+                    .unwrap_or(&target.external),
+                target
+                    .closure
+                    .iter()
+                    .map(|&i| {
+                        let node = &module.plan.nodes[i];
+                        (node.name.as_str(), node.key.as_str())
+                    })
+                    .chain(std::iter::once((target.name.as_str(), target.key.as_str()))),
             )?)
         } else {
             None
@@ -580,7 +601,10 @@ impl VerifiedTheorem<'_, '_> {
         out.verification.outcome = match reply.state.as_str() {
             "verified" => Outcome::Verified,
             "rejected" => Outcome::Rejected,
-            "incomplete" => Outcome::Incomplete,
+            "incomplete" => {
+                s.lane.take();
+                Outcome::Incomplete
+            }
             other => anyhow::bail!("invalid query response {other}"),
         };
         let f = &reply.fields;
@@ -589,6 +613,14 @@ impl VerifiedTheorem<'_, '_> {
             .and_then(Value::as_str)
             .unwrap_or("worker_error")
             .to_owned();
+        match out.code.as_str() {
+            "wrong_owner" | "not_a_theorem" | "unknown_theorem" => out.stage = "theorem".into(),
+            "incomplete_axiom_audit" => out.stage = "audit".into(),
+            "host_policy" => out.stage = "policy".into(),
+            "kernel_error" => out.stage = "witness".into(),
+            "worker_error" => out.stage = "worker".into(),
+            _ => (),
+        }
         out.ty = f.get("type").and_then(Value::as_str).map(str::to_owned);
         out.axioms = f
             .get("axioms")
@@ -638,6 +670,9 @@ impl VerifiedTheorem<'_, '_> {
 
 pub fn query_theorem(req: &VerifyRequest, name: &str, goal_file: Option<&Path>) -> TheoremReport {
     let start = Instant::now();
+    if let Err(e) = single_target(req) {
+        return TheoremReport::incomplete(name, "setup", e.to_string());
+    }
     let mut session = match Session::open(req) {
         Ok(s) => s,
         Err(e) => return TheoremReport::incomplete(name, "setup", format!("{e:#}")),

@@ -84,6 +84,32 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
     altered["source"]["text"] = "False".into();
     fs::write(&file, serde_json::to_vec(&altered)?)?;
     ensure!(other.load_goal(&file).is_err(), "replaced frozen source");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = temp.path().join("worker");
+        fs::write(&wrapper, include_bytes!("fixtures/interrupt-query.py"))?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+        fs::write(temp.path().join("interrupt-next-query"), b"")?;
+        client.worker = Some(wrapper);
+        let mut recovering = Session::open(&client)?;
+        let mut first = recovering
+            .verify_module(&client)
+            .expect("check before interruption");
+        let interrupted = first.theorem("Submission.answer").check(&rebuilt);
+        assert_eq!(interrupted.verification.outcome, Outcome::Incomplete);
+        assert!(interrupted.matches_goal.is_none());
+        drop(first);
+        let mut next = recovering
+            .verify_module(&client)
+            .expect("replacement worker");
+        assert_eq!(
+            next.theorem("Submission.answer")
+                .check(&rebuilt)
+                .matches_goal,
+            Some(true)
+        );
+    }
     let help = Command::new(env!("CARGO_BIN_EXE_leck"))
         .args(["match", "--help"])
         .output()?;

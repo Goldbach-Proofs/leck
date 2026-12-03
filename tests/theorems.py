@@ -17,12 +17,18 @@ def suite(tmp):
     (src / "Trust.lean").write_text(
         "axiom Trust.first : True\naxiom Trust.unused : False\n"
         "theorem Trust.indirect : True := Trust.first\n")
+    (src / "Mutual.lean").write_text(
+        "axiom Token : Type\nmutual\n"
+        "  inductive Tree where | branch : Forest → Tree\n"
+        "  inductive Forest where | node : Tree → Forest | leaf : Token → Forest\nend\n"
+        "theorem Mutual.usesTree (t : Tree) : t = t := rfl\n#print axioms Mutual.usesTree\n")
     (src / "Extra.lean").write_text("def unrelatedValue : Nat := 42\n")
     (src / "One.lean").write_text(
         "import Diamond.Trust\n"
         "theorem One.good : 1 + 1 = 2 := rfl\n"
         "theorem One.assumed : True := Trust.indirect\n"
         "theorem One.unfinished : True := by sorry\n"
+        "theorem One.index : (⟨0, by decide⟩ : Fin 3) = 0 := rfl\n"
         "theorem One.poly.{u} : ∀ (α : Type u) (x : α), x = x := fun _ _ => rfl\n")
     (src / "Two.lean").write_text(
         "import Diamond.Extra\nimport Diamond.Trust\ntheorem Two.other : True := Trust.indirect\n")
@@ -74,17 +80,47 @@ def suite(tmp):
     assert query("inspect", "+Diamond.Trust", "Trust.first", code=1)["code"] == "not_a_theorem"
 
     isolated = tmp / "shared"
+    individually = tmp / "individual"
+    query("inspect", "+Diamond.Trust", "Trust.indirect", cache=individually)
+    imported = query("inspect", "+Diamond.One", "One.assumed", cache=individually)
+    assert imported["axioms"] == ["Trust.first"] and imported["audit"]["shared"] > 0, imported
     assumed = query("inspect", "+Diamond.One", "One.assumed", cache=isolated)
     assert assumed["axioms"] == ["Trust.first"], assumed
     second = query("inspect", "+Diamond.Two", "Two.other", cache=isolated)
     assert second["axioms"] == assumed["axioms"] and second["audit"]["shared"] > 0, second
+    # A redundant explicit import from an already pinned foundation does not alter any binding.
+    (src / "FoundationPart.lean").write_text("def authorityValue : Nat := 1\n")
+    (src / "Foundation.lean").write_text("import Diamond.FoundationPart\n")
+    (src / "Another.lean").write_text(
+        "import Diamond.FoundationPart\nimport Diamond.Trust\ntheorem Another.answer : True := Trust.indirect\n")
+    command(["lake","build","+Diamond.Foundation:olean","+Diamond.Another:olean"],project)
+    base_hash = hashlib.sha256(b"".join(bytes.fromhex(binding(project, m)["sha256"][0])
+        for m in ("Diamond.Foundation","Diamond.FoundationPart"))).hexdigest()
+    foundation = {"identity":base_hash,"modules":["Diamond.Foundation"],
+                  "search_path":[str(project / ".lake/build/lib/lean")]}
+    fixed = tmp / "trusted"
+    for module, theorem in (("Diamond.One","One.assumed"),("Diamond.Another","Another.answer")):
+        path = tmp / (module + ".json")
+        path.write_text(json.dumps(dict(baseline=foundation,targets=[module],
+            modules=[binding(project, m) for m in (module,"Diamond.Trust")])))
+        viewed=json.loads(command([CLI,"inspect","--prepared",path,"--theorem",theorem,
+                                   "--artifact-dir",fixed,"--json"],project))
+        assert viewed["axioms"] == ["Trust.first"], viewed
+    assert viewed["audit"]["shared"] > 0, viewed
     assert query("inspect", "+Diamond.One", "One.unfinished")["axioms"] == ["sorryAx"]
+    assert query("inspect", "+Diamond.Mutual", "Mutual.usesTree")["axioms"] == ["Token"]
     probe = tmp / "Axioms.lean"
     probe.write_text("import Diamond.One\n#print axioms One.assumed\n#print axioms One.unfinished\n")
     oracle = command(["lake","env","lean",probe], project)
     assert "[Trust.first]" in oracle and "[sorryAx]" in oracle, oracle
+    # Traverse the mutual group from a clean state in its defining module. This queries
+    # Lean directly before the compiler exports per-declaration axiom summaries.
+    mutual_oracle = command(["lake","env","lean",src/"Mutual.lean"],project)
+    assert "[Token]" in mutual_oracle, mutual_oracle
     moved.write_text("∀ (α : Type v) (x : α), x = x")
     assert query("match", "+Diamond.One", "One.poly", "--expect", moved)["matches_goal"]
+    moved.write_text("(⟨0, by decide⟩ : Fin 3) = 0")
+    assert query("match", "+Diamond.One", "One.index", "--expect", moved)["matches_goal"]
 
     manifest = tmp / "prepared.json"
     manifest.write_text(json.dumps({"targets":["Diamond.One"],"modules":[

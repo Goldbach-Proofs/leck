@@ -106,6 +106,7 @@ pub(crate) struct Worker {
     child: Child,
     input: ChildStdin,
     reader: BufReader<ChildStdout>,
+    pub retained_external: Option<Vec<String>>,
 }
 impl Worker {
     pub fn resident_bytes(&self) -> Option<u64> {
@@ -159,6 +160,7 @@ impl Worker {
             child,
             input,
             reader,
+            retained_external: None,
         };
         let reply = worker.request(&json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules}))?;
         ensure!(
@@ -213,11 +215,20 @@ impl Worker {
         target: bool,
         output: &CheckOutput<'_>,
     ) -> Result<Reply> {
-        self.request(
+        self.retained_external = None;
+        let reply = self.request(
             &json!({"name":node.name,"parts":node.parts,"imports":node.imports,
             "external":node.external,"deps":deps,"threads":threads,"target":target,
             "output":output.path,"retain":output.retain,"cached":output.cached}),
-        )
+        )?;
+        if output.retain && matches!(reply.state.as_str(), "reused" | "replayed") {
+            self.retained_external = reply
+                .fields
+                .get("extraRoots")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?;
+        }
+        Ok(reply)
     }
 }
 pub(crate) struct CheckOutput<'a> {

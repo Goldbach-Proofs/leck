@@ -45,7 +45,14 @@ Leck asks Lake to build missing or stale artifacts. With `--no-build`, Lake chec
 
 ### Check a theorem against a goal
 
-In a Lake package with a library named `Submission`, save this as `Submission.lean`.
+Create a small library with the pinned toolchain.
+
+```sh
+lake +leanprover/lean4:v4.36.0 new submission lib
+cd submission
+```
+
+Save this as `Submission.lean`.
 
 ```lean
 theorem Submission.answer : 1 + 1 = 2 := rfl

@@ -13,16 +13,16 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     #[command(flatten)]
-    legacy: Args,
+    legacy: VerifyArgs,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Replay project declarations with Lean's kernel (also the default command).
-    Verify(Args),
+    Verify(VerifyArgs),
     /// Report a target theorem's checked type and transitive axioms.
     Inspect(TheoremArgs),
-    /// Check a theorem against an authoritative proposition. The host decides which axioms it allows.
+    /// Return verified when the kernel matches the theorem to the goal. The host chooses allowed axioms.
     Match {
         #[command(flatten)]
         query: TheoremArgs,
@@ -42,8 +42,17 @@ struct TheoremArgs {
 }
 
 #[derive(ClapArgs)]
+struct VerifyArgs {
+    #[command(flatten)]
+    input: Args,
+    /// Write the verification record for one explicit target.
+    #[arg(short = 'o', long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(ClapArgs)]
 struct Args {
-    /// A Lake module (+Foo.Bar) or source path. Omit to check the root package.
+    /// A Lake module (+Foo.Bar) or source path. Verify defaults to all root-package modules.
     target: Option<String>,
     /// Require existing, up-to-date Lake artifacts.
     #[arg(long)]
@@ -57,9 +66,6 @@ struct Args {
     /// Trusted directory for verification records and objects.
     #[arg(long)]
     artifact_dir: Option<PathBuf>,
-    /// Write the verification record for one explicit target.
-    #[arg(short = 'o', long)]
-    output: Option<PathBuf>,
     /// Emit a machine-readable verification report.
     #[arg(long)]
     json: bool,
@@ -71,7 +77,7 @@ struct Args {
     prepared: Option<PathBuf>,
 }
 
-fn request(a: &Args) -> Result<VerifyRequest> {
+fn request(a: &Args, output: Option<PathBuf>) -> Result<VerifyRequest> {
     ensure!(
         a.jobs > 0 && a.threads_per_module > 0,
         "parallelism limits must be positive"
@@ -99,16 +105,16 @@ fn request(a: &Args) -> Result<VerifyRequest> {
         } else {
             TargetReplay::Reuse
         },
-        output: a.output.clone(),
+        output,
         worker: None,
     })
 }
-fn verify(args: Args) -> ExitCode {
-    let report = match request(&args) {
+fn verify(args: VerifyArgs) -> ExitCode {
+    let report = match request(&args.input, args.output) {
         Ok(r) => leck::verify(&r),
         Err(e) => Report::incomplete(format!("{e:#}")),
     };
-    if args.json {
+    if args.input.json {
         println!(
             "{}",
             serde_json::to_string(&report).expect("serializable verification report")
@@ -139,7 +145,7 @@ fn verify(args: Args) -> ExitCode {
 }
 
 fn query(args: TheoremArgs, expect: Option<PathBuf>) -> ExitCode {
-    let report = match request(&args.input) {
+    let report = match request(&args.input, None) {
         Ok(req) => leck::query_theorem(&req, &args.theorem, expect.as_deref()),
         Err(e) => TheoremReport::incomplete(&args.theorem, "setup", format!("{e:#}")),
     };

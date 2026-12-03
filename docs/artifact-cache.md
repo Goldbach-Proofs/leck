@@ -91,11 +91,12 @@ To check your mount, run `flock -x "$store/probe.lock" sleep 30` on one machine.
 For offline transfer, copy a completed store's records and objects to another compatible machine. This example takes a copy after writers have finished:
 
 ```sh
-tar -C "$store" -czf leck-cache.tar.gz records objects
+leck inspect +Diamond.Main --theorem Diamond.result --artifact-dir "$store"
+tar -C "$store" -czf leck-cache.tar.gz records objects queries/records queries/objects
 # On the receiving machine, with the matching Lean toolchain and compiled project:
 mkdir -p "$HOME/leck-cache"
 tar -C "$HOME/leck-cache" -xzf leck-cache.tar.gz
-leck +Diamond.Main --no-build --artifact-dir "$HOME/leck-cache" --json
+leck inspect +Diamond.Main --no-build --theorem Diamond.result --artifact-dir "$HOME/leck-cache" --json
 ```
 
 The receiver recreates its lock and staging directories. An exported `.leck` file is a single record. Include its object and the record/object pairs for its full dependency closure. Compilation artifacts are supplied separately through Lake or a prepared manifest.

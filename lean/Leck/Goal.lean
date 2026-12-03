@@ -42,7 +42,9 @@ unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
     let levels := universeNames term
     let id ← if levels.isEmpty then `(declId| $(mkIdent name))
       else `(declId| $(mkIdent name).{$levels,*})
-    let stx ← `(command| def $id:declId : Prop := $(⟨term⟩):term)
+    -- Elaborating in declaration-type position preserves proof arguments in the proposition.
+    -- A definition's value can be compiled with hoisted auxiliary proofs.
+    let stx ← `(command| axiom $id:declId : $(⟨term⟩):term)
     Elab.Command.elabCommandTopLevel stx
   let ctx : Elab.Command.Context := {
     cmdPos := 0, fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
@@ -53,17 +55,21 @@ unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
     | .error e => throw <| IO.userError (← e.toMessageData.toString)
   if st.messages.hasErrors then
     throw <| IO.userError (String.intercalate "\n" (← st.messages.toList.mapM (·.toString)))
-  let some (.defnInfo d) := st.env.toKernelEnv.find? name
+  let some (.axiomInfo declaration) := st.env.toKernelEnv.find? name
     | throw <| IO.userError "goal did not elaborate to a proposition"
   -- Elaborators can introduce auxiliary declarations. A portable goal must type-check
   -- using only its original foundation, independent of temporary elaborator state.
-  match env.toKernelEnv.addDeclCore 0 0 (.defnDecl d) (cancelTk? := none) with
+  let proposition := declaration.type
+  let check := Declaration.defnDecl {
+    name, levelParams := declaration.levelParams, type := mkSort .zero, value := proposition
+    hints := .abbrev, safety := .safe }
+  match env.toKernelEnv.addDeclCore 0 0 check (cancelTk? := none) with
   | .ok checked =>
     let (axs, _) ← IO.ofExcept (auditDeclaration checked name)
-    let refs ← (d.value.getUsedConstants.qsort Name.lt).mapM fun n => do
+    let refs ← (proposition.getUsedConstants.qsort Name.lt).mapM fun n => do
       let some i := env.getModuleIdxFor? n | throw <| IO.userError s!"goal reference outside the foundation: {n}"
       return (n, env.header.moduleNames[i.toNat]!)
-    return ⟨d.levelParams, d.value, refs, axs⟩
+    return ⟨declaration.levelParams, proposition, refs, axs⟩
   | .error e => throw <| IO.userError (← (e.toMessageData {}).toString)
 
 def matchesGoal (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :

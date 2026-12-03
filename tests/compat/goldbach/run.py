@@ -94,13 +94,14 @@ def compare(args, env):
     wrapper.chmod(0o755)
     rows = json.loads((scratch / "fixtures/cases.json").read_text())
     # The host admits the immutable definitions root before issuing statements against it.
-    measured([args.policy_worker, "validate-foundation"], env, scratch,
-             scratch / "logs" / (args.phase + ".foundation"), {0})
+    if args.phase != "reference":
+        measured([args.policy_worker, "validate-foundation"], env, scratch,
+                 scratch / "logs" / (args.phase + ".foundation"), {0})
     results = []
     for label, name, kind, accepted in rows:
         if args.phase == "small" and label in ("grh", "mixed"):
             continue
-        if args.phase != "small" and label != args.phase:
+        if args.phase not in ("small", "reference") and label != args.phase:
             continue
         stmt = scratch / "fixtures" / (label + ".stmt")
         checker = args.project / ".lake/build/bin/checklemma"
@@ -121,6 +122,12 @@ def compare(args, env):
             fallback_log = scratch / "logs" / (label + ".gold.full")
             golden, fallback = measured([checker, name, stmt, kind], env, scratch, fallback_log, expected)
             reference["fallback"] = fallback
+        if args.phase == "reference":
+            out = scratch / "logs/reference"
+            out.mkdir(exist_ok=True)
+            (out / (label + ".out")).write_text(golden)
+            (out / (label + ".json")).write_text(json.dumps(reference))
+            continue
         runs = []
         for attempt in range(4 if label in ("grh", "mixed") else 2 if accepted else 1):
             log = scratch / "logs" / f"{label}.leck.{attempt}.json"
@@ -158,7 +165,7 @@ def compare(args, env):
             cost.update(dependencies=len(deps), replayed_imports=sum(m["replay_count"] for m in deps),
                         target_replays=target["replay_count"], audit=reply["audit"], code=reply["code"],
                         goal_cache_hit=reply["goal_cache_hit"], axioms=reply.get("axioms"),
-                        timings_ms=reply["timings_ms"])
+                        timings_ms=reply["timings_ms"], query_ms=reply["query_ms"])
             if label in ("grh", "mixed"):
                 assert len(deps) == (803 if label == "grh" else 805), (label, len(deps))
             if attempt >= 1:
@@ -174,7 +181,7 @@ def compare(args, env):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("phase", choices=["setup", "small", "grh", "mixed"])
+    p.add_argument("phase", choices=["setup", "reference", "small", "grh", "mixed"])
     for n in ("project", "catalogue", "manifest", "scratch", "cli", "worker"):
         p.add_argument("--" + n, type=Path, required=True)
     p.add_argument("--reference-cache", action="store_true", help="use the reference checker's /replay-in view")
