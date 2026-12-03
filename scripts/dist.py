@@ -25,11 +25,11 @@ def package(dest):
                                  "--filter-platform", "x86_64-unknown-linux-gnu"))
     project = next(p for p in metadata["packages"] if Path(p["manifest_path"]) == ROOT / "Cargo.toml")
     version = project["version"]
-    name = f"leck-v{version}-x86_64-unknown-linux-gnu"
+    archive_stem = f"leck-v{version}-x86_64-unknown-linux-gnu"
     subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT, check=True)
     subprocess.run(["lake", "build", "leck-worker"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as work:
-        tree = Path(work) / name
+        tree = Path(work) / archive_stem
         (tree / "bin").mkdir(parents=True)
         for file in (ROOT / "target/release/leck", ROOT / ".lake/build/bin/leck-worker"):
             target = tree / "bin" / file.name
@@ -86,7 +86,7 @@ def package(dest):
             for file in files:
                 shutil.copy2(file, location / file.name)
         dest.mkdir(parents=True, exist_ok=True)
-        archive = dest / (name + ".tar.gz")
+        archive = dest / (tree.name + ".tar.gz")
         with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
             with tarfile.open(fileobj=gz, mode="w|") as tar:
                 for p in [tree, *sorted(tree.rglob("*"))]:
