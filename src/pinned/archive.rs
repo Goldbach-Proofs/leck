@@ -46,21 +46,48 @@ fn file_in(directory: &Path, digest: &str, bytes: u64) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn copy_once(source: &Path, directory: &Path, digest: &str) -> Result<Part> {
+fn place_verified(source: &Path, directory: &Path, digest: &str, private: bool) -> Result<Part> {
     ensure!(valid_digest(digest), "invalid snapshot source identifier");
     let destination = directory.join(digest);
     if !destination.exists() {
-        let file = File::create_new(&destination)?;
-        ensure!(
-            copy_digest(source, &file)? == digest,
-            "input changed while publishing the snapshot"
-        );
+        // Only the verifier owns a private pin. Dropping it leaves the published inode intact.
+        // Inputs owned by another installed archive always get independent storage.
+        let file = if private && fs::hard_link(source, &destination).is_ok() {
+            File::open(&destination)?
+        } else {
+            let file = File::create_new(&destination)?;
+            ensure!(
+                copy_digest(source, &file)? == digest,
+                "input changed while publishing the snapshot"
+            );
+            file
+        };
         file.sync_all()?;
     }
     Ok(Part {
         sha256: digest.to_owned(),
         bytes: destination.metadata()?.len(),
     })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_owned_publication_shares_the_staged_inode_only() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let d = tempfile::tempdir()?;
+    let src = d.path().join("verified");
+    fs::write(&src, b"verified")?;
+    let key = hash(b"verified");
+    for (name, owned) in [("consumed", true), ("retained", false)] {
+        let out = d.path().join(name);
+        fs::create_dir(&out)?;
+        place_verified(&src, &out, &key, owned)?;
+        assert_eq!(
+            src.metadata()?.ino() == out.join(&key).metadata()?.ino(),
+            owned
+        );
+    }
+    Ok(())
 }
 
 impl Archive {
@@ -100,6 +127,14 @@ impl PinnedImports {
     /// Publish verifier-owned inputs and certificates atomically below `parent/<returned digest>`.
     /// Store the returned identity with the trusted release, independently of the archive.
     pub fn publish_snapshot(&self, parent: &Path) -> Result<String> {
+        self.publish_to(parent, false)
+    }
+
+    pub(crate) fn publish_owned(self, parent: &Path) -> Result<String> {
+        self.publish_to(parent, self.plan._snapshots.is_some())
+    }
+
+    fn publish_to(&self, parent: &Path, private: bool) -> Result<String> {
         fs::create_dir_all(parent)?;
         let stage = tempfile::tempdir_in(parent)?;
         let parts = stage.path().join("parts");
@@ -113,12 +148,13 @@ impl PinnedImports {
                 .parts
                 .iter()
                 .zip(hashes)
-                .map(|(src, digest)| copy_once(src, &parts, digest))
+                .map(|(src, digest)| place_verified(src, &parts, digest, private))
                 .collect::<Result<_>>()?;
-            let cert = copy_once(
+            let cert = place_verified(
                 &self.objects().join(&record.object),
                 &objects,
                 &record.object,
+                private,
             )?;
             ensure!(cert.bytes == record.bytes, "certificate length changed");
             entries.push(Entry {
@@ -284,7 +320,6 @@ impl PinnedImports {
             digests,
             records,
             certificates: objects,
-            _private_certificates: None,
             report,
         })
     }

@@ -54,6 +54,8 @@ leck imports validate "$SNAPSHOTS/$snapshot_id" --expected "$snapshot_id"
 
 Record that ID in the trusted release configuration. When transferring the directory, verify it once on the receiving volume with the independently recorded ID. Keep the accepted files and directory entries immutable for the entire lifetime of every reader. For a service, publish as a separate trusted account and mount that directory read-only in workers. A second writer with access through another mount could otherwise change what a worker reads.
 
+From outside the project directory, select the installation with `--toolchain-dir /path/to/project` and, for a custom verifier, `--worker /path/to/worker`. Publication stages verified files on the destination volume and transfers its private inodes to the archive on filesystems supporting hard links. A hot publication starts no target replay worker.
+
 ```rust
 let imports = session.open_readonly_imports(&path, &expected_id)?;
 session.warm_imports(&imports, 1)?;

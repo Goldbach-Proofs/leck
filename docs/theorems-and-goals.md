@@ -25,7 +25,7 @@ A public judging service chooses the specification and any syntax extensions use
 
 ## Issue several goals under one foundation
 
-In v0.3.2, services with deterministic, issuer-controlled syntax can call `session.reuse_goal_environment()?` once. Subsequent `prepare_goal(text)` calls use the existing portable goal cache. On a miss the session worker lazily loads the foundation with its syntax extensions and elaborates from a fresh command state. The worker retains at most one elaboration environment. A new worker loads it on demand. Compile and verification jobs do not each start a goal issuer.
+In v0.3.2, services with deterministic, issuer-controlled syntax can call `session.reuse_goal_environment(threads_per_module)?` once. Subsequent `prepare_goal(text)` calls use the existing portable goal cache. On a miss the session worker lazily loads the foundation with its syntax extensions and elaborates from a fresh command state. The worker retains at most one elaboration environment. A new worker loads it on demand. Compile and verification jobs do not each start a goal issuer.
 
 The goal environment contains the configured foundational modules. Verifying a submission does not extend that environment. An invalid goal returns an error and does not replace the retained theorem. If syntax uses external inputs or depends on mutable process state, use `prepare_goal_fresh` to start a clean process. Explicit specification-module contexts use the checked inputs of the selected module. Existing frozen goal IDs and compatible v0.3.1 disk records remain usable.
 

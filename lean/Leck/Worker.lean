@@ -42,16 +42,16 @@ private def response (state : String) (fields : List (String × Json)) : Json :=
 private def err (state message : String) : Json :=
   response state [("reason", toJson message)]
 
-private def replayError (e : IO.Error) : Json :=
+private def workerError (e : IO.Error) (semantic : String := "rejected") : Json :=
   match e with
   | .userError message =>
     let text := message.toLower
     let resource := (text.splitOn "\n").any fun line =>
-      ["out of memory", "stack overflow", "maximum number of heartbeats", "interrupted"].any
+      ["out of memory", "stack overflow", "maximum number of heartbeats", "maximum recursion depth", "interrupted"].any
         (fun (marker : String) => line.trimAsciiStart.toString.startsWith marker)
     if resource then
       err "incomplete" message
-    else err "rejected" message
+    else err semantic message
   | _ => err "incomplete" e.toString
 
 private structure ImportEnvironment where
@@ -120,7 +120,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
   if req.parts.size > 1 || conflict.isSome then
     try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome onReplay
-    catch e => return replayError e
+    catch e => return workerError e
     let imported := req.deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
     owners := owners.foldl (init := {}) fun table n original =>
       if (env.find? n).isNone then table else
@@ -131,9 +131,9 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     pure ⟨← restore env delta, delta, #[]⟩
   else do
     onReplay
-    try replay env data.constants req.threads catch e => return replayError e
+    try replay env data.constants req.threads catch e => return workerError e
   try validateExports req.parts checked.env
-  catch e => return replayError e
+  catch e => return workerError e
   let mut verdict := Json.null
   if req.target then
     for c in checked.delta do owners := owners.insert c.name req.name.toName
@@ -203,16 +203,20 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
         let originalPath ← searchPathRef.get
         try
           searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
-          enableInitializersExecution
           let env ← match ← goalEnv.get with
             | some env => pure env
             | none => do
+              enableInitializersExecution
               let env ← goalEnvironment config.foundation
               goalEnv.set (some env)
               pure env
-          saveGoal env goal
-          writeReply (response "issued" [])
-        catch error => writeReply (err "goalError" error.toString)
+          let parsed : Except IO.Error Goal ←
+            try pure (.ok (← prepareGoal env goal.text)) catch e => pure (.error e)
+          match parsed with
+          | .error e => writeReply (workerError e "goalError")
+          | .ok value =>
+            discard <| CompactedRegion.save goal.output `Leck.goal value #[] none
+            writeReply (response "issued" [])
         finally searchPathRef.set originalPath
       else if let .ok request := message.getObjVal? "inspectWith" then
         let some v := (← state.get).last | throw <| IO.userError "no retained verified module"

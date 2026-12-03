@@ -47,6 +47,12 @@ enum ImportAction {
         output: PathBuf,
         #[arg(long, value_name = "STORE")]
         artifact_dir: Option<PathBuf>,
+        /// Directory selecting the Lean toolchain.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        toolchain_dir: PathBuf,
+        /// Explicit matching native worker executable.
+        #[arg(long, value_name = "FILE")]
+        worker: Option<PathBuf>,
         #[arg(short = 'j', long, default_value = "1")]
         jobs: std::num::NonZeroUsize,
         #[arg(short = 't', long, default_value = "1")]
@@ -70,26 +76,32 @@ fn imports(action: ImportAction) -> Result<()> {
             prepared,
             output,
             artifact_dir,
+            toolchain_dir,
+            worker,
             jobs,
             threads_per_module,
         } => {
+            let prepared = PreparedModules::read(&prepared)?;
+            let store = match artifact_dir {
+                Some(store) => store,
+                None => leck::default_store()?,
+            };
+            let mut config = leck::SessionConfig::new(toolchain_dir, &store);
+            config.baseline = prepared.baseline.clone();
+            config.worker = worker.clone();
             let req = VerifyRequest {
-                inputs: Inputs::PreparedModules(PreparedModules::read(&prepared)?),
-                artifact_dir: match artifact_dir {
-                    Some(store) => store,
-                    None => leck::default_store()?,
-                },
+                inputs: Inputs::PreparedModules(prepared),
+                artifact_dir: store,
                 jobs: jobs.get(),
                 threads_per_module: threads_per_module.get(),
                 target_replay: TargetReplay::Reuse,
                 output: None,
-                worker: None,
+                worker,
             };
-            let mut session = leck::Session::open(&req)?;
-            let pin = session
-                .pin_imports(&req)
-                .map_err(|r| anyhow::anyhow!("imports could not be verified: {:?}", r.reason))?;
-            println!("{}", pin.publish_snapshot(&output)?);
+            println!(
+                "{}",
+                leck::Session::new(config)?.publish_imports(&req, &output)?
+            );
             Ok(())
         }
     }

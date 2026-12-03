@@ -286,7 +286,7 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
             max_resident_bytes: None,
         },
     )?;
-    session.reuse_goal_environment()?;
+    session.reuse_goal_environment(std::num::NonZeroUsize::MIN)?;
     let goal = session.prepare_goal("True")?;
     let wrong = session.prepare_goal("False")?;
     assert_eq!(goal.key(), session.prepare_goal_fresh("True")?.key());
@@ -296,6 +296,40 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
     assert_eq!(pin.report().modules.len(), 3);
     assert_eq!(session.warm_imports(&pin, 1)?, 3);
     assert!(session.warm_imports(&pin, 0).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = root.join("count-worker");
+        fs::write(&wrapper, b"#!/bin/sh\nif [ \"$1\" = serve ]; then echo \"$LEAN_NUM_THREADS\" >> \"$0.starts\"; fi\nexec \"$LECK_WORKER\" \"$@\"\n")?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+        let mut library = roots.clone();
+        library.worker = Some(wrapper.clone());
+        library.jobs = 4;
+        library.threads_per_module = 4;
+        let mut four = Session::open(&library)?;
+        let publication = root.join("publication");
+        let key = four.publish_imports(&library, &publication)?;
+        let starts = root.join("count-worker.starts");
+        assert!(
+            !starts.exists(),
+            "a warm publication started a target worker"
+        );
+        four.reuse_goal_environment(std::num::NonZeroUsize::new(4).unwrap())?;
+        let first = four.prepare_goal("True ∧ True")?;
+        assert!(!first.cache_hit());
+        let opened = four.open_readonly_imports(&publication.join(key.clone()), &key)?;
+        four.warm_imports(&opened, 4)?;
+        let mut target = used.clone();
+        target.worker = Some(wrapper);
+        target.jobs = 4;
+        target.threads_per_module = 4;
+        let mut checked = four.verify_with_imports(&opened, &target).unwrap();
+        assert_eq!(
+            checked.theorem("Lib.answer").check(&goal).matches_goal,
+            Some(true)
+        );
+        assert_eq!(fs::read_to_string(starts)?, "4\n");
+    }
     let archives = root.join("snapshots");
     let id = pin.publish_snapshot(&archives)?;
     assert_eq!(pin.publish_snapshot(&archives)?, id);
@@ -310,7 +344,7 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
     let mut consumer = used.clone();
     consumer.artifact_dir = root.join("independent-store");
     let mut reader = Session::open(&consumer)?;
-    reader.reuse_goal_environment()?;
+    reader.reuse_goal_environment(std::num::NonZeroUsize::MIN)?;
     let opened = reader.open_readonly_imports(&relocated, &id)?;
     for jobs in [1, 4] {
         let mut parallel = consumer.clone();

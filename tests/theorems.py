@@ -5,6 +5,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
+import subprocess
 import tarfile
 import tempfile
 
@@ -14,6 +15,16 @@ from integration import CLI, FIXTURE, WORKER, binding, command, row
 def suite(tmp):
     project, store = tmp / "project", tmp / "store"
     shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns(".lake"))
+    sysroot = subprocess.check_output(["lean", "--print-prefix"], cwd=project, text=True).strip()
+    destination = str(tmp / "issued.goal")
+    messages = [{"sysroot": sysroot, "basePath": [], "foundation": []},
+                {"foundationGoal": {"text": "UnknownFoundationName", "output": destination}},
+                {"foundationGoal": {"text": "True", "output": destination}},
+                {"foundationGoal": {"text": "True", "output": str(tmp / "missing-directory" / "goal")}}]
+    worker = subprocess.run([WORKER, "serve"], input="".join(json.dumps(x) + "\n" for x in messages),
+                            stdout=subprocess.PIPE, text=True, cwd=project, check=True)
+    assert [json.loads(line)["state"] for line in worker.stdout.splitlines()] == [
+        "ready", "goalError", "issued", "incomplete"]
     src = project / "Diamond"
     (src / "Trust.lean").write_text(
         "axiom Trust.first : True\naxiom Trust.unused : False\n"

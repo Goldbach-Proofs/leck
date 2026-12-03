@@ -243,7 +243,7 @@ fn run(args: Args) -> Result<u8> {
     }
     let mut session = Session::new(config)?;
     if args.reuse_goal_environment {
-        session.reuse_goal_environment()?;
+        session.reuse_goal_environment(args.threads_per_module)?;
     }
     let goal = args
         .goal

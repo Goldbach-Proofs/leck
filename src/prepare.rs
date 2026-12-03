@@ -79,6 +79,14 @@ impl Plan {
         req: &VerifyRequest,
         selected: Option<&Path>,
     ) -> Result<Self> {
+        Self::resolve_in(req, selected, None)
+    }
+
+    pub(crate) fn resolve_in(
+        req: &VerifyRequest,
+        selected: Option<&Path>,
+        staging: Option<&Path>,
+    ) -> Result<Self> {
         ensure!(
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
@@ -192,7 +200,10 @@ impl Plan {
         )?;
         let scanned: Vec<Scanned> =
             serde_json::from_slice(&raw).context("invalid compiled module graph")?;
-        let snapshots = tempfile::tempdir()?;
+        let snapshots = match staging {
+            Some(directory) => tempfile::tempdir_in(directory)?,
+            None => tempfile::tempdir()?,
+        };
         let nodes = make_nodes(scanned, &baseline, &declared, &snapshots)?;
         ensure!(
             ws.targets

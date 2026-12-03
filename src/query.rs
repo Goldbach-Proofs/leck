@@ -355,11 +355,15 @@ impl Session {
     }
     /// Reuse the session worker's clean elaboration environment for deterministic, issuer-owned
     /// foundation goals. Scoped goals and explicit fresh issuance continue in a one-shot process.
-    pub fn reuse_goal_environment(&mut self) -> Result<()> {
+    pub fn reuse_goal_environment(
+        &mut self,
+        threads_per_module: std::num::NonZeroUsize,
+    ) -> Result<()> {
         ensure!(
             self.supports_foundation_goals,
             "worker lacks resident foundation goals"
         );
+        self.rotate_lane(threads_per_module.get());
         self.reuse_foundation_goals = true;
         Ok(())
     }
@@ -507,6 +511,22 @@ impl Session {
         &mut self,
         req: &VerifyRequest,
     ) -> Result<crate::PinnedImports, Box<Report>> {
+        self.pin_in(req, None)
+    }
+
+    /// Verify and publish directly on the archive volume without creating a target worker.
+    pub fn publish_imports(&self, req: &VerifyRequest, directory: &Path) -> Result<String> {
+        fs::create_dir_all(directory)?;
+        self.pin_in(req, Some(directory))
+            .map_err(|r| anyhow::anyhow!("import verification failed: {:?}", r.reason))?
+            .publish_owned(directory)
+    }
+
+    fn pin_in(
+        &self,
+        req: &VerifyRequest,
+        staging: Option<&Path>,
+    ) -> Result<crate::PinnedImports, Box<Report>> {
         let start = Instant::now();
         let prepare = || -> Result<_> {
             let Inputs::PreparedModules(inputs) = &req.inputs else {
@@ -516,17 +536,13 @@ impl Session {
                 req.output.is_none(),
                 "pinning imports does not export a single module record"
             );
-            let plan = Plan::resolve_with_sysroot(req, Some(&self.sysroot))?;
+            let plan = Plan::resolve_in(req, Some(&self.sysroot), staging)?;
             self.check_context(req, &plan)?;
             ensure!(plan.pinned, "worker lacks pinned imports support");
             Ok((inputs, plan))
         };
         let (inputs, plan) = prepare().map_err(crate::pinned::incomplete)?;
-        // Cold dependency replay can finish and release its workers before starting the target lane.
-        let pin = crate::PinnedImports::issue(req, inputs, plan, &self.store, start)?;
-        self.ready_lane(req.threads_per_module)
-            .map_err(crate::pinned::incomplete)?;
-        Ok(pin)
+        crate::PinnedImports::issue(req, inputs, plan, &self.store, start)
     }
 
     /// Use an issued import snapshot when the manifest requests those exact digests.
