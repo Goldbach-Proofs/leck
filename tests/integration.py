@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = Path(os.environ["LECK_BIN"]).resolve()
@@ -144,8 +145,8 @@ def main(tmp):
     target.update(path=str(bad), sha256=[digest(bad)])
     manifest.write_text(json.dumps({"targets": [INDEPENDENT], "modules": [target]}))
     old_output = out.read_bytes()
-    for threads in (1, 4):
-        rejected = run(project, store, "--prepared", manifest, "-t", threads, "-o", out, status=1)
+    for jobs, threads in product((1, 2, 4), repeat=2):
+        rejected = run(project, store, "--prepared", manifest, "-j", jobs, "-t", threads, "-o", out, status=1)
         assert row(rejected, INDEPENDENT)["state"] == "rejected" and out.read_bytes() == old_output
         assert not (store / "records" / (row(rejected, INDEPENDENT)["key"] + ".leck")).exists()
 

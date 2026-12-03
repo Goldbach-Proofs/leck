@@ -29,7 +29,7 @@ def suite(tmp):
     issued = match("Lab.answer", "expected.txt", "--context", "+Lab.Spec")
     assert issued["matches_goal"] and issued["module_outcome"] == "verified" and issued["schema_version"] == 2, issued
     assert ["Lab.IsZero", "Lab.Spec"] in issued["goal_references"]
-    assert issued["goal_source"]["text"] == (lab / "expected.txt").read_text()
+    assert issued["goal_source"]["text"] == (lab / "expected.txt").read_bytes().decode("utf-8")
     assert issued["goal_source"]["context"]["module"] == "Lab.Spec"
     assert issued["goal_source"]["context"]["key"] == next(m["key"] for m in issued["modules"] if m["name"] == "Lab.Spec")
     assert issued["goal_policy"] == {"id": None, "state": "not_configured"}
@@ -71,6 +71,29 @@ def suite(tmp):
     policy.write_text('{"allow":["Lab.hypothesis"]}')
     passed = match("Lab.assumed", assertion, "--policy-input", policy, env=env)
     assert passed["goal_policy"]["state"] == "passed" and passed["policy"]["allowed"] == ["Lab.hypothesis"]
+    with proof.open("a") as f:
+        f.write("\ntheorem Lab.conditional : True → False → True := fun _ _ => Lab.hypothesis\n")
+    command(["lake", "build", "+Lab.Proof:olean"], lab)
+    command(["python3", "prepare.py"], lab)
+    candidate = dict(id="conditional", op="match", manifest="proof.json", theorem="Lab.conditional",
+                     expect=assertion.name, policy_input={"allow": ["Lab.hypothesis"]},
+                     inspect_premises_with="example.propositional-premises/v1")
+    def derive(record, status, worker_env=env):
+        requests = lab / "derive.jsonl"
+        requests.write_text(json.dumps(record) + "\n")
+        result = command([ROOT / "target/debug/examples/judge", "--requests", requests, store], lab, worker_env, status)
+        return json.loads(result.splitlines()[-1])["report"]
+    extracted = derive(candidate, 0)
+    assert extracted["inspection"]["value"] == ["True", "False"] and extracted["matches_goal"]
+    assert extracted["goal_source"]["text"] == "(True) → (False) → (True)"
+    assert extracted["inspection"]["reference"] != extracted["goal"] and extracted["axioms"] == ["Lab.hypothesis"]
+    assert sum(m["replay_count"] for m in extracted["modules"]) == 1
+    veto = derive(dict(candidate, policy_input={"allow": []}), 1)
+    assert veto["matches_goal"] and veto["code"] == "host_policy"
+    assert derive(dict(candidate, theorem="Lab.assumed", expect="expected.txt", context="Lab.Spec"), 1)["code"] == "host_inspection"
+    assert derive(dict(candidate, theorem="True.intro"), 1)["code"] == "wrong_owner"
+    assert derive(dict(candidate, inspect_premises_with="other/v1"), 2)["code"] == "request_error"
+    assert derive(candidate, 2, os.environ)["code"] == "request_error"
     policy.write_text("{}")
     interrupted = match("Lab.assumed", assertion, "--policy-input", policy, env=env, status=2)
     assert interrupted["goal_policy"]["state"] == "incomplete" and interrupted["matches_goal"]

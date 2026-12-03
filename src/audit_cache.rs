@@ -1,6 +1,6 @@
 //! Optional declaration summaries shared by two flat, uniformly bound import views.
 //! Exact-view records remain authoritative when proof selection or visibility differs.
-use crate::store::{Store, hash};
+use crate::store::{AuditSnapshot, Store, hash};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::fs;
@@ -10,7 +10,7 @@ use tempfile::TempDir;
 struct Pack {
     owner: String,
     key: String,
-    previous: Option<String>,
+    snapshot: AuditSnapshot,
     output: PathBuf,
 }
 
@@ -37,16 +37,12 @@ impl<'s> SharedAudits<'s> {
                 owner,
                 source,
             ))?);
-            let previous = store
-                .lookup(&key, "owner-audit", &[])
-                .ok()
-                .flatten()
-                .map(|r| r.object);
+            let snapshot = store.audit_snapshot(&key, "owner-audit");
             let output = staging.path().join(&key);
             packs.push(Pack {
                 owner: owner.to_owned(),
                 key,
-                previous,
+                snapshot,
                 output,
             });
         }
@@ -62,34 +58,24 @@ impl<'s> SharedAudits<'s> {
             .iter()
             .map(|p| {
                 json!([p.owner, {
-                    "input": p.previous.as_ref().map(|d| self.store.object(d)), "output": p.output
+                    "input": p.snapshot.input, "output": p.output
                 }])
             })
             .collect()
     }
 
-    pub fn commit(self) -> Result<()> {
+    pub fn commit(self) -> Result<u64> {
+        let mut waited = 0;
         for pack in self.packs {
             if !pack.output.is_file() {
                 continue;
             }
-            let _lock = self.store.lock(&pack.key)?;
-            let current = self
-                .store
-                .lookup(&pack.key, "owner-audit", &[])
-                .ok()
-                .flatten()
-                .map(|r| r.object);
-            // A competing writer has published complete facts. Keep its additions. A later
-            // query can fill any missing declaration without changing a verification verdict.
-            if current != pack.previous {
-                continue;
-            }
             let stage = self.store.temporary()?;
             fs::copy(&pack.output, stage.path())?;
-            self.store
-                .publish(stage, "owner-audit", &pack.key, vec![])?;
+            waited += self
+                .store
+                .commit_audit(stage, "owner-audit", &pack.key, pack.snapshot)?;
         }
-        Ok(())
+        Ok(waited)
     }
 }

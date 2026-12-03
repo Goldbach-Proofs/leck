@@ -1,7 +1,7 @@
 //! Theorem inspection and goal matching in a retained, checked kernel environment.
 use crate::prepare::{Plan, elapsed};
 use crate::process::{self, Dependency, LEAN_COMMIT, Worker};
-use crate::store::{Record, Store, hash};
+use crate::store::{Store, hash};
 use crate::{Baseline, Completed, Inputs, Job, Outcome, Report, State, VerifyRequest};
 use crate::{PolicyResult, PolicyState};
 use anyhow::{Context, Result, ensure};
@@ -188,6 +188,7 @@ pub struct Session {
     baseline: Baseline,
     foundation: String,
     goal_policy_id: Option<String>,
+    theorem_inspector_id: Option<String>,
     sysroot: PathBuf,
     program: PathBuf,
     lane: Option<Worker>,
@@ -321,6 +322,7 @@ impl Session {
         Ok(Self {
             foundation: foundation_id(&baseline)?,
             goal_policy_id: capabilities.goal_policy_id,
+            theorem_inspector_id: capabilities.theorem_inspector_id,
             baseline,
             sysroot,
             program,
@@ -351,11 +353,13 @@ impl Session {
             }),
         };
         let key = hash(&serde_json::to_vec(&("leck.goal.v1", &source))?);
-        let _lock = self.aux.lock(&key)?;
-        let previous = if fresh {
-            None
+        let (previous, _writer) = if fresh {
+            (None, None)
         } else {
-            self.aux.lookup(&key, "goal", &[]).ok().flatten()
+            match self.aux.claim(&key, "goal", &[])? {
+                crate::store::Claim::Hit(r, _) => (Some(r), None),
+                crate::store::Claim::Build(lock, _) => (None, Some(lock)),
+            }
         };
         let hit = previous.is_some();
         let record = if let Some(r) = previous {
@@ -717,6 +721,43 @@ impl<'s> VerifiedModule<'s> {
     pub fn report(&self) -> &Report {
         &self.report
     }
+    /// Issue a proposition in the session foundation without replacing the retained target.
+    pub fn prepare_goal(&self, text: &str) -> Result<Goal> {
+        self.session.prepare_goal(text)
+    }
+    fn goal_context(&self, goal: &Goal) -> Result<Option<Value>> {
+        let Some(binding) = &goal.source.context else {
+            return Ok(None);
+        };
+        let target = self.plan.nodes.last().context("missing target")?;
+        let index = target
+            .closure
+            .iter()
+            .copied()
+            .find(|&i| {
+                let node = &self.plan.nodes[i];
+                node.name == binding.module && node.key == binding.key
+            })
+            .with_context(|| {
+                format!(
+                    "target must import the issued version of {}",
+                    binding.module
+                )
+            })?;
+        Ok(Some(context_input(&self.plan, index)))
+    }
+    fn goal_object(&self, goal: &Goal) -> Result<PathBuf> {
+        ensure!(
+            goal.source.foundation == self.session.foundation,
+            "goal foundation mismatch"
+        );
+        let object = self.session.aux.object(&goal.object);
+        ensure!(
+            crate::store::copy_digest(&object, std::io::sink())? == goal.object,
+            "damaged goal object"
+        );
+        Ok(object)
+    }
     /// Issue a goal using this independently verified module or one of its verified imports.
     pub fn prepare_goal_in(&self, context: &str, text: &str) -> Result<Goal> {
         let index = self
@@ -751,40 +792,130 @@ pub struct VerifiedTheorem<'a, 's> {
     name: String,
 }
 
+/// Host-defined structural data about a checked theorem and a frozen reference.
+/// An inspection has no proof verdict. Call `check` or `check_with_policy` for a witness.
+#[derive(Debug, Clone, Serialize)]
+pub struct TheoremInspection {
+    pub inspector: String,
+    pub module: String,
+    pub theorem: String,
+    pub reference: String,
+    #[serde(flatten)]
+    pub result: InspectionResult,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum InspectionResult {
+    Inspected { value: Value },
+    Rejected { code: String, reason: String },
+}
+
 struct AuditSlot<'a> {
     store: &'a Store,
     key: String,
     name: &'static str,
-    input: Option<Record>,
+    snapshot: crate::store::AuditSnapshot,
     output: tempfile::NamedTempFile,
-    _lock: File,
 }
 impl<'a> AuditSlot<'a> {
     fn open(store: &'a Store, key: String, name: &'static str) -> Result<Self> {
-        let lock = store.lock(&key)?;
-        let input = store.lookup(&key, name, &[]).ok().flatten();
+        let snapshot = store.audit_snapshot(&key, name);
         Ok(Self {
             store,
             key,
             name,
-            input,
+            snapshot,
             output: store.temporary()?,
-            _lock: lock,
         })
     }
     fn paths(&self) -> Value {
-        json!({"input":self.input.as_ref().map(|r|self.store.object(&r.object)), "output":self.output.path()})
+        json!({"input":self.snapshot.input, "output":self.output.path()})
     }
-    fn commit(self, changed: bool) -> Result<()> {
+    fn commit(self, changed: bool) -> Result<u64> {
         if changed {
-            self.store
-                .publish(self.output, self.name, &self.key, vec![])?;
+            return self
+                .store
+                .commit_audit(self.output, self.name, &self.key, self.snapshot);
         }
-        Ok(())
+        Ok(0)
     }
 }
 
 impl VerifiedTheorem<'_, '_> {
+    /// Invoke the selected named inspector on this retained theorem. No replay is performed.
+    pub fn inspect_with(
+        &mut self,
+        id: &str,
+        reference: &Goal,
+        input: &Value,
+    ) -> Result<TheoremInspection> {
+        let module = &mut self.module;
+        let inspector = module
+            .session
+            .theorem_inspector_id
+            .clone()
+            .context("the selected worker has no theorem inspector")?;
+        ensure!(
+            inspector == id,
+            "the selected worker does not provide inspector {id}"
+        );
+        let context = module.goal_context(reference)?;
+        let object = module.goal_object(reference)?;
+        let name = module
+            .plan
+            .nodes
+            .last()
+            .context("missing target")?
+            .name
+            .clone();
+        let session = &mut module.session;
+        let lane = session
+            .lane
+            .as_mut()
+            .context("verification worker is no longer available")?;
+        let response = lane
+            .request(&json!({"inspectWith":{
+                "theoremName":self.name, "reference":object,"context":context,"input":input
+            }}))
+            .and_then(|reply| {
+                let code = reply
+                    .fields
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("worker_error");
+                match reply.state.as_str() {
+                    "inspected" if code == "inspected" => Ok(InspectionResult::Inspected {
+                        value: reply
+                            .fields
+                            .get("value")
+                            .context("missing inspection output")?
+                            .clone(),
+                    }),
+                    "rejected" => Ok(InspectionResult::Rejected {
+                        code: code.into(),
+                        reason: reply.reason.unwrap_or_else(|| code.into()),
+                    }),
+                    _ => anyhow::bail!(
+                        "{code}: {}",
+                        reply
+                            .reason
+                            .as_deref()
+                            .unwrap_or("invalid inspection response")
+                    ),
+                }
+            });
+        if response.is_err() {
+            session.lane.take();
+        }
+        Ok(TheoremInspection {
+            inspector,
+            module: name,
+            theorem: self.name.clone(),
+            reference: reference.key.clone(),
+            result: response?,
+        })
+    }
     pub fn inspect(&mut self) -> TheoremReport {
         self.evaluate(None, None)
     }
@@ -835,48 +966,31 @@ impl VerifiedTheorem<'_, '_> {
         out: &mut TheoremReport,
     ) -> Result<()> {
         let module = &mut self.module;
-        let s = &mut module.session;
         ensure!(
-            policy_input.is_none() || s.goal_policy_id.is_some(),
+            policy_input.is_none() || module.session.goal_policy_id.is_some(),
             "the selected worker has no goal policy"
         );
         let mut context = None;
         let goal_path = if let Some(g) = goal {
             out.goal = Some(g.key.clone());
             out.goal_source = Some(g.source.clone());
-            if let Some(binding) = &g.source.context {
-                let target = module.plan.nodes.last().context("missing target")?;
-                let index = target.closure.iter().copied().find(|&i| {
-                    let n = &module.plan.nodes[i];
-                    n.name == binding.module && n.key == binding.key
-                });
-                let Some(i) = index else {
+            context = match module.goal_context(g) {
+                Ok(context) => context,
+                Err(reason) => {
                     out.outcome = Outcome::Incomplete;
                     out.stage = "context".into();
                     out.code = "context_mismatch".into();
-                    out.reason = Some(format!(
-                        "target must import the issued version of {}",
-                        binding.module
-                    ));
+                    out.reason = Some(reason.to_string());
                     return Ok(());
-                };
-                context = Some(context_input(&module.plan, i));
-            }
-            ensure!(
-                g.source.foundation == s.foundation,
-                "goal foundation mismatch"
-            );
-            let obj = s.aux.object(&g.object);
-            ensure!(
-                crate::store::copy_digest(&obj, std::io::sink())? == g.object,
-                "damaged goal object"
-            );
+                }
+            };
             out.goal_cache_hit = Some(g.cache_hit);
-            Some(obj)
+            Some(module.goal_object(g)?)
         } else {
             None
         };
         let target = module.plan.nodes.last().context("missing target")?;
+        let s = &mut module.session;
         let local = hash(&serde_json::to_vec(&(
             "leck.audit.local.v1",
             &target.key,
@@ -885,7 +999,7 @@ impl VerifiedTheorem<'_, '_> {
         ))?);
         let imports = AuditSlot::open(&s.aux, module.view.clone(), "import-audit")?;
         let owned = AuditSlot::open(&s.aux, local, "target-audit")?;
-        let packs = if owned.input.is_none() {
+        let packs = if owned.snapshot.input.is_none() {
             Some(crate::audit_cache::SharedAudits::open(
                 &s.aux,
                 &s.foundation,
@@ -982,13 +1096,15 @@ impl VerifiedTheorem<'_, '_> {
             out.reason = Some(reply.reason.unwrap_or_else(|| out.code.clone()));
         }
         out.policy = reply.policy;
-        imports.commit(f.get("writeImports").and_then(Value::as_bool) == Some(true))?;
-        owned.commit(f.get("writeTarget").and_then(Value::as_bool) == Some(true))?;
+        let mut waited =
+            imports.commit(f.get("writeImports").and_then(Value::as_bool) == Some(true))?;
+        waited += owned.commit(f.get("writeTarget").and_then(Value::as_bool) == Some(true))?;
         if let Some(packs) = packs
             && f.get("writeTarget").is_some()
         {
-            packs.commit()?
+            waited += packs.commit()?;
         }
+        out.query_ms.insert("audit_lock_wait".into(), waited);
         Ok(())
     }
 }

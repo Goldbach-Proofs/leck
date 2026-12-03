@@ -44,3 +44,5 @@ Median runs, milliseconds from the first kernel task
 ```
 
 The report includes the start and end of every kernel task in monotonic nanoseconds, along with its declaration count. Each module also reports scheduling offsets in microseconds, so automation can distinguish simultaneous modules from simultaneous tasks inside one module. The output JSON from the benchmark retains the raw intervals for each run.
+
+The release regression compares all nine combinations of 1, 2 and 4 jobs with 1, 2 and 4 threads per module against a serial run. It checks successful and rejected inputs, frozen goals, witnesses, ownership, axiom policy and module keys. Cold, warm and fresh-target runs must replay the expected modules. A four-branch graph with 32 independent proofs per branch runs at 4 × 4 and must produce the same witness and keys as serial replay while both levels of parallelism are observable. Separate barriers exercise two independent processes sharing a store. [Correctness matrix and contention test](https://github.com/Goldbach-Proofs/leck/blob/v0.3.1/tests/concurrency.py)

@@ -8,10 +8,10 @@ The reference executable runs the original checker. The candidate supplies the *
 | --- | --- | --- |
 | Prove a catalogue statement `P` | `P` | Check the owning declaration, reserved names, origin of imports and allowed axioms. |
 | Refute `P` | `¬ P` | Independently reconstruct the negation from the catalogue statement and confirm it agrees with the checked theorem. |
-| Cut `P` with proposed premises `A` and `B` | `A → B → P` | Reconstruct the children from the compiled theorem using the pinned checker's shape and round-trip rules. Verify them against the original statement before returning the child receipt. |
+| Cut the independently issued parent `P` | Source-only inspection, then a witness for the derived implication chain | Discover two to four ordered children from the retained theorem with the pinned shape and round-trip rules. The final policy checks the original statement and emits the child receipt. |
 | GRH and mixed imports | The effective proposition plus the real import graph | The fixture selects the input bindings. The ordinary Leck kernel and cache handle all import graphs. |
 
-The supplied test cases include a submission's proposed cut premises independently of the reference verdict. Changing an oracle output cannot change the candidate's expected proposition. The reference and candidate each admit the fixed definitions root. This directory is an offline integration test. A production controller, job queue, KProof handling, catalogue updates and publishing belong to the platform repository.
+Reduction requests receive the submitted module and the catalogue parent. The inspector derives the children before a witness can be checked. Cases cover quantified parents, two through four children, changed order, duplicate children and a conclusion equal only by reduction. The reference and candidate each admit the fixed definitions root. Expected receipts are read only for comparison after constructing the independent inputs.
 
 ## Run
 
@@ -21,12 +21,13 @@ Use Linux, Python 3.11 or later, GNU time, and the pinned Lean toolchain. Provid
 project=/fixtures/goldbach/lean
 scratch=$(mktemp -d)
 ./tests/compat/goldbach/build-policy.sh "$project/CheckLemma.lean" "$scratch/fixture-policy"
+cargo build --locked --release --example judge
 for phase in setup small grh mixed; do
   python3 tests/compat/goldbach/run.py "$phase" \
     --project "$project" --catalogue /fixtures/goldbach/research/gaps.json \
     --manifest /fixtures/goldbach/deploy/jenkins/verdict_manifest.py \
     --scratch "$scratch" --cli "$(command -v leck)" --worker "$(command -v leck-worker)" \
-    --policy-worker "$scratch/fixture-policy"
+    --policy-worker "$scratch/fixture-policy" --judge "$PWD/target/release/examples/judge"
 done
 ```
 
@@ -46,6 +47,17 @@ python3 tests/compat/goldbach/session_bench.py --pin-imports --scratch "$scratch
 ```
 
 On a prepared test image, `--reference-cache` also exercises the original checker's optional `/replay-in` interface. This requires a private copy of compatible reference certificates and the original checker's expected immutable project layout. The reference's fallback status, original judgment, new judgment, elapsed time, peak RSS and dependency replay counts appear in `logs/*.results.json`.
+
+## v0.3.1 results
+
+All 16 judgments agreed with the pinned checker. Fourteen small cases ran both engines on the same compiled inputs. The four accepted reductions preserved the ordered children and published manifest. One-child, duplicate-child and definitionally equal conclusion cases retained the original refusal classes. Each submission replayed its own target once. For the two heavyweight cases, the archived reference inputs had the same foundation identity and identical compiled-part digests for every bound module. [Per-case outcomes, input identity and timings](results/v0.3.1.json)
+
+| Precompiled submission | First run | Three fresh processes using the warm store |
+| --- | --- | --- |
+| Full GRH | Replayed 803 dependencies in 1,355.40 s | 7.99, 7.91 and 7.97 s |
+| GRH with community imports | Reused GRH and replayed two additional dependencies in 15.76 s | 8.04, 8.11 and 8.13 s |
+
+Each warm run restored every dependency, reused the frozen goal and visited zero new declarations in the axiom audit. The offline container used one CPU, 24 GiB and one kernel thread. Times cover complete CLI judgments on already compiled submissions. The separate 4 × 4 correctness workload used four independent modules with 32 proofs each and observed four concurrent kernel tasks in every branch.
 
 ## v0.3.0 results
 

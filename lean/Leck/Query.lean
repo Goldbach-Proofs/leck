@@ -21,6 +21,18 @@ structure GoalPolicy where
   id : String
   check : VerifiedModule → TheoremVal → Goal → Array Name → Json → IO (Except String Json)
 
+/-- Read a verified theorem in relation to a caller-issued reference. Returns data, not a witness. -/
+structure TheoremInspector where
+  id : String
+  inspect : VerifiedModule → TheoremVal → Goal → Json → IO (Except String Json)
+
+structure InspectionRequest where
+  theoremName : String
+  reference : FilePath
+  context : Option GoalContext := none
+  input : Json := Json.null
+  deriving FromJson
+
 structure AuditFiles where
   input : Option FilePath := none
   output : FilePath
@@ -61,15 +73,35 @@ private def printType (env : Kernel.Environment) (type : Expr) : IO String := do
 private def result (state code : String) (fields : List (String × Json)) : Json :=
   Json.mkObj <| [("state", toJson state), ("code", toJson code)] ++ fields
 
+private def ownedTheorem (v : VerifiedModule) (n : Name) : Except Json TheoremVal := do
+  let some raw := v.input.constants.find? (·.name == n)
+    | throw <| result "rejected" (if (v.env.find? n).isSome then "wrong_owner" else "unknown_theorem") []
+  unless raw matches .thmInfo _ do throw <| result "rejected" "not_a_theorem" []
+  unless v.owners.find? n == some v.name do throw <| result "rejected" "wrong_owner" []
+  let some (.thmInfo thm) := v.env.find? n | throw <| result "incomplete" "missing_checked_theorem" []
+  return thm
+
+unsafe def inspectTheoremWith (v : VerifiedModule) (req : InspectionRequest)
+    (regions : IO.Ref (Array CompactedRegion)) (inspector : Option TheoremInspector) : IO Json := do
+  let some hook := inspector | return result "incomplete" "inspector_unavailable" []
+  let thm ← match ownedTheorem v req.theoremName.toName with
+    | .ok thm => pure thm
+    | .error err => return err
+  let reference : Goal ← mapObject regions req.reference
+  if let some ctx := req.context then
+    if let some reason ← checkGoalContext ctx reference v.env then
+      return result "incomplete" "context_mismatch" [("reason", toJson reason)]
+  match ← hook.inspect v thm reference req.input with
+  | .ok value => return result "inspected" "inspected" [("value", value)]
+  | .error why => return result "rejected" "host_inspection" [("reason", toJson why)]
+
 unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
     (regions : IO.Ref (Array CompactedRegion))
     (policy : Option GoalPolicy := none) : IO Json := do
   let n := req.theoremName.toName
-  let some raw := v.input.constants.find? (·.name == n)
-    | return result "rejected" (if (v.env.find? n).isSome then "wrong_owner" else "unknown_theorem") []
-  unless raw matches .thmInfo _ do return result "rejected" "not_a_theorem" []
-  unless v.owners.find? n == some v.name do return result "rejected" "wrong_owner" []
-  let some (.thmInfo thm) := v.env.find? n | return result "incomplete" "missing_checked_theorem" []
+  let thm ← match ownedTheorem v n with
+    | .ok thm => pure thm
+    | .error err => return err
   let start ← IO.monoMsNow
   let trace := (← IO.getEnv "LECK_TRACE_QUERY") == some "1"
   let mark (phase : String) : IO Unit := if trace then IO.eprintln s!"leck: {phase}" else pure ()

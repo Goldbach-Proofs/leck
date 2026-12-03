@@ -4,7 +4,7 @@ A service can use the same kernel checks as the CLI while choosing its own input
 
 ```toml
 [dependencies]
-leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.3.0" }
+leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.3.1" }
 ```
 
 ## Select the authority once
@@ -78,7 +78,7 @@ A named example compares the theorem's transitive axioms against an operator-sup
 [[require]]
 name = "leck"
 git = "https://github.com/Goldbach-Proofs/leck.git"
-rev = "v0.3.0"
+rev = "v0.3.1"
 
 [[lean_exe]]
 name = "policy-worker"
@@ -96,6 +96,22 @@ leck match +Lab.Proof --theorem Lab.answer --expect expected.txt --context +Lab.
 ```
 
 Rust callers use `theorem.check_with_policy(&goal, &input)`. The operator selects the worker and writes the policy input. A mismatch skips the goal callback. A policy refusal preserves the successful witness and the module's verification record.
+
+## Inspect a retained theorem before matching
+
+A named `TheoremInspector` can read a retained theorem before the final witness. For example, a host can derive the premises of an implication chain relative to its independently issued conclusion. Each invocation receives the owner-checked theorem, frozen reference and host-supplied JSON. It yields data or a refusal. The Rust caller selects the inspector by its stable ID and obtains the formal decision separately. Rebuild the trusted worker against v0.3.1 to advertise its inspector. A missing or different ID produces an SDK error.
+
+```rust
+let reference = session.prepare_goal(parent_text)?;
+let mut module = session.verify_module(&request).map_err(|r| anyhow::anyhow!("{:?}", r.reason))?;
+let reading = module.theorem(name).inspect_with(inspector_id, &reference, &input)?;
+// The host validates the returned structure and combines it with the independent reference.
+let proposition = effective_proposition(&reading, &reference)?;
+let goal = module.prepare_goal(&proposition)?;
+let verdict = module.theorem(name).check_with_policy(&goal, &input);
+```
+
+The session retains the verified module throughout this sequence. For a project-scoped reference, issue the effective goal using `prepare_imported_goal` with the same specification module. The runnable JSON Lines example demonstrates the contract for ordered premise texts, including the final policy veto. [Batch example](../examples/judge.rs) · [Example inspector and goal policy](../examples/AxiomPolicy.lean)
 
 ## Process boundaries
 
