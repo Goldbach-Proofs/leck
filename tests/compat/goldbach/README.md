@@ -48,6 +48,17 @@ python3 tests/compat/goldbach/session_bench.py --pin-imports --scratch "$scratch
 
 On a prepared test image, `--reference-cache` also exercises the original checker's optional `/replay-in` interface. This requires a private copy of compatible reference certificates and the original checker's expected immutable project layout. The reference's fallback status, original judgment, new judgment, elapsed time, peak RSS and dependency replay counts appear in `logs/*.results.json`.
 
+## v0.3.1 results
+
+All 16 judgments agreed with the pinned checker. Fourteen small cases ran both engines on the same compiled inputs. The four accepted reductions preserved the ordered children and published manifest. One-child, duplicate-child and definitionally equal conclusion cases retained the original refusal classes. Each submission replayed its own target once. For the two heavyweight cases, the archived reference inputs had the same foundation identity and identical compiled-part digests for every bound module. [Per-case outcomes, input identity and timings](results/v0.3.1.json)
+
+| Precompiled submission | First run | Three fresh processes using the warm store |
+| --- | --- | --- |
+| Full GRH | Replayed 803 dependencies in 1,355.40 s | 7.99, 7.91 and 7.97 s |
+| GRH with community imports | Reused GRH and replayed two additional dependencies in 15.76 s | 8.04, 8.11 and 8.13 s |
+
+Each warm run restored every dependency, reused the frozen goal and visited zero new declarations in the axiom audit. The offline container used one CPU, 24 GiB and one kernel thread. Times cover complete CLI judgments on already compiled submissions. The separate 4 × 4 correctness workload used four independent modules with 32 proofs each and observed four concurrent kernel tasks in every branch.
+
 ## v0.3.0 results
 
 The release check used the pinned checker and a read-only compiled project. All 11 judgments agreed with the reference. Nine small cases were compared with fresh original-checker runs. For full GRH and mixed imports, the stored original receipts came from fixtures with an identical foundation identity and identical compiled-part digests for all 804 and 806 bound modules, respectively. The final code repeated each judgment with a fresh target and a warm dependency store. [Per-case facts, frozen goals and measurement conditions](results/v0.3.0.json)

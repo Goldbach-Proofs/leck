@@ -99,7 +99,7 @@ Rust callers use `theorem.check_with_policy(&goal, &input)`. The operator select
 
 ## Inspect a retained theorem before matching
 
-A named `TheoremInspector` can read a retained theorem before the final witness. For example, a host can derive the premises of an implication chain relative to its independently issued conclusion. Each invocation receives the owner-checked theorem, frozen reference and host-supplied JSON. It yields data or a refusal. The Rust caller selects the inspector by its stable ID and obtains the formal decision separately.
+A named `TheoremInspector` can read a retained theorem before the final witness. For example, a host can derive the premises of an implication chain relative to its independently issued conclusion. Each invocation receives the owner-checked theorem, frozen reference and host-supplied JSON. It yields data or a refusal. The Rust caller selects the inspector by its stable ID and obtains the formal decision separately. Rebuild the trusted worker against v0.3.1 to advertise its inspector. A missing or different ID produces an SDK error.
 
 ```rust
 let reference = session.prepare_goal(parent_text)?;

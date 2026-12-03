@@ -12,6 +12,9 @@ import time
 
 from integration import ALGEBRA, BOUNDS, CLI, FIXTURE, MAIN, ROOT, SHARED, WORKER, binding, command, row
 
+sys.path.insert(0, str(ROOT / "scripts"))
+from benchmark import peak_overlap, source, write_base
+
 
 def gate_worker():
     real = os.environ["LECK_GATE_REAL"]
@@ -50,6 +53,37 @@ def wait_until(predicate, child):
         if time.monotonic() >= deadline:
             raise TimeoutError("child did not reach the cache barrier")
         time.sleep(0.02)
+
+
+def combined_replay(project):
+    write_base(project)
+    branches = ["Bench.North", "Bench.East", "Bench.South", "Bench.West"]
+    depth = 9
+    for name in branches:
+        file = project / (name.replace(".", "/") + ".lean")
+        file.write_text(source(32, depth, name.split(".")[1]))
+    total = sum(n % 17 for n in range(2 ** depth))
+    goal = " ∧ ".join([f"Bench.treeSum {depth} 0 = {total}"] * len(branches))
+    proof = ", ".join(name + "0" for name in branches)
+    (project / "Bench/Final.lean").write_text("".join(f"import {name}\n" for name in branches)
+        + f"theorem Bench.result : {goal} := ⟨{proof}⟩\n")
+    (project / "goal").write_text(goal)
+    command(["lake", "build", "+Bench.Final:olean"], project)
+    command(["lake", "env", "leanchecker", "--silent", "Bench.Final"], project)
+    def verify(jobs, threads, cache):
+        return json.loads(command([CLI, "match", "+Bench.Final", "--context", "+Bench.Base", "--theorem",
+            "Bench.result", "--expect", "goal", "--fresh", "--no-build", "--artifact-dir", cache,
+            "-j", jobs, "-t", threads, "--json"], project))
+    serial = verify(1, 1, "serial")
+    parallel = verify(4, 4, "parallel")
+    warm = verify(4, 4, "parallel")
+    assert serial["matches_goal"] and semantic(serial) == semantic(parallel) == semantic(warm)
+    assert [sum(m["replay_count"] for m in r["modules"]) for r in (serial, parallel, warm)] == [6, 6, 1]
+    active = [row(parallel, name) for name in branches]
+    jobs = peak_overlap((m["started_us"], m["finished_us"]) for m in active)
+    tasks = [peak_overlap((s["startNs"], s["stopNs"]) for s in m["spans"]) for m in active]
+    assert 2 <= jobs <= 4 and all(1 <= t <= 4 for t in tasks) and max(tasks) >= 2, (jobs, tasks)
+    print(f"combined 4 × 4 replay: {jobs} overlapping modules, kernel task peaks {tasks}; serial witness agrees", flush=True)
 
 
 def suite(tmp):
@@ -165,3 +199,4 @@ if __name__ == "__main__":
         sys.exit(gate_worker())
     with tempfile.TemporaryDirectory() as directory:
         suite(Path(directory))
+        combined_replay(Path(directory) / "combined")

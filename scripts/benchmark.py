@@ -11,7 +11,7 @@ import tempfile
 PIN = "leanprover/lean4:v4.36.0"
 
 
-def source(count, depth):
+def source(count, depth, theorem_prefix="sample"):
     header = """import Bench.Base
 
 namespace Bench
@@ -20,8 +20,25 @@ namespace Bench
     proofs = []
     for i in range(count):
         expected = sum(x % 17 for x in range(i * leaves, (i + 1) * leaves))
-        proofs.append(f"theorem sample{i} : treeSum {depth} {i} = {expected} := rfl")
+        proofs.append(f"theorem {theorem_prefix}{i} : treeSum {depth} {i} = {expected} := rfl")
     return header + "\n".join(proofs) + "\nend Bench\n"
+
+
+def write_base(root):
+    (root / "Bench").mkdir(parents=True)
+    (root / "lakefile.toml").write_text('name = "benchmark"\n[[lean_lib]]\nname = "Bench"\nglobs = ["Bench.+"]\n')
+    (root / "lean-toolchain").write_text(PIN + "\n")
+    (root / "Bench/Base.lean").write_text("namespace Bench\ndef treeSum : Nat → Nat → Nat\n"
+        "  | 0, a => a % 17\n  | n+1, a => treeSum n (a*2) + treeSum n (a*2+1)\nend Bench\n")
+
+
+def peak_overlap(intervals):
+    events = sorted((t, delta) for a, b in intervals for t, delta in ((a, 1), (b, -1)) if a < b)
+    active = peak = 0
+    for _, delta in events:
+        active += delta
+        peak = max(peak, active)
+    return peak
 
 
 def measure(binary, project, cache, threads, log):
@@ -36,11 +53,7 @@ def measure(binary, project, cache, threads, log):
     spans = module["spans"]
     start = min(s["startNs"] for s in spans)
     trace = [[(s["startNs"] - start) / 1e6, (s["stopNs"] - start) / 1e6] for s in spans]
-    events = sorted([(t, delta) for a, b in trace for t, delta in [(a, 1), (b, -1)]])
-    active = peak = 0
-    for _, delta in events:
-        active += delta
-        peak = max(peak, active)
+    peak = peak_overlap(trace)
     assert 1 <= peak <= threads, (peak, threads)
     return {"threads": threads, "kernel_ms": max(t[1] for t in trace), "peak_threads": peak,
             "rss_kib": int(log.read_text().strip()), "wall_ms": rep["timings_ms"]["total"], "trace_ms": trace}
@@ -58,11 +71,7 @@ def main():
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="leck-benchmark-") as d:
         root = Path(d)
-        (root / "Bench").mkdir()
-        (root / "lakefile.toml").write_text('name = "benchmark"\n[[lean_lib]]\nname = "Bench"\nglobs = ["Bench.+"]\n')
-        (root / "lean-toolchain").write_text(PIN + "\n")
-        (root / "Bench/Base.lean").write_text("namespace Bench\ndef treeSum : Nat → Nat → Nat\n"
-            "  | 0, a => a % 17\n  | n+1, a => treeSum n (a*2) + treeSum n (a*2+1)\nend Bench\n")
+        write_base(root)
         (root / "Bench/Proofs.lean").write_text(source(args.proofs, args.depth))
         cache = root / "store"
         subprocess.run(["lake", "build", "+Bench.Proofs:olean"], cwd=root, check=True)
