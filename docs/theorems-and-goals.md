@@ -23,6 +23,14 @@ For a project context, Leck checks the compiled module and its dependency closur
 
 A public judging service chooses the specification and any syntax extensions used for goal elaboration. The Lean kernel checks the resulting proposition. Native extensions, macros, elaborators and Lake configuration run as code in the environment selected by the operator. In a single local project the user already controls the project and can directly name an imported specification. [Trust and prepared inputs](integration.md)
 
+## Issue several goals under one foundation
+
+In v0.3.2, services with deterministic, issuer-controlled syntax can call `session.reuse_goal_environment()?` once. Subsequent `prepare_goal(text)` calls use the existing portable goal cache. On a miss the session worker lazily loads the foundation with its syntax extensions and elaborates from a fresh command state. The worker retains at most one elaboration environment. A new worker loads it on demand. Compile and verification jobs do not each start a goal issuer.
+
+The goal environment contains the configured foundational modules. Verifying a submission does not extend that environment. An invalid goal returns an error and does not replace the retained theorem. If syntax uses external inputs or depends on mutable process state, use `prepare_goal_fresh` to start a clean process. Explicit specification-module contexts use the checked inputs of the selected module. Existing frozen goal IDs and compatible v0.3.1 disk records remain usable.
+
+The batch example accepts `--reuse-goal-environment`. A service can also prepare and save official goals when publishing a specification and share their records across workers.
+
 ## What establishes a match?
 
 ```mermaid

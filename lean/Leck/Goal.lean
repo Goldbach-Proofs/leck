@@ -128,14 +128,25 @@ structure GoalRequest where
   output : FilePath
   deriving FromJson
 
+structure FoundationGoal where
+  text : String
+  output : FilePath
+  deriving FromJson
+
+unsafe def goalEnvironment (foundation : Array String) : IO Environment := do
+  let roots := if foundation.isEmpty then #["Init"] else foundation
+  importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
+
+unsafe def saveGoal (env : Environment) (r : FoundationGoal) : IO Unit := do
+  let goal ← prepareGoal env r.text
+  discard <| CompactedRegion.save r.output `Leck.goal goal #[] none
+
 unsafe def writeGoal (r : GoalRequest) : IO Unit := do
   searchPathRef.set (libDir r.sysroot :: r.basePath.toList)
   enableInitializersExecution
-  let roots := if r.foundation.isEmpty then #["Init"] else r.foundation
   let env ← match r.context with
     | some ctx => importContext ctx true
-    | none => importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
-  let goal ← prepareGoal env r.text
-  discard <| CompactedRegion.save r.output `Leck.goal goal #[] none
+    | none => goalEnvironment r.foundation
+  saveGoal env ⟨r.text, r.output⟩
 
 end Leck

@@ -286,12 +286,61 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
             max_resident_bytes: None,
         },
     )?;
+    session.reuse_goal_environment()?;
     let goal = session.prepare_goal("True")?;
     let wrong = session.prepare_goal("False")?;
+    assert_eq!(goal.key(), session.prepare_goal_fresh("True")?.key());
+    assert!(session.prepare_goal("UnknownGoalDeclaration").is_err());
+    assert_eq!(wrong.key(), session.prepare_goal("False")?.key());
     let pin = session.pin_imports(&roots).unwrap();
     assert_eq!(pin.report().modules.len(), 3);
     assert_eq!(session.warm_imports(&pin, 1)?, 3);
     assert!(session.warm_imports(&pin, 0).is_err());
+    let archives = root.join("snapshots");
+    let id = pin.publish_snapshot(&archives)?;
+    assert_eq!(pin.publish_snapshot(&archives)?, id);
+    let relocated = root.join("read-only-inputs");
+    fs::rename(archives.join(&id), &relocated)?;
+    leck::PinnedImports::validate_snapshot(&relocated, &id)?;
+    assert!(
+        session
+            .open_readonly_imports(&relocated, &"0".repeat(64))
+            .is_err()
+    );
+    let mut consumer = used.clone();
+    consumer.artifact_dir = root.join("independent-store");
+    let mut reader = Session::open(&consumer)?;
+    reader.reuse_goal_environment()?;
+    let opened = reader.open_readonly_imports(&relocated, &id)?;
+    for jobs in [1, 4] {
+        let mut parallel = consumer.clone();
+        parallel.jobs = jobs;
+        let mut checked = reader.verify_with_imports(&opened, &parallel).unwrap();
+        assert_eq!(checked.pinned_imports(), 2);
+        let good = checked.prepare_goal("2 = 2")?;
+        assert!(checked.prepare_goal("MissingInFoundation").is_err());
+        assert_ne!(good.key(), wrong.key());
+        let expected = checked.prepare_goal("True")?;
+        let mismatch = checked.prepare_goal("False")?;
+        assert_eq!(
+            checked.theorem("Lib.answer").check(&expected).matches_goal,
+            Some(true)
+        );
+        assert_eq!(
+            checked.theorem("Lib.answer").check(&mismatch).matches_goal,
+            Some(false)
+        );
+        assert_eq!(checked.report().modules.last().unwrap().replay_count, 1);
+    }
+    drop(opened);
+    let blob = fs::read_dir(relocated.join("objects"))?
+        .next()
+        .unwrap()?
+        .path();
+    let mut data = fs::read(&blob)?;
+    data[0] ^= 1;
+    fs::write(&blob, data)?;
+    assert!(leck::PinnedImports::validate_snapshot(&relocated, &id).is_err());
     for (req, name, count) in [(&used, "Lib.answer", 2), (&both, "Lib.both", 3)] {
         let original = session
             .verify_module(req)

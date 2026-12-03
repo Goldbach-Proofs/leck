@@ -49,7 +49,7 @@ pub(crate) struct Plan {
     pub queries: bool,
     pub pinned: bool,
     pub build_ms: u64,
-    pub(crate) _snapshots: TempDir,
+    pub(crate) _snapshots: Option<TempDir>,
 }
 
 #[derive(Deserialize)]
@@ -211,7 +211,7 @@ impl Plan {
             queries: capabilities.queries == 2,
             pinned: capabilities.pinned == 1,
             build_ms,
-            _snapshots: snapshots,
+            _snapshots: Some(snapshots),
         })
     }
 }

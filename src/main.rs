@@ -12,6 +12,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Publish or validate an immutable set of verified imports.
+    Imports {
+        #[command(subcommand)]
+        action: ImportAction,
+    },
     /// Replay project declarations with Lean's kernel.
     Verify(VerifyArgs),
     /// Report a target theorem's checked type and transitive axioms.
@@ -30,6 +35,64 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         policy_input: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum ImportAction {
+    /// Verify the prepared roots and publish a content-addressed snapshot.
+    Publish {
+        #[arg(long, value_name = "MANIFEST")]
+        prepared: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        output: PathBuf,
+        #[arg(long, value_name = "STORE")]
+        artifact_dir: Option<PathBuf>,
+        #[arg(short = 'j', long, default_value = "1")]
+        jobs: std::num::NonZeroUsize,
+        #[arg(short = 't', long, default_value = "1")]
+        threads_per_module: std::num::NonZeroUsize,
+    },
+    /// Hash every file after transferring a snapshot to a new trusted volume.
+    Validate {
+        directory: PathBuf,
+        #[arg(long, value_name = "SHA256")]
+        expected: String,
+    },
+}
+
+fn imports(action: ImportAction) -> Result<()> {
+    match action {
+        ImportAction::Validate {
+            directory,
+            expected,
+        } => leck::PinnedImports::validate_snapshot(&directory, &expected),
+        ImportAction::Publish {
+            prepared,
+            output,
+            artifact_dir,
+            jobs,
+            threads_per_module,
+        } => {
+            let req = VerifyRequest {
+                inputs: Inputs::PreparedModules(PreparedModules::read(&prepared)?),
+                artifact_dir: match artifact_dir {
+                    Some(store) => store,
+                    None => leck::default_store()?,
+                },
+                jobs: jobs.get(),
+                threads_per_module: threads_per_module.get(),
+                target_replay: TargetReplay::Reuse,
+                output: None,
+                worker: None,
+            };
+            let mut session = leck::Session::open(&req)?;
+            let pin = session
+                .pin_imports(&req)
+                .map_err(|r| anyhow::anyhow!("imports could not be verified: {:?}", r.reason))?;
+            println!("{}", pin.publish_snapshot(&output)?);
+            Ok(())
+        }
+    }
 }
 
 #[derive(ClapArgs)]
@@ -197,6 +260,13 @@ fn query(
 
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::Imports { action } => match imports(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e:#}");
+                ExitCode::from(2)
+            }
+        },
         Command::Verify(args) => verify(args),
         Command::Inspect(args) => query(args, None, None, None),
         Command::Match {

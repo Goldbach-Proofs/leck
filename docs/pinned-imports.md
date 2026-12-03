@@ -43,6 +43,27 @@ The handle owns its copied files until it is dropped. An issued handle can survi
 
 Worker replacement drops its in-memory Lean environment. A subsequent request can restore the imports from the handle's private certificates. The default limit is 16 submitted modules. Hosts can select a request count and Linux RSS threshold through `SessionConfig::limits`, and enforce a hard process memory limit separately. Preloading helps when consecutive targets use the same ordered import prefix. Pinning on its own also works when their import orders vary.
 
+## Publish imports for multiple processes
+
+Verify a prepared library once and save its import graph, compiled parts, and kernel certificates in a content-addressed directory. The publisher prints the SHA-256 of its manifest.
+
+```sh
+snapshot_id=$(leck imports publish --prepared library.json --artifact-dir "$STORE" --output "$SNAPSHOTS" --jobs 4)
+leck imports validate "$SNAPSHOTS/$snapshot_id" --expected "$snapshot_id"
+```
+
+Record that ID in the trusted release configuration. When transferring the directory, verify it once on the receiving volume with the independently recorded ID. Keep the accepted files and directory entries immutable for the entire lifetime of every reader. For a service, publish as a separate trusted account and mount that directory read-only in workers. A second writer with access through another mount could otherwise change what a worker reads.
+
+```rust
+let imports = session.open_readonly_imports(&path, &expected_id)?;
+session.warm_imports(&imports, 1)?;
+let checked = session.verify_with_imports(&imports, &submission)?;
+```
+
+Opening checks the manifest digest, authority, object sizes, record identities and dependency edges. Workers share the same compiled parts and certificates on disk. Each target is still snapshotted and digest-checked. A changed binding or new import takes the ordinary resolver. The consumer can have an empty writable kernel store. For mutable library files use `session.pin_imports`, which takes private copies.
+
+The example judge can use an admitted snapshot with `--authority library.json --readonly-imports "$SNAPSHOTS/$snapshot_id" --snapshot-id "$snapshot_id"`. Put the publisher, workers and validating CLI on the same Lean toolchain and architecture.
+
 ## Measuring a deployment
 
 Measure from submission dispatch through the complete judgment, including goal policy and serialization. Report setup, the first submission, steady requests, a worker replacement and end-to-end batch time separately. Include at least one changed binding and one wrong goal. CPU time spent compiling source files and time waiting in a service queue have their own budgets. [Measured full-GRH and mixed-import results](https://github.com/Goldbach-Proofs/leck/blob/v0.3.0/tests/compat/goldbach/resident-results.md)

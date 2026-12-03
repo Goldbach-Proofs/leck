@@ -17,6 +17,9 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(about = "Verify independent requests in one reusable Lean session")]
 struct Args {
+    /// Keep a clean elaboration environment for deterministic, issuer-owned foundation goals.
+    #[arg(long)]
+    reuse_goal_environment: bool,
     /// Directory selecting the Lean toolchain. Defaults to the current working directory.
     #[arg(long, value_name = "DIR", default_value = ".")]
     toolchain_dir: PathBuf,
@@ -29,6 +32,12 @@ struct Args {
     /// Also restore this dependency prefix in the first worker.
     #[arg(long, value_name = "MANIFEST")]
     warm_imports: Option<PathBuf>,
+    /// Open and warm a controller-admitted, read-only import snapshot.
+    #[arg(long, value_name = "DIR", requires_all = ["snapshot_id", "authority"], conflicts_with_all = ["pin_imports", "warm_imports"])]
+    readonly_imports: Option<PathBuf>,
+    /// Snapshot identity supplied by its trusted publisher.
+    #[arg(long, requires = "readonly_imports")]
+    snapshot_id: Option<String>,
     /// Replace the worker between requests after this many verified targets.
     #[arg(long)]
     max_requests: Option<NonZeroUsize>,
@@ -233,20 +242,30 @@ fn run(args: Args) -> Result<u8> {
         config.limits.max_requests = n.get();
     }
     let mut session = Session::new(config)?;
+    if args.reuse_goal_environment {
+        session.reuse_goal_environment()?;
+    }
     let goal = args
         .goal
         .as_ref()
         .map(|p| session.prepare_goal(&fs::read_to_string(p)?))
         .transpose()?;
-    let pin = imports
-        .map(|file| {
-            session
-                .pin_imports(&request(file, &args)?)
-                .map_err(|r| anyhow::anyhow!("pinning imports: {:?}", r.reason))
-        })
-        .transpose()?;
+    let pin = if let (Some(dir), Some(key)) = (&args.readonly_imports, &args.snapshot_id) {
+        Some(session.open_readonly_imports(dir, key)?)
+    } else {
+        imports
+            .map(|file| {
+                session
+                    .pin_imports(&request(file, &args)?)
+                    .map_err(|r| anyhow::anyhow!("pinning imports: {:?}", r.reason))
+            })
+            .transpose()?
+    };
     let warm_start = Instant::now();
-    let warmed = match pin.as_ref().filter(|_| args.warm_imports.is_some()) {
+    let warmed = match pin
+        .as_ref()
+        .filter(|_| args.warm_imports.is_some() || args.readonly_imports.is_some())
+    {
         Some(p) => session.warm_imports(p, args.threads_per_module.get())?,
         None => 0,
     };

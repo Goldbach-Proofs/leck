@@ -191,13 +191,30 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
   let state ← IO.mkRef {basis, pinned, foundation := basis : WorkerState}
+  let goalEnv ← IO.mkRef (none : Option Environment)
   writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat
     let line ← input.getLine
     if line.isEmpty then break
     try
       let message ← IO.ofExcept (Json.parse line)
-      if let .ok request := message.getObjVal? "inspectWith" then
+      if let .ok request := message.getObjVal? "foundationGoal" then
+        let goal : FoundationGoal ← IO.ofExcept (fromJson? request)
+        let originalPath ← searchPathRef.get
+        try
+          searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
+          enableInitializersExecution
+          let env ← match ← goalEnv.get with
+            | some env => pure env
+            | none => do
+              let env ← goalEnvironment config.foundation
+              goalEnv.set (some env)
+              pure env
+          saveGoal env goal
+          writeReply (response "issued" [])
+        catch error => writeReply (err "goalError" error.toString)
+        finally searchPathRef.set originalPath
+      else if let .ok request := message.getObjVal? "inspectWith" then
         let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
         try writeReply (← inspectTheoremWith v (← IO.ofExcept (fromJson? request)) regions inspector)
