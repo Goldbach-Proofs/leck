@@ -4,7 +4,7 @@ A service can use the same kernel checks as the CLI while choosing its own input
 
 ```toml
 [dependencies]
-leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.3.2" }
+leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.3.3" }
 ```
 
 ## Select the authority once
@@ -78,7 +78,7 @@ A named example compares the theorem's transitive axioms against an operator-sup
 [[require]]
 name = "leck"
 git = "https://github.com/Goldbach-Proofs/leck.git"
-rev = "v0.3.2"
+rev = "v0.3.3"
 
 [[lean_exe]]
 name = "policy-worker"

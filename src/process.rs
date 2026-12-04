@@ -67,6 +67,8 @@ pub(crate) struct Capabilities {
     pub pinned: u32,
     #[serde(default, rename = "foundationGoals")]
     pub foundation_goals: u32,
+    #[serde(default, rename = "goalApplications")]
+    pub goal_applications: u32,
 }
 
 pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilities)> {

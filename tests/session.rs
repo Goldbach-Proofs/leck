@@ -70,14 +70,16 @@ fn portable_goal_requires_the_issued_specification() -> Result<()> {
         project.join("Spec.lean"),
         "def criterion (n : Nat) : Prop := n + 0 = 0\n",
     )?;
-    let changed = reader
-        .verify_module(&candidate)
-        .expect("revised target")
-        .theorem("Submission.answer")
-        .check(&restored);
+    let mut changed_module = reader.verify_module(&candidate).expect("revised target");
+    let mut theorem = changed_module.theorem("Submission.answer");
+    let changed = theorem.check(&restored);
     assert_eq!(changed.module_outcome, Some(Outcome::Verified));
     assert_eq!(changed.code, "context_mismatch");
     assert_eq!(changed.matches_goal, None);
+    assert_eq!(
+        theorem.check_application(&restored, "Not").code,
+        "context_mismatch"
+    );
     Ok(())
 }
 
@@ -101,7 +103,9 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
         fs::write(
             root.join("Submission.lean"),
             format!(
-                "axiom Dependency.assumption : True\ntheorem Submission.answer : True := {proof}\n"
+                "axiom Dependency.assumption : True\ntheorem Submission.answer : True := {proof}\n\
+                 theorem Submission.refutation : ¬ False := fun h => h\n\
+                 def Submission.skip (_ : Prop) : Prop := True\n"
             ),
         )?;
         requests.push(request(&root, &temp.path().join("store")));
@@ -115,7 +119,46 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
     assert!(theorem.ty()?.contains("True"));
     assert_eq!(theorem.check(&goal).axioms.unwrap(), Vec::<String>::new());
     assert_eq!(theorem.check(&wrong).matches_goal, Some(false));
+    let mut refutation = first.theorem("Submission.refutation");
+    assert_eq!(refutation.check(&wrong).matches_goal, Some(false));
+    let applied = refutation.check_application(&wrong, "Not");
+    assert_eq!(applied.code, "matched");
+    assert_eq!(applied.matches_goal, Some(true));
+    assert!(applied.goal_source.is_none());
+    let provenance = applied.goal_application.unwrap();
+    assert_eq!(provenance.operator, "Not");
+    assert_eq!(provenance.argument, wrong.key());
+    assert_eq!(provenance.argument_source.text, "False");
+    assert!(
+        applied
+            .goal_references
+            .unwrap()
+            .iter()
+            .any(|(n, _)| n == "Not")
+    );
+    let bytes = serde_json::to_vec(&("leck.goal.application.v1", "Not", wrong.key()))?;
+    assert_eq!(
+        applied.goal.unwrap(),
+        format!("{:x}", Sha256::digest(bytes))
+    );
+    assert_eq!(
+        refutation.check_application(&goal, "Not").code,
+        "goal_mismatch"
+    );
+    assert_eq!(
+        refutation.check_application(&wrong, "Submission.skip").code,
+        "invalid_goal_operator"
+    );
     drop(first);
+    for operator in ["True", "id", "MissingOperator"] {
+        let report = session
+            .verify_module(&requests[0])
+            .expect("new worker")
+            .theorem("Submission.refutation")
+            .check_application(&wrong, operator);
+        assert_eq!(report.outcome, Outcome::Incomplete);
+        assert_eq!(report.matches_goal, None);
+    }
     let reloaded = session.load_goal(&file)?;
     assert_eq!(goal.key(), reloaded.key());
     let mut second = session.verify_module(&requests[1]).expect("second module");
@@ -150,6 +193,19 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        for name in ["legacy", "missing-acknowledgment"] {
+            let wrapper = temp.path().join(name);
+            fs::write(&wrapper, include_bytes!("fixtures/application-protocol.py"))?;
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+            client.worker = Some(wrapper);
+            let mut old = Session::open(&client)?;
+            let mut module = old.verify_module(&client).expect("verified target");
+            let mut theorem = module.theorem("Submission.answer");
+            assert_eq!(theorem.check(&rebuilt).matches_goal, Some(true));
+            let applied = theorem.check_application(&rebuilt, "Not");
+            assert_eq!(applied.outcome, Outcome::Incomplete);
+            assert!(applied.matches_goal.is_none());
+        }
         let wrapper = temp.path().join("worker");
         fs::write(&wrapper, include_bytes!("fixtures/interrupt-query.py"))?;
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
@@ -208,6 +264,76 @@ fn prepared(root: &Path, targets: &[&str], names: &[&str]) -> Result<VerifyReque
         baseline: Baseline::default(),
     });
     Ok(req)
+}
+
+#[test]
+#[ignore = "requires the pinned native worker"]
+fn foundation_operator_preserves_universes_references_and_axioms() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"ops\"\n[[lean_lib]]\nname=\"Foundation\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    fs::write(
+        root.join("Foundation.lean"),
+        "axiom alternative : Prop\ndef Lifted (p : Prop) : Prop := p ∨ alternative\n",
+    )?;
+    fs::write(
+        root.join("Submission.lean"),
+        "import Foundation\ntheorem Submission.answer.{u} : Lifted (∀ a : Type u, a = a) := Or.inl (fun _ => rfl)\n",
+    )?;
+    ensure!(
+        Command::new("lake")
+            .args(["build", "+Submission:olean"])
+            .current_dir(root)
+            .status()?
+            .success()
+    );
+    let lib = root.join(".lake/build/lib/lean");
+    let mut req = prepared(root, &["Submission"], &["Submission"])?;
+    let foreign = Session::open(&req)?.prepare_goal("True")?;
+    if let Inputs::PreparedModules(p) = &mut req.inputs {
+        p.baseline = Baseline {
+            modules: vec!["Foundation".into()],
+            identity: Some(format!(
+                "{:x}",
+                Sha256::digest(fs::read(lib.join("Foundation.olean"))?)
+            )),
+            search_path: vec![lib],
+        };
+    }
+    let mut session = Session::open(&req)?;
+    let argument = session.prepare_goal("∀ a : Type u, a = a")?;
+    let mut module = session.verify_module(&req).expect("checked target");
+    let mut theorem = module.theorem("Submission.answer");
+    let applied = theorem.check_application(&argument, "Lifted");
+    assert_eq!(applied.code, "matched", "{:?}", applied.reason);
+    assert!(
+        applied
+            .goal_references
+            .unwrap()
+            .contains(&("Lifted".into(), "Foundation".into()))
+    );
+    assert!(
+        applied
+            .goal_axioms
+            .unwrap()
+            .contains(&"alternative".to_owned())
+    );
+    assert_eq!(
+        theorem.check_application(&argument, "Not").matches_goal,
+        Some(false)
+    );
+    assert_eq!(
+        theorem.check_application(&foreign, "Lifted").outcome,
+        Outcome::Incomplete
+    );
+    Ok(())
 }
 
 #[test]

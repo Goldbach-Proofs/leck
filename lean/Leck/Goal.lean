@@ -134,6 +134,26 @@ private partial def firstDifference (spec actual : Kernel.Environment) (todo : L
   if actual.find? n != some original then return some n
   return firstDifference spec actual (original.getUsedConstantsAsSet.toList ++ rest) (seen.insert n)
 
+/-- Apply a foundation constant to the issued expression without invoking the elaborator.
+    The kernel witness will check the resulting proposition in the theorem's environment. -/
+def applyGoalOperator (foundation : Environment) (actual : Kernel.Environment)
+    (goal : Goal) (operator : String) : Except String Goal := do
+  let n := operator.toName
+  let some idx := foundation.getModuleIdxFor? n | throw s!"unknown foundation operator: {operator}"
+  let some decl := foundation.toKernelEnv.find? n | throw s!"missing foundation operator: {operator}"
+  unless !n.isAnonymous && n.toString == operator && decl.levelParams.isEmpty &&
+      !decl.isUnsafe && !decl.isPartial && (decl.type matches .forallE _ (.sort .zero) (.sort .zero) _) do
+    throw s!"expected a monomorphic foundation constant of type Prop → Prop: {operator}"
+  if let some different := firstDifference foundation.toKernelEnv actual [n] then
+    throw s!"different or hidden operator declaration: {different}"
+  let (axs, _) ← auditDeclaration foundation.toKernelEnv n
+  let refs := if goal.references.any (·.1 == n) then goal.references
+    else (goal.references.push (n, foundation.header.moduleNames[idx.toNat]!)).qsort (fun a b => Name.lt a.1 b.1)
+  return { goal with
+    type := mkApp (mkConst n) goal.type
+    references := refs
+    axioms := (goal.axioms ++ axs).toList.eraseDups.toArray.qsort Name.lt }
+
 unsafe def checkGoalContext (ctx : GoalContext) (goal : Goal) (actual : Kernel.Environment) : IO (Option String) := do
   let spec ← importContext ctx false
   try
