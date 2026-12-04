@@ -50,7 +50,7 @@ private partial def expandLocalMatchers (base : Kernel.Environment) (elaborated 
     (e : Expr) : Expr :=
   e.replace fun
     | .const n us => do
-      guard (Meta.isMatcherCore elaborated n && (base.find? n).isNone)
+      guard ((base.find? n).isNone && (Meta.isMatcherCore elaborated n || isSparseCasesOn elaborated n))
       let some (.defnInfo d) := elaborated.toKernelEnv.find? n | none
       guard (d.safety == .safe)
       return expandLocalMatchers base elaborated (d.value.instantiateLevelParams d.levelParams us)

@@ -110,6 +110,13 @@ fn frozen_goals_with_nested_polymorphic_matches() -> Result<()> {
     issuer.reuse_goal_environment(std::num::NonZeroUsize::MIN)?;
     let goal = issuer.prepare_goal(term)?;
     assert_eq!(goal.key(), issuer.prepare_goal_fresh(term)?.key());
+    // Matching two discriminants may emit a sparse cases-on helper inside the matcher.
+    let sparse = "∀ a b : Sum Nat Nat, (match a, b with \
+                  | .inl x, .inr y => x = y | .inr x, .inl y => x = y | _, _ => False) → True";
+    assert_eq!(
+        issuer.prepare_goal(sparse)?.key(),
+        issuer.prepare_goal_fresh(sparse)?.key()
+    );
     goal.save(&receipt)?;
     drop(issuer);
 
