@@ -202,8 +202,9 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
   let goalEnv := issuerEnvironment config (← IO.mkRef none)
   -- With no explicit baseline, goal issuance uses Init while module replay starts empty.
+  let defaultOperatorSlot ← IO.mkRef none
   let operatorFoundation : IO Environment := if config.foundation.isEmpty then
-    issuerEnvironment config (← IO.mkRef none) false else pure basis
+    issuerEnvironment config defaultOperatorSlot false else pure basis
   let state ← IO.mkRef {basis, pinned, foundation := basis, goalEnvironment := goalEnv : WorkerState}
   writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat
