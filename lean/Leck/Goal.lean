@@ -43,6 +43,19 @@ private partial def universeNames (stx : Syntax) (inLevel := false) (names : Arr
     result := universeNames stx.getArgs[i] level result
   return result
 
+/-- A matcher created while elaborating the issued term has no name in another environment.
+    Inline its checked definition at the actual universe levels. Imported matchers keep their
+    identity, and other new declarations still have to pass the original foundation check. -/
+private partial def expandLocalMatchers (base : Kernel.Environment) (elaborated : Environment)
+    (e : Expr) : Expr :=
+  e.replace fun
+    | .const n us => do
+      guard ((base.find? n).isNone && (Meta.isMatcherCore elaborated n || isSparseCasesOn elaborated n))
+      let some (.defnInfo d) := elaborated.toKernelEnv.find? n | none
+      guard (d.safety == .safe)
+      return expandLocalMatchers base elaborated (d.value.instantiateLevelParams d.levelParams us)
+    | _ => none
+
 /-- Parse one term from the authoritative input and elaborate its syntax tree in the supplied
     foundation. Never execute the input as a sequence of commands. -/
 unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
@@ -80,7 +93,7 @@ unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
     | throw <| IO.userError "goal did not elaborate to a proposition"
   -- Elaborators can introduce auxiliary declarations. A portable goal must type-check
   -- using only its original foundation, independent of temporary elaborator state.
-  let proposition := declaration.type
+  let proposition := expandLocalMatchers env.toKernelEnv st.env declaration.type
   let check := Declaration.defnDecl {
     name, levelParams := declaration.levelParams, type := mkSort .zero, value := proposition
     hints := .abbrev, safety := .safe }
