@@ -14,6 +14,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+#[derive(Debug)]
+struct PreparingGoal;
+
+impl std::fmt::Display for PreparingGoal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("preparing the expected proposition")
+    }
+}
+
 #[derive(Parser)]
 #[command(about = "Verify independent requests in one reusable Lean session")]
 struct Args {
@@ -115,7 +124,9 @@ fn execute(
         _ => None,
     };
     let issued = match (&op, text.as_deref()) {
-        (Operation::Match { context: None, .. }, Some(t)) => Some(session.prepare_goal(t)?),
+        (Operation::Match { context: None, .. }, Some(t)) => {
+            Some(session.prepare_goal(t).context(PreparingGoal)?)
+        }
         _ => None,
     };
     let verified = match imports {
@@ -140,7 +151,8 @@ fn execute(
             let contextual;
             let reference = if let Some(name) = &context {
                 contextual = module
-                    .prepare_imported_goal(name, text.as_deref().context("missing proposition")?)?;
+                    .prepare_imported_goal(name, text.as_deref().context("missing proposition")?)
+                    .context(PreparingGoal)?;
                 &contextual
             } else {
                 shared_goal.or(issued.as_ref()).context("missing goal")?
@@ -164,9 +176,10 @@ fn execute(
                             .collect::<Vec<_>>()
                             .join(" → ");
                         let goal = match &context {
-                            Some(name) => module.prepare_imported_goal(name, &effective)?,
-                            None => module.prepare_goal(&effective)?,
-                        };
+                            Some(name) => module.prepare_imported_goal(name, &effective),
+                            None => module.prepare_goal(&effective),
+                        }
+                        .context(PreparingGoal)?;
                         let checked = module.theorem(&theorem).check_with_policy(&goal, input);
                         (serde_json::to_value(&checked)?, checked.exit_code())
                     }
@@ -209,8 +222,13 @@ fn process_line(
         .and_then(|v| Ok(serde_json::from_value(v)?))
         .and_then(|op| execute(session, pin, args, base, op, goal));
     let (report, status, pinned) = result.unwrap_or_else(|e| {
+        let (stage, code) = if e.is::<PreparingGoal>() {
+            ("goal", "goal_error")
+        } else {
+            ("request", "request_error")
+        };
         (
-            json!({"outcome":Outcome::Incomplete,"code":"request_error","reason":format!("{e:#}")}),
+            json!({"outcome":Outcome::Incomplete,"stage":stage,"code":code,"reason":format!("{e:#}")}),
             2,
             0,
         )

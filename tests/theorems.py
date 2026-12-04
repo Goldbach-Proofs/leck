@@ -17,7 +17,12 @@ def check_foundation_views(tmp, project, sysroot):
     lib.mkdir()
     source = project / "Authority.lean"
     source.write_text(
-        'import Lean\nnotation "issuerGoal" => (True ∧ True)\n'
+        'import Lean\nopen Lean Elab Term Meta\nnotation "issuerGoal" => (True ∧ True)\n'
+        'elab "temporaryAxiomProof" : term => do\n'
+        '  let ax := `GoalTest.temporaryAxiom\n'
+        '  addDecl (.axiomDecl {name := ax, levelParams := [], type := mkConst ``True, isUnsafe := false})\n'
+        '  let thm ← mkAuxLemma [] (mkConst ``True) (mkConst ax) (cache := false)\n'
+        '  return mkConst thm\n'
         'initialize markIssuerImport : Unit ← do\n'
         '  if let some path ← IO.getEnv "LECK_TEST_ISSUER_MARKER" then\n'
         '    IO.FS.withFile path .append fun out => out.putStrLn "initialized"\n')
@@ -47,6 +52,9 @@ def check_foundation_views(tmp, project, sysroot):
             module.rename(lib / "hidden.olean")
             request({"foundationGoal": goal}, "issued")
             assert output.read_bytes() == expected
+            request({"foundationGoal": {**goal, "text": "(⟨1, by omega⟩ : Fin 3).val = 1"}}, "issued")
+            request({"foundationGoal": {**goal, "text":
+                "(⟨0, temporaryAxiomProof⟩ : {n : Nat // True}) = ⟨0, True.intro⟩"}}, "goalError")
             request({"foundationGoal": {**goal, "text": "unknownIssuerName"}}, "goalError")
             request({"foundationGoal": {**goal, "text": "issuerGoal ∧ True"}}, "issued")
             assert marker.read_text().splitlines() == ["initialized"]
