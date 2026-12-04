@@ -43,17 +43,35 @@ private partial def universeNames (stx : Syntax) (inLevel := false) (names : Arr
     result := universeNames stx.getArgs[i] level result
   return result
 
-/-- A matcher created while elaborating the issued term has no name in another environment.
-    Inline its checked definition at the actual universe levels. Imported matchers keep their
-    identity, and other new declarations still have to pass the original foundation check. -/
-private partial def expandLocalMatchers (base : Kernel.Environment) (elaborated : Environment)
-    (e : Expr) : Expr :=
-  e.replace fun
+/-- Only checked theorem bodies and pattern-matching machinery created while elaborating
+    this term can be substituted. In particular an axiom has no body to substitute. -/
+private def portableAuxValue? (env : Environment) (c : ConstantInfo) : Option Expr :=
+  match c with
+  | .thmInfo t => some t.value
+  | .defnInfo d =>
+    if d.safety == .safe && (Meta.isMatcherCore env d.name || isSparseCasesOn env d.name)
+    then some d.value else none
+  | _ => none
+
+/-- Cache generic bodies for this issuance only. Instantiate a body at each occurrence's
+    universe levels. Imported declarations retain their identity in the frozen expression. -/
+private partial def expandGoalAuxiliaries (base : Kernel.Environment) (elaborated : Environment)
+    (e : Expr) : StateM (NameMap (List Name × Expr)) Expr := do
+  let mut changed := false
+  for n in e.getUsedConstants do
+    if (base.find? n).isSome then continue
+    unless (← get).contains n do
+      let some decl := elaborated.toKernelEnv.find? n | continue
+      let some value := portableAuxValue? elaborated decl | continue
+      let body ← expandGoalAuxiliaries base elaborated value
+      modify (·.insert n (decl.levelParams, body))
+    changed := true
+  if !changed then return e
+  let bodies ← get
+  return e.replace fun
     | .const n us => do
-      guard ((base.find? n).isNone && (Meta.isMatcherCore elaborated n || isSparseCasesOn elaborated n))
-      let some (.defnInfo d) := elaborated.toKernelEnv.find? n | none
-      guard (d.safety == .safe)
-      return expandLocalMatchers base elaborated (d.value.instantiateLevelParams d.levelParams us)
+      let (params, body) ← bodies.find? n
+      return body.instantiateLevelParams params us
     | _ => none
 
 /-- Parse one term from the authoritative input and elaborate its syntax tree in the supplied
@@ -93,7 +111,7 @@ unsafe def prepareGoal (env : Environment) (text : String) : IO Goal := do
     | throw <| IO.userError "goal did not elaborate to a proposition"
   -- Elaborators can introduce auxiliary declarations. A portable goal must type-check
   -- using only its original foundation, independent of temporary elaborator state.
-  let proposition := expandLocalMatchers env.toKernelEnv st.env declaration.type
+  let proposition := (expandGoalAuxiliaries env.toKernelEnv st.env declaration.type).run' {}
   let check := Declaration.defnDecl {
     name, levelParams := declaration.levelParams, type := mkSort .zero, value := proposition
     hints := .abbrev, safety := .safe }

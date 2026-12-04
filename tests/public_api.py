@@ -124,6 +124,13 @@ def suite(tmp):
     assert [(r["id"], r["report"]["outcome"]) for r in rows[1:]] == [
         (None, "incomplete"), ("missing", "incomplete"), ("different", "rejected"), ("reading", "verified")]
 
+    (lab / "invalid-goal.txt").write_text("MissingIssuerGoal")
+    requests.write_text(json.dumps(dict(good, expect="invalid-goal.txt")) + "\n" + json.dumps(good) + "\n")
+    _, failed_goal, recovered = batch(requests, 2)
+    failure = failed_goal["report"]
+    assert (failure["stage"], failure["code"]) == ("goal", "goal_error") and "MissingIssuerGoal" in failure["reason"]
+    assert recovered["report"]["matches_goal"]
+
     spec = lab / "Lab/Spec.lean"
     spec.write_text(spec.read_text().replace("r.value = 0", "r.value + 0 = 0"))
     revised = match("Lab.answer", "expected.txt", "--context", "+Lab.Spec")
