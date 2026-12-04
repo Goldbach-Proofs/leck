@@ -180,31 +180,50 @@ private def classifyImports (config : WorkerConfig) (pinned : NameSet) (req : Im
   finally
     searchPathRef.set oldPath
 
-private unsafe def issuerEnvironment (config : WorkerConfig) (slot : IO.Ref (Option Environment))
-    (loadExts : Bool := true) :
-    IO Environment := do
-  if let some env ← slot.get then return env
-  let original ← searchPathRef.get
-  try
-    searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
-    if loadExts then enableInitializersExecution
-    let env ← goalEnvironment config.foundation loadExts
-    slot.set (some env)
-    return env
-  finally searchPathRef.set original
+/-- Memoize the issuer view after successful initialization. Replacing the action also
+    releases its reference to the intermediate import state. Requests run serially. -/
+private unsafe def issuerEnvironment (config : WorkerConfig) (prepare : IO Environment)
+    (loadExts : Bool := true) : IO (IO Environment) := do
+  let slot ← IO.mkRef (Sum.inl prepare : Sum (IO Environment) Environment)
+  return do
+    match ← slot.get with
+    | .inr env => return env
+    | .inl load =>
+      let original ← searchPathRef.get
+      try
+        searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
+        if loadExts then enableInitializersExecution
+        let env ← load
+        slot.set (.inr env)
+        return env
+      finally searchPathRef.set original
+
+private unsafe def workerFoundation (config : WorkerConfig) : IO (Environment × IO Environment) := do
+  searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
+  if config.foundation.isEmpty then
+    return (← mkEmptyEnvironment, ← issuerEnvironment config (goalEnvironment #[]))
+  let imports : Array Import := config.foundation.map fun n => {module := n.toName}
+  if imports.any (·.module.isAnonymous) then
+    throw <| IO.userError "import failed, trying to import module with anonymous name"
+  -- Both views use Lean's importModules stages on exactly the same pinned module data.
+  let (raw, basis) ← withImporting do
+    let (_, raw) ← (importModulesCore imports).run
+    let basis ← finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := false)
+    pure (raw, basis)
+  let issuer ← issuerEnvironment config (withImporting <|
+    finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := true))
+  return (basis, issuer)
 
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
 unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
     (onGoal : Option GoalPolicy := none) (inspector : Option TheoremInspector := none) : IO Unit := do
   let input ← IO.getStdin
   let config : WorkerConfig ← decode (← input.getLine)
-  let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
+  let (basis, goalEnv) ← workerFoundation config
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
-  let goalEnv := issuerEnvironment config (← IO.mkRef none)
   -- With no explicit baseline, goal issuance uses Init while module replay starts empty.
-  let defaultOperatorSlot ← IO.mkRef none
-  let operatorFoundation : IO Environment := if config.foundation.isEmpty then
-    issuerEnvironment config defaultOperatorSlot false else pure basis
+  let operatorFoundation : IO Environment ← if config.foundation.isEmpty then
+    issuerEnvironment config (goalEnvironment #[] false) false else pure (pure basis)
   let state ← IO.mkRef {basis, pinned, foundation := basis, goalEnvironment := goalEnv : WorkerState}
   writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat

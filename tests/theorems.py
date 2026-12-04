@@ -12,10 +12,54 @@ import tempfile
 from integration import CLI, FIXTURE, WORKER, binding, command, row
 
 
+def check_foundation_views(tmp, project, sysroot):
+    lib = tmp / "issuer-lib"
+    lib.mkdir()
+    source = project / "Authority.lean"
+    source.write_text(
+        'import Lean\nnotation "issuerGoal" => (True ∧ True)\n'
+        'initialize markIssuerImport : Unit ← do\n'
+        '  if let some path ← IO.getEnv "LECK_TEST_ISSUER_MARKER" then\n'
+        '    IO.FS.withFile path .append fun out => out.putStrLn "initialized"\n')
+    module = lib / "Authority.olean"
+    command(["lean", "-o", module, source], project)
+    config = {"sysroot": sysroot, "basePath": [str(lib)], "foundation": ["Authority"]}
+    output = tmp / "issuer.goal"
+    goal = {"text": "issuerGoal", "output": str(output)}
+    subprocess.run([WORKER, "goal"], input=json.dumps({**config, **goal}) + "\n",
+                   text=True, cwd=project, check=True)
+    expected = output.read_bytes()
+    output.unlink()
+    marker = tmp / "issuer-initializations"
+    env = dict(os.environ, LECK_TEST_ISSUER_MARKER=str(marker))
+    with subprocess.Popen([WORKER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, env=env, cwd=project) as worker:
+        def request(message, state):
+            worker.stdin.write(json.dumps(message) + "\n")
+            worker.stdin.flush()
+            reply = json.loads(worker.stdout.readline())
+            assert reply["state"] == state, reply
+
+        try:
+            request(config, "ready")
+            assert not marker.exists()
+            # The worker must elaborate from the files it already pinned at startup.
+            module.rename(lib / "hidden.olean")
+            request({"foundationGoal": goal}, "issued")
+            assert output.read_bytes() == expected
+            request({"foundationGoal": {**goal, "text": "unknownIssuerName"}}, "goalError")
+            request({"foundationGoal": {**goal, "text": "issuerGoal ∧ True"}}, "issued")
+            assert marker.read_text().splitlines() == ["initialized"]
+        finally:
+            worker.stdin.close()
+    assert worker.returncode == 0
+
+
 def suite(tmp):
     project, store = tmp / "project", tmp / "store"
     shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns(".lake"))
     sysroot = subprocess.check_output(["lean", "--print-prefix"], cwd=project, text=True).strip()
+    check_foundation_views(tmp, project, sysroot)
     destination = str(tmp / "issued.goal")
     messages = [{"sysroot": sysroot, "basePath": [], "foundation": []},
                 {"foundationGoal": {"text": "UnknownFoundationName", "output": destination}},
