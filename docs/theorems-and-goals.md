@@ -83,6 +83,22 @@ The following outcomes can occur for the same compiled module.
 
 For `inspect`, success is `inspected` and there is no match field. Missing theorem names and non-theorem declarations yield `unknown_theorem` and `not_a_theorem`. Command-line syntax errors exit 2 and print usage on standard error. A killed process may have no final JSON.
 
+## Applying a proposition operator
+
+A theorem can also be matched against a named proposition operator applied to an issued goal.
+For example, given a checked module with a theorem of type `¬ P`:
+
+```rust
+let original = session.prepare_goal("P")?; // P is declared in the foundation
+let mut module = session.verify_module(&request).expect("verified module");
+let report = module.theorem("Example.refutation").check_application(&original, "Not");
+assert_eq!(report.matches_goal, Some(true));
+```
+
+The operator must be a safe, nonpartial, monomorphic constant of type `Prop → Prop` in the session foundation. The kernel checks the application to the original expression directly, including its universe parameters. The operator and its dependencies must have the same meaning in the theorem's environment. Use `check_application_with_policy` to run a named policy on the matched application. A missing capability or invalid operator produces an incomplete result.
+
+For an applied goal, `goal_application` records `operator`, the frozen `argument` key and its `argument_source`. The effective `goal` is the SHA-256 of the compact UTF-8 JSON array `["leck.goal.application.v1", operator, argument]`. The argument's cache hit is reported in `goal_cache_hit`. Applying the operator creates no second frozen object. An exact match continues to report its `goal_source`.
+
 ## Persisting a goal
 
 `Goal::save` writes the authoritative source description and the digest of the kernel object. `Session::load_goal` restores a compatible object from the trusted query store. For foundation-only goals, a missing object can be rebuilt if fresh elaboration reproduces its original digest. For a project-context goal, copy the matching query record and object, or reissue it using the independently verified specification. Changing the foundation or the specification requires new issuance. `prepare_goal_fresh` bypasses the shared source index for trusted foundation syntax that reads external state. [Shared records and objects](artifact-cache.md)

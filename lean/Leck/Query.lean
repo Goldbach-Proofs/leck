@@ -44,6 +44,7 @@ structure AuditFiles where
 structure TheoremRequest where
   theoremName : String
   goal : Option FilePath := none
+  goalOperator : Option String := none
   policyInput : Json := Json.null
   context : Option GoalContext := none
   importsCache : AuditFiles
@@ -100,7 +101,7 @@ unsafe def inspectTheoremWith (v : VerifiedModule) (req : InspectionRequest)
 
 unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
     (regions : IO.Ref (Array CompactedRegion))
-    (policy : Option GoalPolicy := none) : IO Json := do
+    (policy : Option GoalPolicy := none) (operatorFoundation : IO Environment := pure v.foundation) : IO Json := do
   let n := req.theoremName.toName
   let thm ← match ownedTheorem v n with
     | .ok thm => pure thm
@@ -165,10 +166,16 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
     ("writeImports", toJson writeImports), ("writeTarget", toJson writeTarget)]
   let some path := req.goal | return result "verified" "inspected" fields
   let expected : Goal ← mapObject regions path
-  let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields
   if let some ctx := req.context then
     if let some reason ← checkGoalContext ctx expected v.env then
       return result "incomplete" "context_mismatch" (("reason", toJson reason) :: fields)
+  let (expected, fields) ← match req.goalOperator with
+    | none => pure (expected, fields)
+    | some op =>
+      match applyGoalOperator (← operatorFoundation) v.env expected op with
+      | .ok applied => pure (applied, ("goalOperator", toJson op) :: fields)
+      | .error why => return result "incomplete" "invalid_goal_operator" (("reason", toJson why) :: fields)
+  let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields
   let witnessStart ← IO.monoMsNow
   mark "checking kernel witness"
   let yes ← match matchesGoal v.env thm expected with

@@ -180,14 +180,15 @@ private def classifyImports (config : WorkerConfig) (pinned : NameSet) (req : Im
   finally
     searchPathRef.set oldPath
 
-private unsafe def issuerEnvironment (config : WorkerConfig) (slot : IO.Ref (Option Environment)) :
+private unsafe def issuerEnvironment (config : WorkerConfig) (slot : IO.Ref (Option Environment))
+    (loadExts : Bool := true) :
     IO Environment := do
   if let some env ← slot.get then return env
   let original ← searchPathRef.get
   try
     searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
-    enableInitializersExecution
-    let env ← goalEnvironment config.foundation
+    if loadExts then enableInitializersExecution
+    let env ← goalEnvironment config.foundation loadExts
     slot.set (some env)
     return env
   finally searchPathRef.set original
@@ -200,6 +201,10 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let basis ← trustedEnvironment config.sysroot config.basePath config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
   let goalEnv := issuerEnvironment config (← IO.mkRef none)
+  -- With no explicit baseline, goal issuance uses Init while module replay starts empty.
+  let defaultOperatorSlot ← IO.mkRef none
+  let operatorFoundation : IO Environment := if config.foundation.isEmpty then
+    issuerEnvironment config defaultOperatorSlot false else pure basis
   let state ← IO.mkRef {basis, pinned, foundation := basis, goalEnvironment := goalEnv : WorkerState}
   writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
   repeat
@@ -229,7 +234,7 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
       else if let .ok request := message.getObjVal? "query" then
         let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
-        try writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal)
+        try writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal operatorFoundation)
         finally for region in (← regions.get).reverse do region.free
       else if let .ok request := message.getObjVal? "classifyImports" then
         writeReply (← classifyImports config pinned (← IO.ofExcept (fromJson? request)))

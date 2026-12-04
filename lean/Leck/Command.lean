@@ -16,7 +16,7 @@ unsafe def workerMain (args : List String) (policy : Option Policy := none)
     | ["version"] => IO.println Lean.githash
     | ["capabilities"] => IO.println <| (Json.mkObj [
         ("protocol", toJson 1), ("theoremQueries", toJson 2), ("pinnedImports", toJson 1),
-        ("foundationGoals", toJson 1), ("githash", toJson Lean.githash),
+        ("foundationGoals", toJson 1), ("goalApplications", toJson 1), ("githash", toJson Lean.githash),
         ("policy", toJson policy.isSome), ("modulePolicyId", toJson (if policy.isSome then some modulePolicyId else none)),
         ("goalPolicy", toJson onGoal.isSome), ("goalPolicyId", toJson (onGoal.map (·.id))),
         ("theoremInspectorId", toJson (inspector.map (·.id)))]).compress

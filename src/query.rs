@@ -24,6 +24,15 @@ pub struct GoalSource {
     pub context: Option<ContextBinding>,
 }
 
+/// A named foundation operator applied to an issued goal. The argument identifies
+/// both its source and its serialized kernel expression.
+#[derive(Debug, Serialize)]
+pub struct GoalApplication {
+    pub operator: String,
+    pub argument: String,
+    pub argument_source: GoalSource,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextBinding {
@@ -112,6 +121,8 @@ pub struct TheoremReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_source: Option<GoalSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_application: Option<GoalApplication>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub matches_goal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_cache_hit: Option<bool>,
@@ -164,6 +175,7 @@ impl TheoremReport {
             axioms: None,
             goal: None,
             goal_source: None,
+            goal_application: None,
             matches_goal: None,
             goal_cache_hit: None,
             audit: AuditStats::default(),
@@ -195,6 +207,7 @@ pub struct Session {
     lane: ResidentLane,
     lane_threads: usize,
     supports_foundation_goals: bool,
+    supports_goal_applications: bool,
     reuse_foundation_goals: bool,
     uses: usize,
     limits: SessionLimits,
@@ -344,6 +357,7 @@ impl Session {
             lane: ResidentLane::default(),
             lane_threads: 1,
             supports_foundation_goals: capabilities.foundation_goals == 1,
+            supports_goal_applications: capabilities.goal_applications == 1,
             reuse_foundation_goals: false,
             uses: 0,
             limits,
@@ -1016,14 +1030,29 @@ impl VerifiedTheorem<'_, '_> {
         })
     }
     pub fn inspect(&mut self) -> TheoremReport {
-        self.evaluate(None, None)
+        self.evaluate(None, None, None)
     }
     pub fn check(&mut self, goal: &Goal) -> TheoremReport {
-        self.evaluate(Some(goal), None)
+        self.evaluate(Some(goal), None, None)
     }
     /// Pass one request's JSON to the trusted worker's named goal policy.
     pub fn check_with_policy(&mut self, goal: &Goal, input: &Value) -> TheoremReport {
-        self.evaluate(Some(goal), Some(input))
+        self.evaluate(Some(goal), None, Some(input))
+    }
+    /// Check this theorem against a foundation operator of type `Prop → Prop`
+    /// applied to the frozen goal. No goal source is elaborated by this operation.
+    pub fn check_application(&mut self, goal: &Goal, operator: &str) -> TheoremReport {
+        self.evaluate(Some(goal), Some(operator), None)
+    }
+
+    /// Run the worker's named policy after the kernel matches the applied goal.
+    pub fn check_application_with_policy(
+        &mut self,
+        goal: &Goal,
+        operator: &str,
+        input: &Value,
+    ) -> TheoremReport {
+        self.evaluate(Some(goal), Some(operator), Some(input))
     }
     pub fn ty(&mut self) -> Result<String> {
         let r = self.inspect();
@@ -1035,7 +1064,12 @@ impl VerifiedTheorem<'_, '_> {
         r.ty.context("missing checked type")
     }
 
-    fn evaluate(&mut self, goal: Option<&Goal>, policy_input: Option<&Value>) -> TheoremReport {
+    fn evaluate(
+        &mut self,
+        goal: Option<&Goal>,
+        operator: Option<&str>,
+        policy_input: Option<&Value>,
+    ) -> TheoremReport {
         let start = Instant::now();
         let mut report = TheoremReport::initial(self.module.report.clone(), &self.name);
         report.goal_policy = PolicyResult {
@@ -1047,7 +1081,7 @@ impl VerifiedTheorem<'_, '_> {
             },
         };
         report.stage = if goal.is_some() { "match" } else { "inspect" }.into();
-        if let Err(e) = self.query(goal, policy_input, &mut report) {
+        if let Err(e) = self.query(goal, operator, policy_input, &mut report) {
             self.module.session.lane.exclusive().take();
             report.outcome = Outcome::Incomplete;
             report.code = "query_error".into();
@@ -1061,6 +1095,7 @@ impl VerifiedTheorem<'_, '_> {
     fn query(
         &mut self,
         goal: Option<&Goal>,
+        operator: Option<&str>,
         policy_input: Option<&Value>,
         out: &mut TheoremReport,
     ) -> Result<()> {
@@ -1071,8 +1106,25 @@ impl VerifiedTheorem<'_, '_> {
         );
         let mut context = None;
         let goal_path = if let Some(g) = goal {
-            out.goal = Some(g.key.clone());
-            out.goal_source = Some(g.source.clone());
+            if let Some(op) = operator {
+                ensure!(
+                    module.session.supports_goal_applications,
+                    "worker does not support applied goals"
+                );
+                out.goal = Some(hash(&serde_json::to_vec(&(
+                    "leck.goal.application.v1",
+                    op,
+                    &g.key,
+                ))?));
+                out.goal_application = Some(GoalApplication {
+                    operator: op.to_owned(),
+                    argument: g.key.clone(),
+                    argument_source: g.source.clone(),
+                });
+            } else {
+                out.goal = Some(g.key.clone());
+                out.goal_source = Some(g.source.clone());
+            }
             context = match module.goal_context(g) {
                 Ok(context) => context,
                 Err(reason) => {
@@ -1119,10 +1171,13 @@ impl VerifiedTheorem<'_, '_> {
         } else {
             None
         };
-        let request = json!({"query":{
+        let mut request = json!({"query":{
             "theoremName": self.name, "context": context, "policyInput": policy_input, "goal":goal_path,"importsCache":imports.paths(),
             "targetCache":owned.paths(), "shared":packs.as_ref().map(|p|p.paths()).unwrap_or_default()
         }});
+        if let Some(op) = operator {
+            request["query"]["goalOperator"] = json!(op);
+        }
         let lane = s
             .lane
             .exclusive()
@@ -1139,6 +1194,14 @@ impl VerifiedTheorem<'_, '_> {
             other => anyhow::bail!("invalid query response {other}"),
         };
         let f = &reply.fields;
+        if let Some(op) = operator
+            && (out.outcome == Outcome::Verified || f.get("matchesGoal").is_some())
+        {
+            ensure!(
+                f.get("goalOperator").and_then(Value::as_str) == Some(op),
+                "worker did not confirm the requested goal operator"
+            );
+        }
         out.code = f
             .get("code")
             .and_then(Value::as_str)

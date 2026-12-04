@@ -41,7 +41,8 @@ def package(dest):
             raise RuntimeError("worker toolchain differs from project")
         capabilities = json.loads(output(tree / "bin/leck-worker", "capabilities"))
         if (capabilities.get("protocol"), capabilities.get("theoremQueries"),
-                capabilities.get("policy"), capabilities.get("goalPolicy")) != (1, 2, False, False):
+                capabilities.get("policy"), capabilities.get("goalPolicy"),
+                capabilities.get("goalApplications")) != (1, 2, False, False, 1):
             raise RuntimeError("release worker does not implement the standard theorem query protocol")
         for file in ("LICENSE", "README.md", "lean-toolchain"):
             shutil.copy2(ROOT / file, tree / file)

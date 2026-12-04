@@ -8,10 +8,10 @@ On the Goldbach proof platform, kernel verification was the largest source of CI
 
 ## Install
 
-The v0.3.2 archive contains the Rust CLI and its matching native Lean worker for Linux x86-64 with glibc 2.39 or newer. The filename uses Rust's target name `x86_64-unknown-linux-gnu`. Select Lean **4.36.0** in your project and put both executables in the same directory on your path. Run these commands in the directory containing the two downloaded assets.
+The v0.3.3 archive contains the Rust CLI and its matching native Lean worker for Linux x86-64 with glibc 2.39 or newer. The filename uses Rust's target name `x86_64-unknown-linux-gnu`. Select Lean **4.36.0** in your project and put both executables in the same directory on your path. Run these commands in the directory containing the two downloaded assets.
 
 ```sh
-archive=leck-v0.3.2-x86_64-unknown-linux-gnu.tar.gz
+archive=leck-v0.3.3-x86_64-unknown-linux-gnu.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
 install -d "$HOME/.local/bin"
@@ -20,7 +20,7 @@ export PATH="$HOME/.local/bin:$PATH"
 leck --version
 ```
 
-The installation snippet uses Bash. To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.3.2) · [Pinned Lean toolchain](lean-toolchain)
+The installation snippet uses Bash. To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.3.3) · [Pinned Lean toolchain](lean-toolchain)
 
 ## Usage
 
