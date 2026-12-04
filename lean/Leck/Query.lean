@@ -101,7 +101,7 @@ unsafe def inspectTheoremWith (v : VerifiedModule) (req : InspectionRequest)
 
 unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
     (regions : IO.Ref (Array CompactedRegion))
-    (policy : Option GoalPolicy := none) : IO Json := do
+    (policy : Option GoalPolicy := none) (operatorFoundation : IO Environment := pure v.foundation) : IO Json := do
   let n := req.theoremName.toName
   let thm ← match ownedTheorem v n with
     | .ok thm => pure thm
@@ -172,7 +172,7 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   let (expected, fields) ← match req.goalOperator with
     | none => pure (expected, fields)
     | some op =>
-      match applyGoalOperator v.foundation v.env expected op with
+      match applyGoalOperator (← operatorFoundation) v.env expected op with
       | .ok applied => pure (applied, ("goalOperator", toJson op) :: fields)
       | .error why => return result "incomplete" "invalid_goal_operator" (("reason", toJson why) :: fields)
   let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields

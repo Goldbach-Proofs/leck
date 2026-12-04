@@ -177,9 +177,9 @@ structure FoundationGoal where
   output : FilePath
   deriving FromJson
 
-unsafe def goalEnvironment (foundation : Array String) : IO Environment := do
+unsafe def goalEnvironment (foundation : Array String) (loadExts : Bool := true) : IO Environment := do
   let roots := if foundation.isEmpty then #["Init"] else foundation
-  importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true)
+  importModules (roots.map fun n => {module := n.toName}) {} (loadExts := loadExts)
 
 unsafe def saveGoal (env : Environment) (r : FoundationGoal) : IO Unit := do
   let goal ← prepareGoal env r.text

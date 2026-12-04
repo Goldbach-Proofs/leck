@@ -122,7 +122,7 @@ fn resident_submissions_and_frozen_goals() -> Result<()> {
     let mut refutation = first.theorem("Submission.refutation");
     assert_eq!(refutation.check(&wrong).matches_goal, Some(false));
     let applied = refutation.check_application(&wrong, "Not");
-    assert_eq!(applied.code, "matched");
+    assert_eq!(applied.code, "matched", "{:?}", applied.reason);
     assert_eq!(applied.matches_goal, Some(true));
     assert!(applied.goal_source.is_none());
     let provenance = applied.goal_application.unwrap();
