@@ -21,6 +21,8 @@ Both commands also accept `--prepared MANIFEST` with one target. `--fresh` repla
 
 For a project context, Leck checks the compiled module and its dependency closure, gives Lean the private snapshots of those files, and uses the import view available to an ordinary consumer of the specification. Split modules use their exported interface. A goal binds the specification module's transitive replay key. To check it, the target must import that exact key. Leck also checks the meaning of referenced kernel declarations and their transitive references in the target's actual view. This covers two imports providing competing declarations with the same name.
 
+An expected proposition can contain a Lean `match`. Lean sometimes creates a local definition for a pattern match during elaboration. Leck expands that definition when freezing the proposition and checks the resulting expression in the original specification environment. A later process can load the frozen goal and compare it with a theorem whose matcher has a different generated name.
+
 A public judging service chooses the specification and any syntax extensions used for goal elaboration. The Lean kernel checks the resulting proposition. Native extensions, macros, elaborators and Lake configuration run as code in the environment selected by the operator. In a single local project the user already controls the project and can directly name an imported specification. [Trust and prepared inputs](integration.md)
 
 ## Issue several goals under one foundation

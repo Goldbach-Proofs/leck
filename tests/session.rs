@@ -85,6 +85,54 @@ fn portable_goal_requires_the_issued_specification() -> Result<()> {
 
 #[test]
 #[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
+fn frozen_goals_with_nested_polymorphic_matches() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let term = "∀ (α : Type u) (v : Option (Option α)) (d : α), \
+                (match v with | some (some x) => x | _ => d) = Option.elim v d (fun i => i.getD d)";
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"test\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    fs::write(
+        root.join("Submission.lean"),
+        format!(
+            "theorem Submission.answer : {term} := by\n  intro α v d\n  cases v with\n  | none => rfl\n  | some i => cases i <;> rfl\n"
+        ),
+    )?;
+    let candidate = request(root, &root.join("store"));
+    let receipt = root.join("expected.json");
+    let mut issuer = Session::open(&candidate)?;
+    issuer.reuse_goal_environment(std::num::NonZeroUsize::MIN)?;
+    let goal = issuer.prepare_goal(term)?;
+    assert_eq!(goal.key(), issuer.prepare_goal_fresh(term)?.key());
+    goal.save(&receipt)?;
+    drop(issuer);
+
+    let mut reader = Session::open(&candidate)?;
+    let restored = reader.load_goal(&receipt)?;
+    let wrong = reader.prepare_goal(&term.replace("Option.elim v d (fun i => i.getD d)", "d"))?;
+    let mut module = reader.verify_module(&candidate).expect("verified target");
+    let mut theorem = module.theorem("Submission.answer");
+    let report = theorem.check(&restored);
+    assert_eq!(report.matches_goal, Some(true), "{:?}", report.reason);
+    assert!(
+        report
+            .goal_references
+            .unwrap()
+            .iter()
+            .all(|(n, _)| !n.starts_with("Leck.expectedGoal"))
+    );
+    assert_eq!(theorem.check(&wrong).matches_goal, Some(false));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
 fn resident_submissions_and_frozen_goals() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let file = temp.path().join("goal.json");
