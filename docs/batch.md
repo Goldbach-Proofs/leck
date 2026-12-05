@@ -55,6 +55,7 @@ The runner uses `reference.source().implication_text(&premises)` to preserve lin
 | `--authority MANIFEST` | Use a controller-owned manifest's foundation to open the session. The default is the pinned toolchain with no additional trusted roots. |
 | `--pin-imports MANIFEST` | Select its foundation and privately retain its verified dependency closure. |
 | `--warm-imports MANIFEST` | Pin the same closure and load its ordered prefix into the first worker during setup. |
+| `--reuse-goal-environment` | Reuse the worker's syntax environment for new foundation goals. Each goal starts in a fresh elaboration state. |
 | `--max-requests N` | Replace the worker between requests after the configured number of target uses. The default is 16. |
 | `--jobs N`, `--threads-per-module N` | Control module and intra-module replay parallelism within each request. Both default to 1 in this example. |
 
