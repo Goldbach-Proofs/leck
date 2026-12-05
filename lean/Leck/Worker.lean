@@ -238,7 +238,7 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
           searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
           let env ← goalEnv
           let parsed : Except IO.Error Goal ←
-            try pure (.ok (← prepareGoal env goal.text)) catch e => pure (.error e)
+            try pure (.ok (← prepareGoal env goal.text goal.limits)) catch e => pure (.error e)
           match parsed with
           | .error e => writeReply (workerError e "goalError")
           | .ok value =>

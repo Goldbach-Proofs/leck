@@ -21,7 +21,9 @@ Both commands also accept `--prepared MANIFEST` with one target. `--fresh` repla
 
 For a project context, Leck checks the compiled module and its dependency closure, gives Lean the private snapshots of those files, and uses the import view available to an ordinary consumer of the specification. Split modules use their exported interface. A goal binds the specification module's transitive replay key. To check it, the target must import that exact key. Leck also checks the meaning of referenced kernel declarations and their transitive references in the target's actual view. This covers two imports providing competing declarations with the same name.
 
-Expected propositions can use pattern matching and tactics in proof arguments, including `(⟨1, by omega⟩ : Fin 3).val = 1`. Leck expands locally generated matchers and checked auxiliary theorem bodies before freezing the proposition. The kernel checks the resulting expression in the original specification environment, and the axiom audit follows the references in that expression. A newly introduced axiom cannot become part of the foundation through an auxiliary proof.
+Expected propositions can use pattern matching, tactics in proof arguments and local recursive definitions. Leck first elaborates the usual axiom header. If Lean leaves metavariables in that declaration, Leck retries in a fresh command state with a temporary theorem of type `P → True` and proof `fun _ => True.intro`. Lean can lift local recursive definitions in a theorem header. Leck takes the domain `P` and expands its newly generated safe definitions and checked auxiliary proofs. A single or mutually recursive `let rec` can therefore appear in a reference.
+
+The kernel checks that the extracted expression has type `Prop` in the **original** specification environment. The axiom audit follows its actual references. The temporary theorem and its proof are discarded. Matching a submission still requires its own kernel witness.
 
 A public judging service chooses the specification and any syntax extensions used for goal elaboration. The Lean kernel checks the resulting proposition. Native extensions, macros, elaborators and Lake configuration run as code in the environment selected by the operator. In a single local project the user already controls the project and can directly name an imported specification. [Trust and prepared inputs](integration.md)
 
@@ -40,6 +42,29 @@ first use and owns the environment for the lifetime of the session. Each call to
 `Leck.prepareGoal env text` starts a fresh elaborator state. The independently
 verified target is available through `verified.env`.
 
+### Goal elaboration limits
+
+Lean 4.36 defaults to 200,000 heartbeats per command and a recursion depth of 512.
+For a reference that exhausts either limit, set the corresponding option on `match`.
+
+```sh
+leck match +Lab.Proof --theorem Lab.answer --expect expected.txt \
+  --context +Lab.Spec --goal-max-heartbeats 400000 --goal-max-rec-depth 1024
+```
+
+Rust clients can set either limit on a session.
+
+```rust
+session.set_goal_limits(leck::GoalLimits {
+    max_rec_depth: Some(1024),
+    ..Default::default()
+})?;
+```
+
+These settings apply to fresh, resident and specification-module goal elaboration. Omit a setting for Lean's default. An explicit zero disables that Lean limit. A worker must advertise `goalLimits` to accept overrides. Budget exhaustion gives an incomplete result.
+
+Explicit settings travel in `goal_source.limits` and select a separate goal cache entry, since elaborators and tactics can observe their options. Default settings retain the existing source format and cache keys. A saved goal can be loaded from its exact cached object under any limits. Rebuilding a missing object requires the limits recorded at issuance and the same resulting digest.
+
 ## What establishes a match?
 
 ```mermaid
@@ -53,7 +78,9 @@ flowchart LR
     Y --> P["Optional named host policy"]
 ```
 
-Leck constructs a fresh theorem declaration whose type is the supplied proposition and whose value is the selected theorem, applied to the corresponding universe parameters. Lean checks it using definitional equality. Universe parameters bind positionally. Pretty-printed types are for people. Comparing strings would miss valid definitional equalities.
+Leck constructs a fresh theorem declaration whose type is the supplied proposition and whose value is the selected theorem, applied to its universe parameters. Lean checks it using definitional equality. A one-to-one renaming can change both the names and declaration order of universes. For example, a goal mentioning `Type u` then `Type v` can match a theorem declared with `.{v,u}`. The number of universe parameters must agree.
+
+Leck tries declaration order and first occurrence in the types, then uses kernel equality to prune alternative alignments. Every successful match checks a fully polymorphic kernel witness. Exhausting the 256-step fallback search produces an incomplete result. A goal policy receives the original proposition with its universe parameter list aligned to the theorem.
 
 A goal policy runs after a successful witness. It can veto the operation or attach an application receipt. Its result cannot change the proposition that was checked. For a proof of a refutation, pass the full negated proposition. For a theorem with premises, pass the full implication. The caller decides the relationship between that effective proposition and its original question.
 

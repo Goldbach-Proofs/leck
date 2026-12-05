@@ -19,7 +19,8 @@ structure VerifiedModule where
   /-- A flat import union in which every occurrence of a declaration has identical content. -/
   uniformImports : Bool
 
-/-- A policy may refuse or annotate a successful witness for the caller's explicit goal. -/
+/-- A policy may refuse or annotate a successful witness for the caller's explicit goal.
+    The goal's universe parameters correspond positionally to the theorem's level parameters. -/
 structure GoalPolicy where
   id : String
   check : VerifiedModule → TheoremVal → Goal → Array Name → Json → IO (Except String Json)
@@ -178,11 +179,11 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields
   let witnessStart ← IO.monoMsNow
   mark "checking kernel witness"
-  let yes ← match matchesGoal v.env thm expected with
-    | .ok yes => pure yes
+  let aligned ← match matchGoal? v.env thm expected with
+    | .ok goal => pure goal
     | .error e => return result "incomplete" "kernel_error" (("reason", toJson (← (e.toMessageData {}).toString)) :: fields)
-  let fields := [("matchesGoal", toJson yes), ("witnessMs", toJson ((← IO.monoMsNow) - witnessStart))] ++ fields
-  unless yes do return result "rejected" "goal_mismatch" fields
+  let fields := [("matchesGoal", toJson aligned.isSome), ("witnessMs", toJson ((← IO.monoMsNow) - witnessStart))] ++ fields
+  let some expected := aligned | return result "rejected" "goal_mismatch" fields
   let some host := policy | return result "verified" "matched" fields
   let policyStart ← IO.monoMsNow
   mark "checking host policy"

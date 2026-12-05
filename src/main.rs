@@ -34,6 +34,12 @@ enum Command {
         /// JSON input for a trusted worker's named goal policy, scoped to this match.
         #[arg(long, value_name = "FILE")]
         policy_input: Option<PathBuf>,
+        /// Lean heartbeat limit when elaborating the expected proposition (0 disables the limit).
+        #[arg(long, value_name = "N")]
+        goal_max_heartbeats: Option<u32>,
+        /// Lean recursion depth when elaborating the expected proposition (0 disables the limit).
+        #[arg(long, value_name = "N")]
+        goal_max_rec_depth: Option<u32>,
     },
 }
 
@@ -225,6 +231,7 @@ fn query(
     expect: Option<PathBuf>,
     context: Option<String>,
     policy_file: Option<PathBuf>,
+    limits: leck::GoalLimits,
 ) -> ExitCode {
     let setup = || -> Result<_> {
         let policy = policy_file
@@ -241,12 +248,13 @@ fn query(
         Ok((request(&args.input, None)?, context, policy))
     };
     let report = match setup() {
-        Ok((req, context, policy)) => leck::query_theorem_in(
+        Ok((req, context, policy)) => leck::query_theorem_with_goal_limits(
             &req,
             &args.theorem,
             expect.as_deref(),
             context,
             policy.as_ref(),
+            limits,
         ),
         Err(e) => TheoremReport::incomplete(&args.theorem, "setup", format!("{e:#}")),
     };
@@ -280,12 +288,23 @@ fn main() -> ExitCode {
             }
         },
         Command::Verify(args) => verify(args),
-        Command::Inspect(args) => query(args, None, None, None),
+        Command::Inspect(args) => query(args, None, None, None, leck::GoalLimits::default()),
         Command::Match {
             query: args,
             expect,
             context,
             policy_input,
-        } => query(args, Some(expect), context, policy_input),
+            goal_max_heartbeats,
+            goal_max_rec_depth,
+        } => query(
+            args,
+            Some(expect),
+            context,
+            policy_input,
+            leck::GoalLimits {
+                max_heartbeats: goal_max_heartbeats,
+                max_rec_depth: goal_max_rec_depth,
+            },
+        ),
     }
 }

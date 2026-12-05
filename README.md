@@ -1,36 +1,39 @@
 # Leck
 
-Leck is an incremental proof checker for Lean 4. It replays compiled declarations in the Lean kernel, audits the axioms of a named theorem and checks whether that theorem proves a proposition you supply. Independent modules and independent work within a single module can run in parallel.
+Leck is an incremental verifier for Lean 4 with a CLI and a Rust SDK. Give it a submitted module, a theorem name and an independently supplied proposition. It replays declarations with Lean's kernel, checks that the submitted module owns the theorem and that the theorem proves your proposition, and reports the axioms the proof depends on.
+
+Collaborative mathematics CI can share verified dependencies across jobs. AI prover teams can evaluate candidates or use verdicts in reinforcement learning, and competition judges can check entries against fixed problems. The CLI also handles one-off checks. Each worker must match the project's pinned Lean toolchain.
 
 ## Why Leck exists
 
-On the Goldbach proof platform, kernel verification was the largest source of CI load. Hundreds of submissions could share a library of 803 modules. Lake already had their compiled files, yet replaying the same dependencies in the kernel could take about 25 minutes on one core. We wanted a result that another job, checkout or machine could reuse, and a way to use more than one core when the remaining work was concentrated in a single module. [Original verifier](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/67349d60ea6c30fe82b0d548d275b6add5f7aaed/deploy/jenkins/verify_proof.py#L40-L43) · [Measured workloads and baseline](https://github.com/Goldbach-Proofs/leck/blob/v0.3.0/tests/compat/goldbach/resident-results.md)
+On the Goldbach proof platform, hundreds of submissions could share a library of 803 modules. Lake had already compiled them. Replaying the same dependencies in the kernel could take about 25 minutes on one core, making verification the largest source of CI load. Leck lets another job, checkout or machine reuse a successful replay. [Original verifier](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/67349d60ea6c30fe82b0d548d275b6add5f7aaed/deploy/jenkins/verify_proof.py#L40-L43)
+
+In a single-core benchmark, a resident session judged ten distinct, precompiled proofs using those 803 previously verified imports and a frozen goal. Across three batches the median was **0.60 s per verdict**, with a median **9.35 s** of setup per batch. [Benchmark, cold-store timings and reproduction](https://github.com/Goldbach-Proofs/leck/blob/v0.3.0/tests/compat/goldbach/resident-results.md)
 
 ## Install
 
-The v0.3.5 archive contains the Rust CLI and its matching native Lean worker for Linux x86-64 with glibc 2.39 or newer. The filename uses Rust's target name `x86_64-unknown-linux-gnu`. Select Lean **4.36.0** in your project and put both executables in the same directory on your path. Run these commands in the directory containing the two downloaded assets.
+Download the Linux x86-64 archive and its `.sha256` file into an empty directory. Its filename uses Rust's `x86_64-unknown-linux-gnu` target name. The archive contains the CLI and matching native worker for glibc 2.39 or newer. Select Lean **4.36.0** in your project, then run these commands from the download directory. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/latest) · [Pinned Lean toolchain](lean-toolchain)
 
 ```sh
-archive=leck-v0.3.5-x86_64-unknown-linux-gnu.tar.gz
-sha256sum -c "$archive.sha256"
-tar -xzf "$archive"
+sha256sum -c leck-v*.tar.gz.sha256
+tar -xzf leck-v*.tar.gz
 install -d "$HOME/.local/bin"
-install -m 755 "${archive%.tar.gz}"/bin/{leck,leck-worker} "$HOME/.local/bin/"
+install -m 755 ./leck-v*/bin/{leck,leck-worker} "$HOME/.local/bin/"
 export PATH="$HOME/.local/bin:$PATH"
 leck --version
 ```
 
-The installation snippet uses Bash. To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.3.5) · [Pinned Lean toolchain](lean-toolchain)
+The installation snippet uses Bash. To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`.
 
 ## Usage
 
-Choose an explicit command.
-
-| Command | What it checks | Input |
+| Command | Operation | Input |
 | --- | --- | --- |
 | `leck verify` | The compiled declarations in the requested import graph | Whole Lake project, one module or source path, or a prepared manifest |
 | `leck inspect` | The checked type and transitive axioms of a theorem | One owning module and a fully qualified theorem name |
 | `leck match` | Whether the theorem proves exactly the supplied proposition, up to Lean's definitional equality | Same as `inspect`, plus a UTF-8 file containing one term |
+| `leck imports publish` | Verify shared imports and publish a snapshot that workers can mount read-only | Prepared dependency manifest and output directory |
+| `leck imports validate` | Check a transferred snapshot and its files against a trusted digest | Snapshot directory and expected SHA-256 |
 
 ### Check a project or module
 
@@ -42,7 +45,7 @@ leck verify Diamond/Main.lean --no-build --json
 leck verify +Diamond.Main -o Main.leck
 ```
 
-Lake builds missing or stale compiled files. `--no-build` asks Lake to require an up-to-date build. `--fresh` requests new kernel replay of each selected target. Imports can still reuse verified records. Point `--artifact-dir DIR` at a store whose writers you trust. [Artifact identity and sharing](docs/artifact-cache.md) · [Scheduling and thread limits](docs/parallel-replay.md)
+`--jobs` runs independent modules in parallel. `--threads-per-module` replays independent declaration groups within one module. Lake builds missing or stale compiled files. `--no-build` asks Lake to require an up-to-date build. `--fresh` requests new kernel replay of each selected target. Imports can still reuse verified records. Point `--artifact-dir DIR` at a store whose writers you trust. [Artifact identity and sharing](docs/artifact-cache.md) · [Scheduling and thread limits](docs/parallel-replay.md)
 
 ### Check one theorem against an independent specification
 
@@ -73,7 +76,14 @@ python3 prepare.py
 "$judge" --pin-imports library.json ./store --requests requests.jsonl
 ```
 
-The example reports setup once and a verdict for each request. Exit status is 0 for success, 1 for a completed refusal and 2 for incomplete work. In a batch, the highest status wins. [Batch input and output](docs/batch.md) · [Rust and Lean integration](docs/integration.md)
+The example reports setup once and a verdict for each request. Exit status is 0 for success, 1 for a completed refusal and 2 for incomplete work. In a batch, the highest status wins. [Batch input and output](docs/batch.md)
+
+### Embed a proof judge
+
+- **Share verified imports.** Processes can open the same immutable snapshot with `Session::open_readonly_imports`, including compiled modules and kernel certificates. [Publishing and validating snapshots](docs/pinned-imports.md#publish-imports-for-multiple-processes)
+- **Issue new goals in a resident worker.** `Session::reuse_goal_environment` loads the trusted foundation's syntax extensions once per worker and starts each goal with fresh elaboration state. [Goal environment lifetime](docs/theorems-and-goals.md#issue-several-goals-under-one-foundation)
+- **Check a refutation.** Given a frozen goal `P`, `theorem.check_application(&goal, "Not")` checks the submitted theorem against `¬ P` directly. [Proposition operators](docs/theorems-and-goals.md#applying-a-proposition-operator)
+- **Apply judging rules in Lean.** A `TheoremInspector` can read premises from a checked theorem. A `GoalPolicy` can enforce an axiom allowlist after a successful kernel match. [Native hooks and Rust integration](docs/integration.md#attach-a-host-policy)
 
 ## How replay works
 

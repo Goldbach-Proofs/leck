@@ -140,6 +140,126 @@ fn frozen_goals_with_nested_polymorphic_matches() -> Result<()> {
 
 #[test]
 #[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
+fn recursive_goals_and_renamed_universes_have_kernel_witnesses() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let recursive =
+        "let rec f : List Nat → Nat\n  | [] => 0\n  | _ :: xs => (f xs).succ\n∀ xs, f xs = f xs";
+    let poly = "∀ (α : Type x) (β : Type y), Nonempty α → Nonempty β → Nonempty α";
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"test\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    let header = recursive.replace('\n', "\n    ");
+    let implication = format!("True → False → (\n    {header})");
+    fs::write(
+        root.join("Submission.lean"),
+        format!(
+            "theorem Submission.recursive :\n    {header} := fun _ => rfl\n\
+         theorem Submission.withPremises : {implication} := fun _ h => h.elim\n\
+         theorem Submission.reversed.{{v,u}} : {} := fun _ _ a _ => a\n\
+         def Submission.secondType.{{u,v}} (_ : Type u) (B : Type v) : Type v := B\n\
+         theorem Submission.viaAlias.{{u,v}} : ∀ (A : Submission.secondType (Type u) (Type v))\n\
+           (B : Type u), Nonempty A → Nonempty B → Nonempty A := fun _ _ a _ => a\n\
+         theorem Submission.repeated.{{u,v}} : ∀ (A B : Type u) (_ : Type v),\n\
+           Nonempty A → Nonempty B → Nonempty A := fun _ _ _ a _ => a\n",
+            poly.replace("Type x", "Type u").replace("Type y", "Type v")
+        ),
+    )?;
+    let req = request(root, &root.join("store"));
+    let mut session = Session::open(&req)?;
+    session.reuse_goal_environment(std::num::NonZeroUsize::MIN)?;
+    let rec = session.prepare_goal(recursive)?;
+    assert_eq!(rec.key(), session.prepare_goal_fresh(recursive)?.key());
+    let wrong_rec = session.prepare_goal(&recursive.replace("= f xs", "= 0"))?;
+    let chain = session.prepare_goal(&implication)?;
+    let swapped = session.prepare_goal(&implication.replace("True → False", "False → True"))?;
+    let expected = session.prepare_goal(poly)?;
+    let wrong_poly = session.prepare_goal(&poly.replace("→ Nonempty α", "→ Nonempty β"))?;
+    let non_bijection = session.prepare_goal(
+        "∀ (A : Type x) (B : Type y) (_ : Type y), Nonempty A → Nonempty B → Nonempty A",
+    )?;
+    let mut module = session.verify_module(&req).expect("verified submission");
+    let mut theorem = module.theorem("Submission.recursive");
+    let report = theorem.check(&rec);
+    assert_eq!(report.matches_goal, Some(true), "{:?}", report.reason);
+    assert!(!report.goal_axioms.unwrap().iter().any(|s| s == "sorryAx"));
+    assert!(
+        report
+            .goal_references
+            .unwrap()
+            .iter()
+            .all(|(n, _)| !n.starts_with("Leck.expectedGoal"))
+    );
+    assert_eq!(theorem.check(&wrong_rec).matches_goal, Some(false));
+    let mut cut = module.theorem("Submission.withPremises");
+    assert_eq!(cut.check(&chain).matches_goal, Some(true));
+    assert_eq!(cut.check(&swapped).matches_goal, Some(false));
+    for name in ["Submission.reversed", "Submission.viaAlias"] {
+        let mut theorem = module.theorem(name);
+        let ok = theorem.check(&expected);
+        assert_eq!(ok.matches_goal, Some(true), "{name}: {:?}", ok.reason);
+        assert_eq!(theorem.check(&wrong_poly).matches_goal, Some(false));
+    }
+    assert_eq!(
+        module
+            .theorem("Submission.repeated")
+            .check(&non_bijection)
+            .matches_goal,
+        Some(false)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
+fn goal_limits_bind_cache_keys_and_portable_receipts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    let config = |store: &str| leck::SessionConfig::new(root, root.join(store));
+    let mut session = Session::new(config("first"))?;
+    let ordinary = session.prepare_goal("True")?;
+    assert!(
+        serde_json::to_value(ordinary.source())?
+            .get("limits")
+            .is_none()
+    );
+    session.reuse_goal_environment(std::num::NonZeroUsize::MIN)?;
+    let deep = vec!["True"; 320].join(" ∧ ");
+    assert!(session.prepare_goal(&deep).is_err());
+    let limits = leck::GoalLimits {
+        max_rec_depth: Some(2048),
+        ..Default::default()
+    };
+    session.set_goal_limits(limits)?;
+    let tuned = session.prepare_goal("True")?;
+    assert_ne!(ordinary.key(), tuned.key());
+    assert!(session.prepare_goal("True")?.cache_hit());
+    let g = session.prepare_goal(&deep)?;
+    assert_eq!(g.key(), session.prepare_goal_fresh(&deep)?.key());
+    let receipt = root.join("goal.json");
+    g.save(&receipt)?;
+    session.set_goal_limits(Default::default())?;
+    assert_eq!(ordinary.key(), session.prepare_goal("True")?.key());
+    assert!(session.prepare_goal(&deep).is_err());
+    assert_eq!(g.key(), session.load_goal(&receipt)?.key());
+    let mut other = Session::new(config("empty"))?;
+    assert!(other.load_goal(&receipt).is_err());
+    other.set_goal_limits(limits)?;
+    assert_eq!(g.key(), other.load_goal(&receipt)?.key());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
 fn resident_submissions_and_frozen_goals() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let file = temp.path().join("goal.json");

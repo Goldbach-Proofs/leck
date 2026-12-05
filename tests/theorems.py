@@ -18,6 +18,8 @@ def check_foundation_views(tmp, project, sysroot):
     source = project / "Authority.lean"
     source.write_text(
         'import Lean\nopen Lean Elab Term Meta\nnotation "issuerGoal" => (True ∧ True)\n'
+        'macro "recursiveIssuerGoal" : term => `(let rec f : List Nat → Nat\n'
+        '  | [] => 0\n  | _ :: xs => f xs\n f [] = 0)\n'
         'elab "temporaryAxiomProof" : term => do\n'
         '  let ax := `GoalTest.temporaryAxiom\n'
         '  addDecl (.axiomDecl {name := ax, levelParams := [], type := mkConst ``True, isUnsafe := false})\n'
@@ -53,8 +55,17 @@ def check_foundation_views(tmp, project, sysroot):
             request({"foundationGoal": goal}, "issued")
             assert output.read_bytes() == expected
             request({"foundationGoal": {**goal, "text": "(⟨1, by omega⟩ : Fin 3).val = 1"}}, "issued")
+            request({"foundationGoal": {**goal, "text": "recursiveIssuerGoal"}}, "issued")
+            for sort in ("Type _", "Sort _"):
+                request({"foundationGoal": {**goal, "text": f"∀ (α : {sort}), α = α"}}, "issued")
+            request({"foundationGoal": {**goal, "text":
+                "let rec even : Nat → Bool\n  | 0 => true\n  | .succ n => odd n,\n"
+                "  odd : Nat → Bool\n    | 0 => false\n    | .succ n => even n\neven 0 = true"}}, "issued")
             request({"foundationGoal": {**goal, "text":
                 "(⟨0, temporaryAxiomProof⟩ : {n : Nat // True}) = ⟨0, True.intro⟩"}}, "goalError")
+            request({"foundationGoal": {**goal, "text":
+                "let rec f : List Nat → Nat\n  | [] => 0\n  | _ :: xs => f xs\n"
+                "(⟨f [], temporaryAxiomProof⟩ : {n : Nat // True}) = ⟨0, True.intro⟩"}}, "goalError")
             request({"foundationGoal": {**goal, "text": "unknownIssuerName"}}, "goalError")
             request({"foundationGoal": {**goal, "text": "issuerGoal ∧ True"}}, "issued")
             assert marker.read_text().splitlines() == ["initialized"]
@@ -113,6 +124,14 @@ def suite(tmp):
                                   "--artifact-dir", store, "--json"], project,
                                  dict(os.environ, LECK_WORKER=str(legacy_worker)), status=2))
     assert refused["code"] == "setup_error" and "capability" in refused["reason"]
+    caps = json.loads(command([WORKER, "capabilities"], project))
+    caps.pop("goalLimits")
+    legacy_worker.write_text("#!/bin/sh\n[ \"$1\" = capabilities ] || exit 87\n"
+                             "printf '%s\\n' '" + json.dumps(caps) + "'\n")
+    refused = json.loads(command([CLI, "match", "+Diamond.One", "--theorem", "One.good", "--expect", goal,
+                                  "--goal-max-rec-depth", "1024", "--artifact-dir", store, "--json"], project,
+                                 dict(os.environ, LECK_WORKER=str(legacy_worker)), status=2))
+    assert refused["code"] == "setup_error" and "goal elaboration limits" in refused["reason"]
 
     legacy = FIXTURE.parent / "v010"
     old_store = tmp / "old-store"
@@ -143,6 +162,15 @@ def suite(tmp):
     warm = query("match", "Diamond/One.lean", "One.good", "--expect", moved, "--no-build")
     assert warm["goal"] == first["goal"] and warm["goal_cache_hit"] and not warm["audit"]["visited"]
     assert all(m["replay_count"] == 0 for m in warm["modules"])
+    limits = ["--goal-max-heartbeats", "300000", "--goal-max-rec-depth", "1024"]
+    tuned = query("match", "+Diamond.One", "One.good", "--expect", goal, *limits)
+    assert tuned["matches_goal"] and tuned["goal"] != first["goal"]
+    assert tuned["goal_source"]["limits"] == {"maxHeartbeats": 300000, "maxRecDepth": 1024}
+    tight = tmp / "tight-goal.txt"
+    tight.write_text(" ∧ ".join(["True"] * 80))
+    exhausted = query("match", "+Diamond.One", "One.good", "--expect", tight,
+                      "--goal-max-heartbeats", "1", code=2)
+    assert exhausted.get("matches_goal") is None and "heartbeat" in exhausted["reason"].lower(), exhausted
     moved.write_text("False")
     wrong = query("match", "+Diamond.One", "One.good", "--expect", moved, code=1)
     assert wrong["code"] == "goal_mismatch" and wrong["matches_goal"] is False

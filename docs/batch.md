@@ -37,7 +37,11 @@ A setup failure is reported on standard error. A code of 1 can accompany later s
 
 ## Derive ordered premises
 
+The batch runner accepts the same `--goal-max-heartbeats` and `--goal-max-rec-depth` options as `leck match`. They apply to the reference and to any derived proposition. [Goal elaboration limits](theorems-and-goals.md#goal-elaboration-limits)
+
 A `match` row can set `inspect_premises_with` to a trusted worker's inspector ID. The `expect` file supplies the independent conclusion. The inspector reads the already checked theorem and returns a nonempty ordered array of premise texts. The example issues the resulting implication chain in the same specification context, then checks its kernel witness and final goal policy on the retained target. Supply `policy_input` explicitly. An inspection refusal ends that row before matching. Its receipt identifies the inspector, module, theorem and frozen reference. [Rust and Lean extension interfaces](integration.md#inspect-a-retained-theorem-before-matching)
+
+The runner uses `reference.source().implication_text(&premises)` to preserve line boundaries for multiline terms and trailing Lean comments. An inspector publishing premise text should also check that each rendered premise elaborates back to the intended expression in the public specification environment, including any scoped notation or coercions.
 
 ```json
 {"id":"conditional","op":"match","manifest":"proof.json","theorem":"Lab.conditional","expect":"conclusion.txt","inspect_premises_with":"example.propositional-premises/v1","policy_input":{"allow":[]}}
@@ -51,6 +55,7 @@ A `match` row can set `inspect_premises_with` to a trusted worker's inspector ID
 | `--authority MANIFEST` | Use a controller-owned manifest's foundation to open the session. The default is the pinned toolchain with no additional trusted roots. |
 | `--pin-imports MANIFEST` | Select its foundation and privately retain its verified dependency closure. |
 | `--warm-imports MANIFEST` | Pin the same closure and load its ordered prefix into the first worker during setup. |
+| `--reuse-goal-environment` | Reuse the worker's syntax environment for new foundation goals. Each goal starts in a fresh elaboration state. |
 | `--max-requests N` | Replace the worker between requests after the configured number of target uses. The default is 16. |
 | `--jobs N`, `--threads-per-module N` | Control module and intra-module replay parallelism within each request. Both default to 1 in this example. |
 

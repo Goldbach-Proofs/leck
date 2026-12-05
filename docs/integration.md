@@ -1,10 +1,10 @@
 # Embedding Leck
 
-A service can use the same kernel checks as the CLI while choosing its own input authority, admission rules and scheduling. The Rust library runs a native Lean worker on the same machine. Pin the tag and install its matching worker.
+A service can use the same kernel checks as the CLI while choosing its own input authority, admission rules and scheduling. The Rust library runs a native Lean worker on the same machine. These examples use a matching Leck checkout at `../leck` for both Rust and Lean. For released builds, you can pin both dependencies to the same published Git tag and install its worker.
 
 ```toml
 [dependencies]
-leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.3.5" }
+leck = { path = "../leck" }
 ```
 
 ## Select the authority once
@@ -77,8 +77,7 @@ A named example compares the theorem's transitive axioms against an operator-sup
 ```toml
 [[require]]
 name = "leck"
-git = "https://github.com/Goldbach-Proofs/leck.git"
-rev = "v0.3.5"
+path = "../leck"
 
 [[lean_exe]]
 name = "policy-worker"
@@ -105,8 +104,11 @@ A named `TheoremInspector` can read a retained theorem before the final witness.
 let reference = session.prepare_goal(parent_text)?;
 let mut module = session.verify_module(&request).map_err(|r| anyhow::anyhow!("{:?}", r.reason))?;
 let reading = module.theorem(name).inspect_with(inspector_id, &reference, &input)?;
-// The host validates the returned structure and combines it with the independent reference.
-let proposition = effective_proposition(&reading, &reference)?;
+let premises: Vec<String> = match reading.result {
+    leck::InspectionResult::Inspected { value } => serde_json::from_value(value)?,
+    leck::InspectionResult::Rejected { reason, .. } => anyhow::bail!("{reason}"),
+};
+let proposition = reference.source().implication_text(&premises);
 let goal = module.prepare_goal(&proposition)?;
 let verdict = module.theorem(name).check_with_policy(&goal, &input);
 ```

@@ -14,6 +14,22 @@ use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+/// Lean elaboration limits for reference goals. An omitted limit uses Lean's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct GoalLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heartbeats: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rec_depth: Option<u32>,
+}
+
+impl GoalLimits {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalSource {
@@ -22,6 +38,30 @@ pub struct GoalSource {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextBinding>,
+    #[serde(default, skip_serializing_if = "GoalLimits::is_default")]
+    pub limits: GoalLimits,
+}
+
+impl GoalSource {
+    /// Render an ordered implication for reissuance in this specification's context.
+    /// Keep each term's line layout and terminate a trailing Lean line comment.
+    pub fn implication_text(&self, premises: &[String]) -> String {
+        if premises.is_empty() {
+            return self.text.clone();
+        }
+        premises
+            .iter()
+            .chain(std::iter::once(&self.text))
+            .map(|term| {
+                if term.contains('\n') || term.contains("--") {
+                    format!("(\n{term}\n)")
+                } else {
+                    format!("({term})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" → ")
+    }
 }
 
 /// A named foundation operator applied to an issued goal. The argument identifies
@@ -208,6 +248,8 @@ pub struct Session {
     lane_threads: usize,
     supports_foundation_goals: bool,
     supports_goal_applications: bool,
+    supports_goal_limits: bool,
+    goal_limits: GoalLimits,
     reuse_foundation_goals: bool,
     uses: usize,
     limits: SessionLimits,
@@ -358,6 +400,8 @@ impl Session {
             lane_threads: 1,
             supports_foundation_goals: capabilities.foundation_goals == 1,
             supports_goal_applications: capabilities.goal_applications == 1,
+            supports_goal_limits: capabilities.goal_limits == 1,
+            goal_limits: GoalLimits::default(),
             reuse_foundation_goals: false,
             uses: 0,
             limits,
@@ -382,6 +426,16 @@ impl Session {
         Ok(())
     }
 
+    /// Set limits for subsequent goal elaborations, including verified specification contexts.
+    pub fn set_goal_limits(&mut self, limits: GoalLimits) -> Result<()> {
+        ensure!(
+            limits.is_default() || self.supports_goal_limits,
+            "the selected worker does not support goal elaboration limits"
+        );
+        self.goal_limits = limits;
+        Ok(())
+    }
+
     /// Re-elaborate when trusted syntax extensions have external inputs not covered by the baseline.
     pub fn prepare_goal_fresh(&self, text: &str) -> Result<Goal> {
         self.elaborate(text, true, None)
@@ -391,6 +445,7 @@ impl Session {
             format: 1,
             foundation: self.foundation.clone(),
             text: text.to_owned(),
+            limits: self.goal_limits,
             context: context.map(|(plan, i)| ContextBinding {
                 module: plan.nodes[i].name.clone(),
                 key: plan.nodes[i].key.clone(),
@@ -410,8 +465,10 @@ impl Session {
             r
         } else {
             let tmp = self.aux.temporary()?;
-            let req = json!({"sysroot":self.sysroot,"basePath":self.baseline.search_path,"foundation":self.baseline.modules,
-                "context":context.map(|(p,i)| context_input(p,i)), "text":text,"output":tmp.path()});
+            let mut goal = json!({"text": text, "output": tmp.path()});
+            if !self.goal_limits.is_default() {
+                goal["limits"] = serde_json::to_value(self.goal_limits)?;
+            }
             if self.reuse_foundation_goals && !fresh && context.is_none() {
                 let mut slot = self
                     .lane
@@ -427,8 +484,7 @@ impl Session {
                     )?);
                 }
                 let worker = slot.as_mut().context("missing goal worker")?;
-                let result =
-                    worker.request(&json!({"foundationGoal":{"text":text,"output":tmp.path()}}));
+                let result = worker.request(&json!({"foundationGoal": goal}));
                 if let Ok(reply) = &result
                     && reply.state == "goalError"
                 {
@@ -446,11 +502,15 @@ impl Session {
                     );
                 }
             } else {
+                goal["sysroot"] = json!(self.sysroot);
+                goal["basePath"] = json!(self.baseline.search_path);
+                goal["foundation"] = json!(self.baseline.modules);
+                goal["context"] = json!(context.map(|(p, i)| context_input(p, i)));
                 process::output(
                     Command::new(&self.program)
                         .arg("goal")
                         .env_remove("LEAN_PATH"),
-                    Some(&serde_json::to_vec(&req)?),
+                    Some(&serde_json::to_vec(&goal)?),
                 )?;
             }
             // An extension with external inputs can produce different expressions for
@@ -504,6 +564,10 @@ impl Session {
         ensure!(
             src.context.is_none(),
             "the frozen context object is missing; reissue the goal from the verified specification"
+        );
+        ensure!(
+            src.limits == self.goal_limits,
+            "rebuilding this frozen goal requires its original elaboration limits"
         );
         let rebuilt = self.prepare_goal_fresh(&src.text)?;
         ensure!(
@@ -1285,6 +1349,25 @@ pub fn query_theorem_in(
     context: Option<&str>,
     policy_input: Option<&Value>,
 ) -> TheoremReport {
+    query_theorem_with_goal_limits(
+        req,
+        name,
+        goal_file,
+        context,
+        policy_input,
+        GoalLimits::default(),
+    )
+}
+
+/// Query a theorem with explicit limits for elaborating its expected proposition.
+pub fn query_theorem_with_goal_limits(
+    req: &VerifyRequest,
+    name: &str,
+    goal_file: Option<&Path>,
+    context: Option<&str>,
+    policy_input: Option<&Value>,
+    limits: GoalLimits,
+) -> TheoremReport {
     let start = Instant::now();
     if let Err(e) = single_target(req) {
         return TheoremReport::incomplete(name, "setup", e.to_string());
@@ -1293,6 +1376,9 @@ pub fn query_theorem_in(
         Ok(s) => s,
         Err(e) => return TheoremReport::incomplete(name, "setup", format!("{e:#}")),
     };
+    if let Err(e) = session.set_goal_limits(limits) {
+        return TheoremReport::incomplete(name, "setup", e.to_string());
+    }
     if policy_input.is_some() && session.goal_policy_id.is_none() {
         return TheoremReport::incomplete(
             name,
