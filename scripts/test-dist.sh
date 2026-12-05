@@ -19,7 +19,8 @@ unset LECK_WORKER
 test "$(leck --version)" = "leck $version"
 cd "$package/examples/specification"
 test "$(leck-worker version)" = "$(lean --githash)"
-leck match +Lab.Proof --theorem Lab.answer --expect expected.txt --context +Lab.Spec --artifact-dir "$scratch/store" --json > "$scratch/match.json"
+leck match +Lab.Proof --theorem Lab.answer --expect expected.txt --context +Lab.Spec \
+  --goal-max-heartbeats 300000 --artifact-dir "$scratch/store" --json > "$scratch/match.json"
 printf '0 = 1\n' > "$scratch/other.txt"
 if leck match +Lab.Proof --theorem Lab.refutes --expect "$scratch/other.txt" --artifact-dir "$scratch/store" --json > "$scratch/mismatch.json"; then
   echo "expected a goal mismatch" >&2; exit 1
@@ -36,6 +37,7 @@ matched, refused, reused = (json.loads((root / file).read_bytes())
                             for file in ("match.json", "mismatch.json", "reuse.json"))
 assert matched["schema_version"] == 2 and matched["matches_goal"] and matched["code"] == "matched"
 assert matched["goal_source"]["context"]["module"] == "Lab.Spec"
+assert matched["goal_source"]["limits"] == {"maxHeartbeats": 300000}
 assert refused["code"] == "goal_mismatch" and refused["module_outcome"] == "verified"
 assert refused["matches_goal"] is False
 assert reused["outcome"] == "verified" and all(m["state"] == "reused" for m in reused["modules"])

@@ -176,6 +176,16 @@ def suite(tmp):
     shadow_goal.write_text("indirectCriterion")
     indirect = json.loads(command([*argv, "+Scope.Spec"], shadow, status=2))
     assert indirect["code"] == "context_mismatch" and "simultaneous" in indirect["reason"]
+
+    (src / "Spec.lean").write_text('notation "True" => _root_.False\n')
+    recursive = "let rec f : Nat → Nat\n  | 0 => 0\n  | n + 1 => f n\nf 2 = f 2 ∧ (True → _root_.False)"
+    header = recursive.replace("\n", "\n    ")
+    (src / "Join.lean").write_text(f"import Scope.Spec\ntheorem scopedRec :\n    {header} := ⟨rfl, fun h => h⟩\n"
+                                  "theorem rootTrue : _root_.True := _root_.True.intro\n")
+    shadow_goal.write_text(recursive)
+    scoped = [CLI, "match", "+Scope.Join", "--context", "+Scope.Spec", "--expect", shadow_goal, *shared, "--theorem"]
+    assert json.loads(command([*scoped, "scopedRec"], shadow))["matches_goal"]
+    assert json.loads(command([*scoped, "rootTrue"], shadow, status=1))["matches_goal"] is False
     print("public specification, independent verdicts, request isolation and batch exit codes passed", flush=True)
 
 
