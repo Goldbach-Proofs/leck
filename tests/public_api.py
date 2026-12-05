@@ -58,16 +58,22 @@ def suite(tmp):
 
     # Verify the readme's split between import scope and independently supplied policy decisions.
     proof = lab / "Lab/Proof.lean"
-    proof.write_text(proof.read_text() + "\naxiom Lab.hypothesis : True\ntheorem Lab.assumed : True := Lab.hypothesis\n")
+    poly = "∀ (α : Type u) (β : Type v), Nonempty α → Nonempty β → Nonempty α"
+    proof.write_text(proof.read_text() + "\naxiom Lab.hypothesis : True\ntheorem Lab.assumed : True := Lab.hypothesis\n"
+                     + f"theorem Lab.reordered.{{v,u}} : {poly} := fun _ _ h _ => h\n")
     env = dict(os.environ, LECK_WORKER=str(ROOT / "tests/policy-worker.sh"), LECK_TEST_ROOT=str(ROOT),
                LECK_TEST_LIB=str(ROOT / ".lake/build/lib/lean"), LECK_DEFAULT_WORKER=str(WORKER),
                LECK_TEST_POLICY=str(ROOT / "examples/AxiomPolicy.lean"))
     policy = lab / "policy.json"
     assertion.write_text("True")
     policy.write_text('{"allow":[]}')
-    issuer = match("Lab.assumed", assertion, "--policy-input", policy,
-                   env=dict(env, LECK_TEST_POLICY=str(ROOT / "tests/fixtures/IssuerPolicy.lean")))
+    issuer_env = dict(env, LECK_TEST_POLICY=str(ROOT / "tests/fixtures/IssuerPolicy.lean"))
+    issuer = match("Lab.assumed", assertion, "--policy-input", policy, env=issuer_env)
     assert issuer["matches_goal"] and issuer["goal_policy"] == {"id": "test.issuer/v1", "state": "passed"}
+    poly_goal = lab / "universes.txt"
+    poly_goal.write_text(poly.replace("Type u", "Type x").replace("Type v", "Type y"))
+    aligned = match("Lab.reordered", poly_goal, "--policy-input", policy, env=issuer_env)
+    assert aligned["matches_goal"] and aligned["policy"] == ["y", "x"], aligned
     rejected = match("Lab.assumed", assertion, "--policy-input", policy, env=env, status=1)
     assert rejected["module_outcome"] == "verified" and rejected["matches_goal"] and "policy" not in rejected
     assert rejected["goal_policy"] == {"id": "example.axiom-allowlist/v1", "state": "rejected"}

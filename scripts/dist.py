@@ -40,10 +40,12 @@ def package(dest):
         if output(tree / "bin/leck-worker", "version") != output("lean", "--githash"):
             raise RuntimeError("worker toolchain differs from project")
         capabilities = json.loads(output(tree / "bin/leck-worker", "capabilities"))
-        if (capabilities.get("protocol"), capabilities.get("theoremQueries"),
-                capabilities.get("policy"), capabilities.get("goalPolicy"),
-                capabilities.get("goalApplications")) != (1, 2, False, False, 1):
-            raise RuntimeError("release worker does not implement the standard theorem query protocol")
+        required = {"protocol": 1, "theoremQueries": 2, "policy": False, "goalPolicy": False,
+                    "goalApplications": 1, "goalLimits": 1}
+        for key, expected in required.items():
+            actual = capabilities.get(key)
+            if type(actual) is not type(expected) or actual != expected:
+                raise RuntimeError(f"release worker must report {key}={expected!r}, got {actual!r}")
         for file in ("LICENSE", "README.md", "lean-toolchain"):
             shutil.copy2(ROOT / file, tree / file)
         shutil.copytree(ROOT / "docs", tree / "docs")

@@ -19,7 +19,8 @@ structure VerifiedModule where
   /-- A flat import union in which every occurrence of a declaration has identical content. -/
   uniformImports : Bool
 
-/-- A policy may refuse or annotate a successful witness for the caller's explicit goal. -/
+/-- A policy may refuse or annotate a successful witness for the caller's explicit goal.
+    The goal's universe parameters correspond positionally to the theorem's level parameters. -/
 structure GoalPolicy where
   id : String
   check : VerifiedModule → TheoremVal → Goal → Array Name → Json → IO (Except String Json)

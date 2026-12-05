@@ -89,9 +89,9 @@ private unsafe def elaborateHeader (env : Environment) (input : Parser.InputCont
     -- A theorem lifts recursive definitions. Its domain is the sole occurrence of the input.
     let stx ← if liftRec then
       if env.header.isModule then
-        `(command| public theorem $id:declId : ($(⟨term⟩):term) → True := fun _ => True.intro)
+        `(command| public theorem $id:declId : ($(⟨term⟩):term) → _root_.True := fun _ => _root_.True.intro)
       else
-        `(command| theorem $id:declId : ($(⟨term⟩):term) → True := fun _ => True.intro)
+        `(command| theorem $id:declId : ($(⟨term⟩):term) → _root_.True := fun _ => _root_.True.intro)
     else if env.header.isModule then
       `(command| public axiom $id:declId : $(⟨term⟩):term)
     else `(command| axiom $id:declId : $(⟨term⟩):term)
@@ -134,7 +134,7 @@ unsafe def prepareGoal (env : Environment) (text : String) (limits : GoalLimits 
     | throw <| IO.userError "missing elaborated goal"
   let type ← match liftRec, declaration with
     | false, .axiomInfo d => pure d.type
-    | true, .thmInfo {type := .forallE _ domain _ _, ..} => pure domain
+    | true, .thmInfo {type := .forallE _ domain (.const ``True []) _, ..} => pure domain
     | _, _ => throw <| IO.userError "unexpected goal declaration"
   -- Elaborators can introduce auxiliary declarations. A portable goal must type-check
   -- using only its original foundation, independent of temporary elaborator state.
@@ -192,12 +192,13 @@ def matchGoal? (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :
       (goal.type.instantiateLevelParams goal.levels zeros) do return none
   let rec search (pending available assigned : List Name) :
       StateT Nat (Except Kernel.Exception) (Option Goal) := do
-    match pending with
-    | [] =>
-      let order := assigned.reverse
+    match pending, available with
+    | _, [last] =>
+      let order := (last :: assigned).reverse
+      if order == goal.levels || order == preferred then return none
       if ← checkWitness env thm goal order then return some {goal with levels := order}
       return none
-    | _ :: rest =>
+    | _ :: rest, _ =>
       for n in available do
         let left+1 ← get | throw (.other "universe parameter matching exceeded its search budget")
         set left
@@ -209,6 +210,7 @@ def matchGoal? (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :
         if ← Kernel.isDefEq leanEnv {} a b then
           if let some hit ← search rest others chosen then return some hit
       return none
+    | [], _ => return none
   -- Ambiguous searches are bounded. Exhaustion propagates as an incomplete query.
   (search params preferred []).run' 256
 
