@@ -181,7 +181,7 @@ def matchGoal? (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :
   if ← checkWitness env thm goal goal.levels then return some goal
   if params.length < 2 then return none
   let pairs := (occurrenceOrder thm.type params).zip (occurrenceOrder goal.type goal.levels)
-  let preferred := (params.mapM pairs.lookup).getD goal.levels
+  let preferred := (params.mapM fun n => pairs.lookup n).getD goal.levels
   if preferred != goal.levels && (← checkWitness env thm goal preferred) then
     return some {goal with levels := preferred}
   -- A valid renaming is still definitionally equal after setting unassigned levels to zero.
