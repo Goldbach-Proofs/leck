@@ -89,6 +89,10 @@ def suite(tmp):
     extracted = derive(candidate, 0)
     assert extracted["inspection"]["value"] == ["True", "False"] and extracted["matches_goal"]
     assert extracted["goal_source"]["text"] == "(True) → (False) → (True)"
+    commented = lab / "commented.txt"
+    commented.write_text("True -- published conclusion")
+    recomposed = derive(dict(candidate, expect=commented.name), 0)
+    assert recomposed["matches_goal"] and recomposed["goal_source"]["text"].endswith("-- published conclusion\n)")
     assert extracted["inspection"]["reference"] != extracted["goal"] and extracted["axioms"] == ["Lab.hypothesis"]
     assert sum(m["replay_count"] for m in extracted["modules"]) == 1
     veto = derive(dict(candidate, policy_input={"allow": []}), 1)

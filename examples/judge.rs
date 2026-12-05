@@ -29,6 +29,12 @@ struct Args {
     /// Keep a clean elaboration environment for deterministic, issuer-owned foundation goals.
     #[arg(long)]
     reuse_goal_environment: bool,
+    /// Lean heartbeat limit for elaborating expected propositions.
+    #[arg(long, value_name = "N")]
+    goal_max_heartbeats: Option<u32>,
+    /// Lean recursion depth for elaborating expected propositions.
+    #[arg(long, value_name = "N")]
+    goal_max_rec_depth: Option<u32>,
     /// Directory selecting the Lean toolchain. Defaults to the current working directory.
     #[arg(long, value_name = "DIR", default_value = ".")]
     toolchain_dir: PathBuf,
@@ -168,13 +174,7 @@ fn execute(
                     InspectionResult::Inspected { value } => {
                         let premises: Vec<String> = serde_json::from_value(value.clone())?;
                         ensure!(!premises.is_empty(), "the inspector returned no premises");
-                        let effective = premises
-                            .iter()
-                            .map(String::as_str)
-                            .chain(std::iter::once(reference.source().text.as_str()))
-                            .map(|p| format!("({p})"))
-                            .collect::<Vec<_>>()
-                            .join(" → ");
+                        let effective = reference.source().implication_text(&premises);
                         let goal = match &context {
                             Some(name) => module.prepare_imported_goal(name, &effective),
                             None => module.prepare_goal(&effective),
@@ -260,6 +260,10 @@ fn run(args: Args) -> Result<u8> {
         config.limits.max_requests = n.get();
     }
     let mut session = Session::new(config)?;
+    session.set_goal_limits(leck::GoalLimits {
+        max_heartbeats: args.goal_max_heartbeats,
+        max_rec_depth: args.goal_max_rec_depth,
+    })?;
     if args.reuse_goal_environment {
         session.reuse_goal_environment(args.threads_per_module)?;
     }

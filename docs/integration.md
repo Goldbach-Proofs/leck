@@ -105,8 +105,11 @@ A named `TheoremInspector` can read a retained theorem before the final witness.
 let reference = session.prepare_goal(parent_text)?;
 let mut module = session.verify_module(&request).map_err(|r| anyhow::anyhow!("{:?}", r.reason))?;
 let reading = module.theorem(name).inspect_with(inspector_id, &reference, &input)?;
-// The host validates the returned structure and combines it with the independent reference.
-let proposition = effective_proposition(&reading, &reference)?;
+let premises: Vec<String> = match reading.result {
+    leck::InspectionResult::Inspected { value } => serde_json::from_value(value)?,
+    leck::InspectionResult::Rejected { reason, .. } => anyhow::bail!("{reason}"),
+};
+let proposition = reference.source().implication_text(&premises);
 let goal = module.prepare_goal(&proposition)?;
 let verdict = module.theorem(name).check_with_policy(&goal, &input);
 ```
