@@ -1,10 +1,10 @@
 # Embedding Leck
 
-A service can use the same kernel checks as the CLI while choosing its own input authority, admission rules and scheduling. The Rust library runs a native Lean worker on the same machine. Pin the tag and install its matching worker.
+A service can use the same kernel checks as the CLI while choosing its own input authority, admission rules and scheduling. The Rust library runs a native Lean worker on the same machine. These examples use a matching Leck checkout at `../leck` for both Rust and Lean. For released builds, you can pin both dependencies to the same published Git tag and install its worker.
 
 ```toml
 [dependencies]
-leck = { git = "https://github.com/Goldbach-Proofs/leck.git", tag = "v0.3.5" }
+leck = { path = "../leck" }
 ```
 
 ## Select the authority once
@@ -77,8 +77,7 @@ A named example compares the theorem's transitive axioms against an operator-sup
 ```toml
 [[require]]
 name = "leck"
-git = "https://github.com/Goldbach-Proofs/leck.git"
-rev = "v0.3.5"
+path = "../leck"
 
 [[lean_exe]]
 name = "policy-worker"
