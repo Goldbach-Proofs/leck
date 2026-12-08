@@ -231,11 +231,12 @@ def suite(tmp: Path) -> None:
         "theorem Submission.rec : mathlibRecGoal := fun _ => rfl\n",
         encoding="utf-8",
     )
+    lean_exe = sysroot / "bin" / ("lean.exe" if os.name == "nt" else "lean")
     lean_env = dict(os.environ, LEAN_PATH=str(lib_dir))
-    command(["lean", "-o", lib_dir / "Mathlib.olean", synth / "Mathlib.lean"], synth, env=lean_env)
-    command(["lean", "-o", lib_dir / "ResearchSupport/Defs.olean", synth / "ResearchSupport/Defs.lean"], synth, env=lean_env)
-    command(["lean", "-o", lib_dir / "Community/Dep.olean", synth / "Community/Dep.lean"], synth, env=lean_env)
-    command(["lean", "-o", lib_dir / "Submission.olean", synth / "Submission.lean"], synth, env=lean_env)
+    command([lean_exe, "-o", lib_dir / "Mathlib.olean", synth / "Mathlib.lean"], synth, env=lean_env)
+    command([lean_exe, "-o", lib_dir / "ResearchSupport/Defs.olean", synth / "ResearchSupport/Defs.lean"], synth, env=lean_env)
+    command([lean_exe, "-o", lib_dir / "Community/Dep.olean", synth / "Community/Dep.lean"], synth, env=lean_env)
+    command([lean_exe, "-o", lib_dir / "Submission.olean", synth / "Submission.lean"], synth, env=lean_env)
 
     base_id = hashlib.sha256((lib_dir / "Mathlib.olean").read_bytes()).hexdigest()
     env_dir = tmp / "goal-env"
