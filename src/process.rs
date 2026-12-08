@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 pub(crate) fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    inject_lean_dll_path(cmd, None);
     let mut child = cmd
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -48,6 +49,47 @@ fn checked(result: std::process::Output) -> Result<Vec<u8>> {
 
 pub(crate) const LEAN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 
+#[cfg(windows)]
+fn lean_dll_dir(sysroot: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = sysroot {
+        let bin = root.join("bin");
+        if bin.is_dir() {
+            return Some(bin);
+        }
+    }
+    static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let out = Command::new("lean").arg("--print-prefix").output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let prefix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if prefix.is_empty() {
+                return None;
+            }
+            let bin = PathBuf::from(prefix).join("bin");
+            bin.is_dir().then_some(bin)
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+fn inject_lean_dll_path(cmd: &mut Command, sysroot: Option<&Path>) {
+    if let Some(bin) = lean_dll_dir(sysroot) {
+        let mut paths = vec![bin];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn inject_lean_dll_path(_cmd: &mut Command, _sysroot: Option<&Path>) {}
+
 #[derive(Deserialize)]
 pub(crate) struct Capabilities {
     protocol: u32,
@@ -85,8 +127,10 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilit
     let path = path
         .canonicalize()
         .with_context(|| format!("cannot locate trusted worker {}", path.display()))?;
-    let actual: Capabilities =
-        serde_json::from_slice(&output(Command::new(&path).arg("capabilities"), None)?)?;
+    let mut cap_cmd = Command::new(&path);
+    cap_cmd.arg("capabilities");
+    inject_lean_dll_path(&mut cap_cmd, None);
+    let actual: Capabilities = serde_json::from_slice(&output(&mut cap_cmd, None)?)?;
     ensure!(
         actual.protocol == 1 && actual.githash == LEAN_COMMIT,
         "worker protocol or toolchain does not match Leck"
@@ -158,6 +202,7 @@ impl Worker {
     }
     pub fn start(path: &Path, sysroot: &Path, baseline: &Baseline, threads: usize) -> Result<Self> {
         let mut command = Command::new(path);
+        inject_lean_dll_path(&mut command, Some(sysroot));
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;

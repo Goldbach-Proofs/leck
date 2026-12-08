@@ -12,7 +12,9 @@ In a single-core benchmark, a resident session judged ten distinct, precompiled 
 
 ## Install
 
-Download the Linux x86-64 archive and its `.sha256` file into an empty directory. Its filename uses Rust's `x86_64-unknown-linux-gnu` target name. The archive contains the CLI and matching native worker for glibc 2.39 or newer. Select Lean **4.36.0** in your project, then run these commands from the download directory. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/latest) · [Pinned Lean toolchain](lean-toolchain)
+Download the archive for your platform (`x86_64-unknown-linux-gnu.tar.gz`, `x86_64-pc-windows-msvc.zip`, or `aarch64-apple-darwin.tar.gz`) together with its `.sha256` file into an empty directory. Each archive contains the CLI and matching native worker. Select Lean **4.36.0** in your project via Elan, then unpack and add `bin/` to `PATH`. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/latest) · [Pinned Lean toolchain](lean-toolchain)
+
+Linux / macOS (Bash):
 
 ```sh
 sha256sum -c leck-v*.tar.gz.sha256
@@ -23,7 +25,15 @@ export PATH="$HOME/.local/bin:$PATH"
 leck --version
 ```
 
-The installation snippet uses Bash. To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`.
+Windows (PowerShell):
+
+```powershell
+Expand-Archive -Path .\leck-v*-x86_64-pc-windows-msvc.zip -DestinationPath .\leck
+$env:PATH = "$((Resolve-Path .\leck\leck-v*\bin).Path);$env:PATH"
+leck --version
+```
+
+To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`. Cross-platform release archives are built and verified automatically by `.github/workflows/release.yml` via `python3 scripts/dist.py` and `python3 scripts/test-dist.py`.
 
 ## Usage
 

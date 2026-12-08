@@ -115,7 +115,7 @@ fn check_one(
         req.threads_per_module,
         target,
         &process::CheckOutput {
-            path: tmp.path(),
+            path: &tmp,
             retain: job.retain,
             cached: cached.as_ref().map(|rec| store.object(&rec.object)),
         },
