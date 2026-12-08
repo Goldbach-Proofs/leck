@@ -71,7 +71,7 @@ impl<'s> SharedAudits<'s> {
                 continue;
             }
             let stage = self.store.temporary()?;
-            fs::copy(&pack.output, stage.path())?;
+            fs::copy(&pack.output, &stage)?;
             waited += self
                 .store
                 .commit_audit(stage, "owner-audit", &pack.key, pack.snapshot)?;

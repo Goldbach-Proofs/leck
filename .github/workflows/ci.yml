@@ -26,3 +26,49 @@ jobs:
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
       - name: Verify
         run: ./scripts/test.sh
+
+  package-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --component clippy
+          rustup override set 1.89.0
+      - name: Install the pinned Lean toolchain (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location https://raw.githubusercontent.com/leanprover/elan/v4.1.2/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+      - name: Install the pinned Lean toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "elan.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "elan-init"
+          curl.exe -fsSL https://github.com/leanprover/elan/releases/download/v4.1.2/elan-x86_64-pc-windows-msvc.zip -o $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          & (Join-Path $dir "elan-init.exe") -y --default-toolchain none
+          $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $elanBin
+          $tc = (Get-Content lean-toolchain -Raw).Trim()
+          & (Join-Path $elanBin "elan.exe") toolchain install $tc
+      - name: Build, test, and verify release archive
+        shell: bash
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          python3 scripts/test-dist.py || python scripts/test-dist.py

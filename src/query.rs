@@ -465,7 +465,7 @@ impl Session {
             r
         } else {
             let tmp = self.aux.temporary()?;
-            let mut goal = json!({"text": text, "output": tmp.path()});
+            let mut goal = json!({"text": text, "output": &*tmp});
             if !self.goal_limits.is_default() {
                 goal["limits"] = serde_json::to_value(self.goal_limits)?;
             }
@@ -516,7 +516,7 @@ impl Session {
             // An extension with external inputs can produce different expressions for
             // identical text. Its result may be frozen but must not replace the text index.
             let frozen_key = if fresh {
-                let digest = crate::store::copy_digest(tmp.path(), std::io::sink())?;
+                let digest = crate::store::copy_digest(&tmp, std::io::sink())?;
                 hash(&serde_json::to_vec(&("leck.frozen.v1", &key, digest))?)
             } else {
                 key.clone()
@@ -992,7 +992,7 @@ struct AuditSlot<'a> {
     key: String,
     name: &'static str,
     snapshot: crate::store::AuditSnapshot,
-    output: tempfile::NamedTempFile,
+    output: tempfile::TempPath,
 }
 impl<'a> AuditSlot<'a> {
     fn open(store: &'a Store, key: String, name: &'static str) -> Result<Self> {
@@ -1006,7 +1006,7 @@ impl<'a> AuditSlot<'a> {
         })
     }
     fn paths(&self) -> Value {
-        json!({"input":self.snapshot.input, "output":self.output.path()})
+        json!({"input":self.snapshot.input, "output":&*self.output})
     }
     fn commit(self, changed: bool) -> Result<u64> {
         if changed {

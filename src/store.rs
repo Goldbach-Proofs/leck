@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 pub(crate) fn valid_digest(s: &str) -> bool {
     s.len() == 64
@@ -58,7 +58,7 @@ pub(crate) enum Claim {
 }
 
 pub(crate) struct PreparedObject {
-    file: NamedTempFile,
+    file: TempPath,
     digest: String,
     size: u64,
 }
@@ -170,7 +170,7 @@ impl Store {
     /// Never replace a newer cumulative summary with facts derived from an older snapshot.
     pub fn commit_audit(
         &self,
-        source: NamedTempFile,
+        source: TempPath,
         name: &str,
         key: &str,
         snapshot: AuditSnapshot,
@@ -188,13 +188,13 @@ impl Store {
         Ok(lock.wait_ms)
     }
 
-    pub fn temporary(&self) -> Result<NamedTempFile> {
-        Ok(NamedTempFile::new_in(self.root.join("staging"))?)
+    pub fn temporary(&self) -> Result<TempPath> {
+        Ok(NamedTempFile::new_in(self.root.join("staging"))?.into_temp_path())
     }
 
     pub fn publish(
         &self,
-        source: NamedTempFile,
+        source: TempPath,
         name: &str,
         key: &str,
         dependencies: Vec<String>,
@@ -202,12 +202,11 @@ impl Store {
         self.publish_prepared(self.prepare_object(source)?, name, key, dependencies)
     }
 
-    pub fn prepare_object(&self, source: NamedTempFile) -> Result<PreparedObject> {
-        let produced = File::open(source.path())?;
-        let size = produced.metadata()?.len();
+    pub fn prepare_object(&self, source: TempPath) -> Result<PreparedObject> {
+        let size = fs::metadata(&source)?.len();
         ensure!(size > 0, "worker did not produce a certificate");
-        let digest = copy_digest(source.path(), io::sink())?;
-        produced.sync_all()?;
+        let digest = copy_digest(&source, io::sink())?;
+        OpenOptions::new().write(true).open(&source)?.sync_all()?;
         Ok(PreparedObject {
             file: source,
             digest,
@@ -275,8 +274,8 @@ mod tests {
         let store = Store::open(temp.path())?;
         let key = hash(b"input");
         let deps = vec![hash(b"predecessor")];
-        let mut file = store.temporary()?;
-        file.write_all(b"checked declarations")?;
+        let file = store.temporary()?;
+        fs::write(&file, b"checked declarations")?;
         let record = store.publish(file, "Example", &key, deps.clone())?;
         assert_eq!(record.object, hash(b"checked declarations"));
         assert!(store.lookup(&key, "Example", &deps)?.is_some());
@@ -294,8 +293,8 @@ mod tests {
         let store = Store::open(temp.path())?;
         let key = hash(b"same import view");
         let commit = |snapshot, contents: &[u8]| -> Result<()> {
-            let mut object = store.temporary()?;
-            object.write_all(contents)?;
+            let object = store.temporary()?;
+            fs::write(&object, contents)?;
             store.commit_audit(object, "audit", &key, snapshot)?;
             Ok(())
         };
