@@ -309,7 +309,7 @@ def suite(tmp: Path) -> None:
             }), encoding="utf-8")
             for st_dir, gid in [(store_snap, r_snap["goal_id"]), (store_full, r_full["goal_id"])]:
                 mrep = json.loads(command([CLI, "match", "--prepared", manifest, "--theorem", thm,
-                                           "--goal-id", gid, "--artifact-dir", st_dir, "--json"], scratch))
+                                           "--goal-id", gid, "--artifact-dir", st_dir, "--json"], ROOT))
                 assert mrep["matches_goal"] is True and mrep["code"] == "matched", mrep
 
         # Verify [init] hook ran on snapshot load!
