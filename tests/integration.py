@@ -57,7 +57,7 @@ def main(tmp):
     project, store = tmp / "project", tmp / "store"
     shutil.copytree(FIXTURE, project)
     command([CLI, "--version"], tmp)
-    subcommands = ("verify", "inspect", "match")
+    subcommands = ("verify", "goal", "inspect", "match")
     help_text = command([CLI, "--help"], project)
     assert all(name in help_text for name in subcommands)
     env = dict(os.environ, XDG_CACHE_HOME=str(tmp / "implicit-cache"))

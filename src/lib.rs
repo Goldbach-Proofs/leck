@@ -21,6 +21,8 @@
 //! println!("{:?}", report.outcome);
 //! ```
 mod audit_cache;
+mod goal;
+mod goal_env;
 mod model;
 mod pinned;
 mod prepare;
@@ -29,6 +31,10 @@ mod query;
 mod store;
 
 use anyhow::{Context, Result, ensure};
+pub use goal::{
+    GoalCommandRequest, GoalReport, GoalTimings, GoalWarmRequest, check_goal, warm_goal_env,
+};
+pub use goal_env::WarmGoalEnvReport;
 pub use model::*;
 pub use pinned::PinnedImports;
 use prepare::{Plan, elapsed};

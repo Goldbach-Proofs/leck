@@ -102,4 +102,61 @@ where
       active := st.active.erase name
       graph := st.graph.push ⟨name.toString, parts, data.imports⟩}
 
+structure GoalScanRequest where
+  sysroot : FilePath
+  searchPath : Array FilePath := #[]
+  basePath : Array FilePath := #[]
+  hasBaselineIdentity : Bool := false
+  imports : Array String := #[]
+  deriving FromJson
+
+private def isWithinDir (path dir : FilePath) : Bool :=
+  let pc := path.normalize.components
+  let dc := dir.normalize.components
+  dc.length ≤ pc.length && pc.take dc.length == dc
+
+private def realPathOrNormalize (p : FilePath) : IO FilePath := do
+  try IO.FS.realPath p catch _ => pure p.normalize
+
+/-- Resolve non-foundation imports in topological order using the same search precedence
+    as goal elaboration (`sysroot` -> `searchPath` -> `basePath`). -/
+partial def scanGoalImports (request : GoalScanRequest) : IO (Array ModuleInfo) := do
+  if request.imports.isEmpty then return #[]
+  let sysLib ← realPathOrNormalize (libDir request.sysroot)
+  let dynDirs ← request.searchPath.mapM realPathOrNormalize
+  let baseDirs ← request.basePath.mapM realPathOrNormalize
+  let oldPath ← searchPathRef.get
+  try
+    searchPathRef.set (libDir request.sysroot :: (request.searchPath ++ request.basePath).toList)
+    let (_, state) ← (request.imports.forM (fun n => visit sysLib dynDirs baseDirs n.toName)).run {}
+    return state.graph
+  finally
+    searchPathRef.set oldPath
+where
+  visit (sysLib : FilePath) (dynDirs baseDirs : Array FilePath) (name : Name) :
+      StateRefT ScanState IO Unit := do
+    if name.isAnonymous then
+      throw <| IO.userError "import failed, trying to import module with anonymous name"
+    if (← get).done.contains name then return
+    if (← get).active.contains name then throw <| IO.userError s!"cyclic import {name}"
+    let actual ← IO.FS.realPath (← findOLean name)
+    if isWithinDir actual sysLib then
+      modify fun st => {st with done := st.done.insert name}
+      return
+    let inDyn := dynDirs.any (isWithinDir actual ·)
+    if request.hasBaselineIdentity && !inDyn && baseDirs.any (isWithinDir actual ·) then
+      modify fun st => {st with done := st.done.insert name}
+      return
+    let (header, _) ← readModuleData actual
+    let parts := if header.isModule then
+      #[actual, OLeanLevel.server.adjustFileName actual, OLeanLevel.private.adjustFileName actual]
+      else #[actual]
+    let data ← if header.isModule then readInput parts else pure header
+    modify fun st => {st with active := st.active.insert name}
+    for dep in data.imports do visit sysLib dynDirs baseDirs dep.module
+    modify fun st => {
+      done := st.done.insert name
+      active := st.active.erase name
+      graph := st.graph.push ⟨name.toString, parts, data.imports⟩}
+
 end Leck

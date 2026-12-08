@@ -1,6 +1,7 @@
 import Leck.Inputs
 import Leck.Audit
 import Lean.Elab.Frontend
+import Lean.Compiler.InitAttr
 import Lean.Util.CollectLevelParams
 
 namespace Leck
@@ -115,9 +116,12 @@ private unsafe def elaborateHeader (env : Environment) (input : Parser.InputCont
   return st
 
 /-- Elaborate one term, then check the portable proposition in the original foundation. -/
-unsafe def prepareGoal (env : Environment) (text : String) (limits : GoalLimits := {}) : IO Goal := do
-  let input := Parser.mkInputContext text "<expected goal>"
-  let term ← IO.ofExcept (Parser.runParserCategory env `term text input.fileName)
+unsafe def prepareGoal (env : Environment) (text : String) (limits : GoalLimits := {})
+    (fileName : String := "<expected goal>") (startLine : Nat := 1) (startCol : Nat := 0) : IO Goal := do
+  let padded := if startLine ≤ 1 && startCol == 0 then text
+    else String.ofList (List.replicate (startLine - 1) '\n' ++ List.replicate startCol ' ') ++ text
+  let input := Parser.mkInputContext padded fileName
+  let term ← IO.ofExcept (Parser.runParserCategory env `term padded input.fileName)
   let name := unusedName env.toKernelEnv `Leck.expectedGoal
   let mut opts := ({} : Options).setBool `autoImplicit false |>.setBool `Elab.async false
   if let some n := limits.maxHeartbeats then opts := Lean.maxHeartbeats.set opts n
@@ -221,15 +225,22 @@ def matchesGoal (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal) :
 /-- The controller supplies privately snapshotted, already verified files for the specification
     and its ordered dependency closure. The importer's public view defines the goal's scope. -/
 structure GoalContext where
-  root : String
+  root : String := ""
+  roots : Option (Array String) := none
   modules : Array (String × Array FilePath)
   deriving FromJson
 
 private unsafe def importContext (ctx : GoalContext) (extensions : Bool) : IO Environment := do
   let arts := ctx.modules.foldl (fun m (n, parts) => m.insert n.toName (.ofArrays #[parts])) ({} : NameMap ImportArtifacts)
+  let rootNames := match ctx.roots with
+    | some rs => if rs.isEmpty then #[ctx.root] else rs
+    | none => #[ctx.root]
+  if rootNames.isEmpty || rootNames.any (·.isEmpty) then
+    throw <| IO.userError "missing specification root"
   let some (_, parts) := ctx.modules.back? | throw <| IO.userError "missing specification artifacts"
-  let level : OLeanLevel := if parts.size > 1 then .exported else .private
-  importModules #[{module := ctx.root.toName}] {} (loadExts := extensions) (level := level) (arts := arts)
+  let anySplit := ctx.modules.any fun (_, ps) => ps.size > 1
+  let level : OLeanLevel := if anySplit || parts.size > 1 then .exported else .private
+  importModules (rootNames.map fun r => {module := r.toName}) {} (loadExts := extensions) (level := level) (arts := arts)
 
 /-- A theorem must see the same meanings the issuer used, including definitions underneath a
     direct reference. Compare the kernel declarations, never their pretty-printed names. -/
@@ -301,5 +312,221 @@ unsafe def writeGoal (r : GoalRequest) : IO Unit := do
     | some ctx => importContext ctx true
     | none => goalEnvironment r.foundation
   saveGoal env ⟨r.text, r.output, r.limits⟩
+
+structure ParseHeaderRequest where
+  fileName : String := "<goal>"
+  text : String
+  deriving FromJson
+
+/-- Parse a standalone goal file using Lean's actual module header grammar (comments,
+    multi-line headers, ordered imports) and split off the trailing proposition text. -/
+def parseGoalHeader (req : ParseHeaderRequest) : IO Json := do
+  let inputCtx := Parser.mkInputContext req.text req.fileName
+  let (headerStx, mps, messages) ← Parser.parseHeader inputCtx
+  if messages.hasErrors then
+    let detail := String.intercalate "\n" (← messages.toList.mapM (·.toString))
+    return Json.mkObj [("state", toJson "goalError"), ("reason", toJson detail)]
+  let mut imports : Array String := #[]
+  if let `(Parser.Module.header| $[module%$moduleTk?]? $[prelude%$preludeTk?]? $importsStx*) := headerStx then
+    if let some tk := moduleTk? then
+      let pos := inputCtx.fileMap.toPosition (tk.getPos?.getD 0)
+      return Json.mkObj [("state", toJson "goalError"),
+        ("reason", toJson s!"{req.fileName}:{pos.line}:{pos.column}: error: standalone goal files do not support the `module` header keyword")]
+    if let some tk := preludeTk? then
+      let pos := inputCtx.fileMap.toPosition (tk.getPos?.getD 0)
+      return Json.mkObj [("state", toJson "goalError"),
+        ("reason", toJson s!"{req.fileName}:{pos.line}:{pos.column}: error: standalone goal files do not support `prelude`")]
+    for stx in importsStx do
+      if let `(Parser.Module.import| $[public]? $[meta]? import $[all]? $mod) := stx then
+        imports := imports.push mod.getId.toString
+  let (body, startLine, startCol) :=
+    if imports.isEmpty then
+      (req.text, 1, 0)
+    else
+      let p := inputCtx.fileMap.toPosition mps.pos
+      let body := mps.pos.extract req.text req.text.rawEndPos
+      (body, p.line, p.column)
+  if body.trimAscii.isEmpty then
+    let eofPos := inputCtx.fileMap.toPosition req.text.rawEndPos
+    let msg := if imports.isEmpty then
+      s!"{req.fileName}:{eofPos.line}:{eofPos.column}: error: expected a Lean proposition"
+    else
+      s!"{req.fileName}:{eofPos.line}:{eofPos.column}: error: expected a Lean proposition after import header"
+    return Json.mkObj [("state", toJson "goalError"), ("reason", toJson msg)]
+  return Json.mkObj [
+    ("state", toJson "parsed"),
+    ("imports", toJson imports),
+    ("body", toJson body),
+    ("startLine", toJson startLine),
+    ("startCol", toJson startCol)]
+
+private structure GoalEnvSnap where
+  env : Environment
+  initModIdxs : Array Nat
+
+private def regionsToModuleArtifacts (regions : Array CompactedRegion) : Array ModuleArtifacts :=
+  Id.run do
+    let mut order : Array String := #[]
+    let mut byBase : Std.HashMap String ModuleArtifacts := {}
+    for region in regions do
+      let p := region.filePath
+      let (base, upd) : String × (ModuleArtifacts → ModuleArtifacts) :=
+        match p.extension with
+        | some "server"  => (p.withExtension "" |>.toString, fun a => { a with oleanServer? := p })
+        | some "private" => (p.withExtension "" |>.toString, fun a => { a with oleanPrivate? := p })
+        | some "ir"      => (p.withExtension "olean" |>.toString, fun a => { a with ir? := p })
+        | some "sig"     => (p.withExtension "" |>.withExtension "olean" |>.toString, fun a => { a with irSig? := p })
+        | _              => (p.toString, fun a => { a with olean? := p })
+      unless byBase.contains base do
+        order := order.push base
+      byBase := byBase.insert base (upd (byBase.getD base {}))
+    return order.map (byBase[·]!)
+
+private unsafe def readModuleArtifactRegions (arts : ModuleArtifacts) :
+    IO (Array CompactedRegion) := do
+  let mut oleanRegions : Array CompactedRegion := #[]
+  for partPath in arts.oleanParts do
+    let (_, region) ← CompactedRegion.read (α := ModuleData) partPath oleanRegions
+    oleanRegions := oleanRegions.push region
+  let mut irRegions : Array CompactedRegion := #[]
+  for partPath in arts.irParts do
+    let (_, region) ← CompactedRegion.read (α := ModuleData) partPath irRegions
+    irRegions := irRegions.push region
+  return oleanRegions ++ irRegions
+
+private unsafe def loadGoalEnvSnap (fname depsFile : FilePath) : IO Environment := do
+  let moduleArts : Array ModuleArtifacts ←
+    match Json.parse (← IO.FS.readFile depsFile) >>= fromJson? with
+    | .ok arts => pure arts
+    | .error e => throw <| IO.userError s!"invalid snapshot deps file: {e}"
+  let defaultNumWorkers := min (System.Platform.Internal.getHardwareConcurrency ()).toNat 4
+  let numWorkers := max 1 <|
+    ((← IO.getEnv "LEAN_IMPORT_WORKERS").bind (·.toNat?)).getD defaultNumWorkers
+  let mut chunkTasks := Array.emptyWithCapacity numWorkers
+  for w in 0...numWorkers do
+    chunkTasks := chunkTasks.push (← IO.asTask (do
+      let mut regions : Array CompactedRegion := #[]
+      let mut i := w
+      while i < moduleArts.size do
+        regions := regions ++ (← readModuleArtifactRegions moduleArts[i]!)
+        i := i + numWorkers
+      return regions))
+  let mut depRegions : Array CompactedRegion := Array.emptyWithCapacity (moduleArts.size * 4)
+  for t in chunkTasks do
+    depRegions := depRegions ++ (← IO.ofExcept t.get)
+  let (snap, _region) ← CompactedRegion.read (α := GoalEnvSnap) fname depRegions
+  enableInitializersExecution
+  withImporting do
+    Lean.runInitAttrsForModules snap.env snap.initModIdxs {}
+  enableInitializersExecution
+  return snap.env
+
+structure GoalEnvWarmRequest where
+  sysroot : FilePath
+  searchPath : Array FilePath := #[]
+  imports : Array String
+  output : FilePath
+  depsOutput : FilePath
+  deriving FromJson
+
+unsafe def warmGoalEnv (r : GoalEnvWarmRequest) : IO Json := do
+  let t0 ← IO.monoMsNow
+  searchPathRef.set (libDir r.sysroot :: r.searchPath.toList)
+  enableInitializersExecution
+  let roots := if r.imports.isEmpty then #["Init"] else r.imports
+  let env ← importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true) (leakEnv := true)
+  let t1 ← IO.monoMsNow
+  let toSave : GoalEnvSnap := { env, initModIdxs := getRegularInitAttrModIdxs env }
+  let compactor ← CompactedRegion.save r.output `Leck.goalEnv toSave env.header.regions none (allowClosures := true)
+  let moduleArts := regionsToModuleArtifacts env.header.regions
+  IO.FS.writeFile r.depsOutput (toJson moduleArts).compress
+  Runtime.forget compactor
+  let t2 ← IO.monoMsNow
+  return Json.mkObj [
+    ("state", toJson "warmed"),
+    ("importMs", toJson (t1 - t0)),
+    ("saveMs", toJson (t2 - t1)),
+    ("regions", toJson env.header.regions.size),
+    ("modules", toJson moduleArts.size)]
+
+structure GoalIssueRequest where
+  sysroot : FilePath
+  searchPath : Array FilePath := #[]
+  basePath : Array FilePath := #[]
+  imports : Array String := #[]
+  text : String
+  output : FilePath
+  fileName : String := "<expected goal>"
+  startLine : Nat := 1
+  startCol : Nat := 0
+  limits : GoalLimits := {}
+  envSnapshot : Option FilePath := none
+  envSnapshotDeps : Option FilePath := none
+  deriving FromJson
+
+unsafe def issueGoal (r : GoalIssueRequest) : IO Json := do
+  let t0 ← IO.monoMsNow
+  searchPathRef.set (libDir r.sysroot :: (r.searchPath ++ r.basePath).toList)
+  let loadFull : IO (Except String Environment) := do
+    try
+      enableInitializersExecution
+      let roots := if r.imports.isEmpty then #["Init"] else r.imports
+      let env ← importModules (roots.map fun n => {module := n.toName}) {} (loadExts := true) (leakEnv := true)
+      return .ok env
+    catch e => return .error e.toString
+  let (envRes, envHit, envFallback) ← match r.envSnapshot, r.envSnapshotDeps with
+    | some snapPath, some depsPath =>
+      try
+        let env ← loadGoalEnvSnap snapPath depsPath
+        pure (Except.ok env, true, none)
+      catch e =>
+        let fallbackMsg := e.toString
+        pure (← loadFull, false, some fallbackMsg)
+    | _, _ => pure (← loadFull, false, none)
+  let t1 ← IO.monoMsNow
+  let env ← match envRes with
+    | .ok env => pure env
+    | .error msg =>
+      return Json.mkObj ([
+        ("state", toJson "incomplete"),
+        ("code", toJson "import_error"),
+        ("reason", toJson msg),
+        ("envSnapshotHit", toJson envHit),
+        ("loadMs", toJson (t1 - t0))
+      ] ++ (envFallback.map fun f => [("envSnapshotFallback", toJson f)]).getD [])
+  let parsed : Except IO.Error Goal ←
+    try pure (.ok (← prepareGoal env r.text r.limits r.fileName r.startLine r.startCol))
+    catch e => pure (.error e)
+  let t2 ← IO.monoMsNow
+  match parsed with
+  | .error e =>
+    let (state, code, msg) := match e with
+      | .resourceExhausted _ _ m => ("incomplete", "resource_exhausted", m)
+      | .userError m =>
+        if resourceDiagnostic m then ("incomplete", "resource_exhausted", m)
+        else ("goalError", "goal_error", m)
+      | _ => ("incomplete", "worker_error", e.toString)
+    return Json.mkObj ([
+      ("state", toJson state),
+      ("code", toJson code),
+      ("reason", toJson msg),
+      ("envSnapshotHit", toJson envHit),
+      ("loadMs", toJson (t1 - t0)),
+      ("elabMs", toJson (t2 - t1))
+    ] ++ (envFallback.map fun f => [("envSnapshotFallback", toJson f)]).getD [])
+  | .ok value =>
+    discard <| CompactedRegion.save r.output `Leck.goal value #[] none
+    let t3 ← IO.monoMsNow
+    return Json.mkObj ([
+      ("state", toJson "issued"),
+      ("code", toJson "issued"),
+      ("envSnapshotHit", toJson envHit),
+      ("loadMs", toJson (t1 - t0)),
+      ("elabMs", toJson (t2 - t1)),
+      ("saveMs", toJson (t3 - t2)),
+      ("levels", toJson (value.levels.map Name.toString)),
+      ("references", toJson value.references),
+      ("axioms", toJson (value.axioms.map Name.toString))
+    ] ++ (envFallback.map fun f => [("envSnapshotFallback", toJson f)]).getD [])
 
 end Leck

@@ -16,7 +16,8 @@ unsafe def workerMain (args : List String) (policy : Option Policy := none)
     | ["version"] => IO.println Lean.githash
     | ["capabilities"] => IO.println <| (Json.mkObj [
         ("protocol", toJson 1), ("theoremQueries", toJson 2), ("pinnedImports", toJson 1),
-        ("foundationGoals", toJson 1), ("goalApplications", toJson 1), ("goalLimits", toJson 1), ("githash", toJson Lean.githash),
+        ("foundationGoals", toJson 1), ("goalApplications", toJson 1), ("goalLimits", toJson 1),
+        ("goalCommand", toJson 1), ("goalEnvSnapshot", toJson 1), ("githash", toJson Lean.githash),
         ("policy", toJson policy.isSome), ("modulePolicyId", toJson (if policy.isSome then some modulePolicyId else none)),
         ("goalPolicy", toJson onGoal.isSome), ("goalPolicyId", toJson (onGoal.map (·.id))),
         ("theoremInspectorId", toJson (inspector.map (·.id)))]).compress
@@ -24,12 +25,24 @@ unsafe def workerMain (args : List String) (policy : Option Policy := none)
     | ["inspect"] =>
       let req ← decode (← (← IO.getStdin).getLine)
       IO.println (toJson (← inspect req)).compress
+    | ["scan-goal-imports"] =>
+      let req ← decode (← (← IO.getStdin).getLine)
+      IO.println (toJson (← scanGoalImports req)).compress
+    | ["parse-header"] =>
+      let req ← decode (← (← IO.getStdin).getLine)
+      IO.println (← parseGoalHeader req).compress
     | ["target-header"] =>
       let parts ← decode (← (← IO.getStdin).getLine)
       IO.println (toJson (← readInput parts).imports).compress
     | ["goal"] => writeGoal (← decode (← (← IO.getStdin).getLine))
+    | ["goal-issue"] =>
+      let req ← decode (← (← IO.getStdin).getLine)
+      IO.println (← issueGoal req).compress
+    | ["goal-warm"] =>
+      let req ← decode (← (← IO.getStdin).getLine)
+      IO.println (← warmGoalEnv req).compress
     | ["serve"] => serve (policy.getD fun _ => pure (.ok Json.null)) onGoal inspector
-    | _ => throw <| IO.userError "expected version, capabilities, workspace, inspect, goal or serve"
+    | _ => throw <| IO.userError "expected version, capabilities, workspace, inspect, scan-goal-imports, parse-header, target-header, goal, goal-issue, goal-warm or serve"
     return 0
   catch e =>
     IO.eprintln e

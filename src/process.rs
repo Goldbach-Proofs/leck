@@ -8,7 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 pub(crate) fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
-    inject_lean_dll_path(cmd, None);
+    output_with_sysroot(cmd, None, input)
+}
+
+pub(crate) fn output_with_sysroot(
+    cmd: &mut Command,
+    sysroot: Option<&Path>,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    inject_lean_dll_path(cmd, sysroot);
     let mut child = cmd
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -37,6 +45,39 @@ pub(crate) fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>>
         });
     }
     checked(child.wait_with_output()?)
+}
+
+/// Resolve and validate the pinned Lean toolchain sysroot.
+/// Accepts either a direct Lean sysroot prefix (`<dir>/bin/lean`) or a project directory
+/// whose Elan/PATH `lean` selects the toolchain.
+pub(crate) fn resolve_sysroot(toolchain_dir: Option<&Path>) -> Result<PathBuf> {
+    let lean_exe = format!("lean{}", std::env::consts::EXE_SUFFIX);
+    let sysroot = if let Some(dir) = toolchain_dir {
+        if dir.join("bin").join(&lean_exe).is_file() {
+            dir.canonicalize()
+                .with_context(|| format!("resolving toolchain sysroot {}", dir.display()))?
+        } else {
+            let mut cmd = Command::new("lean");
+            cmd.current_dir(dir).arg("--print-prefix");
+            PathBuf::from(std::str::from_utf8(&output(&mut cmd, None)?)?.trim())
+        }
+    } else {
+        let mut cmd = Command::new("lean");
+        cmd.arg("--print-prefix");
+        PathBuf::from(std::str::from_utf8(&output(&mut cmd, None)?)?.trim())
+    };
+    let lean_bin = sysroot.join("bin").join(&lean_exe);
+    let githash = output_with_sysroot(
+        Command::new(&lean_bin).arg("--githash"),
+        Some(&sysroot),
+        None,
+    )?;
+    ensure!(
+        std::str::from_utf8(&githash)?.trim() == LEAN_COMMIT,
+        "incompatible Lean toolchain at {} (expected {LEAN_COMMIT})",
+        sysroot.display()
+    );
+    Ok(sysroot)
 }
 fn checked(result: std::process::Output) -> Result<Vec<u8>> {
     if !result.status.success() {
@@ -113,9 +154,20 @@ pub(crate) struct Capabilities {
     pub goal_applications: u32,
     #[serde(default, rename = "goalLimits")]
     pub goal_limits: u32,
+    #[serde(default, rename = "goalCommand")]
+    pub goal_command: u32,
+    #[serde(default, rename = "goalEnvSnapshot")]
+    pub goal_env_snapshot: u32,
 }
 
 pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilities)> {
+    worker_path_with_sysroot(explicit, None)
+}
+
+pub(crate) fn worker_path_with_sysroot(
+    explicit: Option<&Path>,
+    sysroot: Option<&Path>,
+) -> Result<(PathBuf, Capabilities)> {
     let path = if let Some(p) = explicit {
         p.to_owned()
     } else if let Some(p) = std::env::var_os("LECK_WORKER") {
@@ -129,8 +181,8 @@ pub(crate) fn worker_path(explicit: Option<&Path>) -> Result<(PathBuf, Capabilit
         .with_context(|| format!("cannot locate trusted worker {}", path.display()))?;
     let mut cap_cmd = Command::new(&path);
     cap_cmd.arg("capabilities");
-    inject_lean_dll_path(&mut cap_cmd, None);
-    let actual: Capabilities = serde_json::from_slice(&output(&mut cap_cmd, None)?)?;
+    let actual: Capabilities =
+        serde_json::from_slice(&output_with_sysroot(&mut cap_cmd, sysroot, None)?)?;
     ensure!(
         actual.protocol == 1 && actual.githash == LEAN_COMMIT,
         "worker protocol or toolchain does not match Leck"

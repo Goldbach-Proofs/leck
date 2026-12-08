@@ -94,6 +94,7 @@ pub struct Goal {
     key: String,
     object: String,
     cache_hit: bool,
+    stored_meta: Option<crate::goal::StoredGoalMetadata>,
 }
 impl Goal {
     /// Content identity of this frozen proposition under its issuing context.
@@ -303,7 +304,7 @@ impl SessionConfig {
     }
 }
 
-fn foundation_id(b: &Baseline) -> Result<String> {
+pub(crate) fn foundation_id(b: &Baseline) -> Result<String> {
     ensure!(
         b.search_path.is_empty() || !b.modules.is_empty(),
         "foundation directories need explicit roots"
@@ -532,6 +533,7 @@ impl Session {
             ))?),
             object: record.object,
             cache_hit: hit,
+            stored_meta: None,
         })
     }
     pub fn load_goal(&self, path: &Path) -> Result<Goal> {
@@ -558,6 +560,7 @@ impl Session {
                     key: frozen.clone(),
                     object,
                     cache_hit: true,
+                    stored_meta: None,
                 });
             }
         }
@@ -575,6 +578,18 @@ impl Session {
             "re-elaboration differs from the frozen goal"
         );
         Ok(rebuilt)
+    }
+
+    /// Load a frozen goal previously issued into this store by `leck goal`.
+    pub fn load_goal_by_id(&self, goal_id: &str) -> Result<Goal> {
+        let meta = crate::goal::load_goal_metadata(&self.aux, goal_id)?;
+        Ok(Goal {
+            source: meta.source.clone(),
+            key: meta.goal_id.clone(),
+            object: meta.object.clone(),
+            cache_hit: true,
+            stored_meta: Some(meta),
+        })
     }
 
     pub fn verify_module<'s>(
@@ -902,31 +917,107 @@ impl<'s> VerifiedModule<'s> {
         self.session.prepare_goal(text)
     }
     fn goal_context(&self, goal: &Goal) -> Result<Option<Value>> {
-        let Some(binding) = &goal.source.context else {
+        if let Some(binding) = &goal.source.context {
+            let target = self.plan.nodes.last().context("missing target")?;
+            let index = target
+                .closure
+                .iter()
+                .copied()
+                .find(|&i| {
+                    let node = &self.plan.nodes[i];
+                    node.name == binding.module && node.key == binding.key
+                })
+                .with_context(|| {
+                    format!(
+                        "target must import the issued version of {}",
+                        binding.module
+                    )
+                })?;
+            return Ok(Some(context_input(&self.plan, index)));
+        }
+        let Some(meta) = &goal.stored_meta else {
             return Ok(None);
         };
+        if meta.source.foundation == self.session.foundation {
+            return Ok(None);
+        }
+        if meta.imports == ["Init"]
+            && meta.resolved_deps.is_empty()
+            && meta.baseline_modules.is_empty()
+        {
+            return Ok(None);
+        }
+        if !meta.baseline_modules.is_empty() {
+            ensure!(
+                self.session.baseline.identity == meta.baseline_identity
+                    && meta.baseline_modules.iter().all(|m| self
+                        .session
+                        .baseline
+                        .modules
+                        .iter()
+                        .any(|b| b == m)),
+                "goal foundation mismatch"
+            );
+        }
+        if meta.resolved_deps.is_empty() {
+            ensure!(
+                !meta.baseline_modules.is_empty(),
+                "goal foundation mismatch"
+            );
+            return Ok(None);
+        }
         let target = self.plan.nodes.last().context("missing target")?;
-        let index = target
-            .closure
+        let mut matched_indices = Vec::new();
+        for dep in &meta.resolved_deps {
+            let index = target
+                .closure
+                .iter()
+                .copied()
+                .find(|&i| {
+                    let node = &self.plan.nodes[i];
+                    node.name == dep.name && node.hashes == dep.sha256
+                })
+                .with_context(|| {
+                    format!("target must import the issued version of {}", dep.name)
+                })?;
+            matched_indices.push(index);
+        }
+        let roots: Vec<&str> = meta
+            .imports
             .iter()
-            .copied()
-            .find(|&i| {
-                let node = &self.plan.nodes[i];
-                node.name == binding.module && node.key == binding.key
-            })
-            .with_context(|| {
-                format!(
-                    "target must import the issued version of {}",
-                    binding.module
-                )
-            })?;
-        Ok(Some(context_input(&self.plan, index)))
+            .filter(|m| meta.resolved_deps.iter().any(|d| d.name == **m))
+            .map(String::as_str)
+            .collect();
+        ensure!(
+            !roots.is_empty(),
+            "goal import context has no verified root"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let mut modules = Vec::new();
+        for &idx in &matched_indices {
+            for &i in self.plan.nodes[idx]
+                .closure
+                .iter()
+                .chain(std::iter::once(&idx))
+            {
+                if seen.insert(i) {
+                    modules.push((&self.plan.nodes[i].name, &self.plan.nodes[i].parts));
+                }
+            }
+        }
+        Ok(Some(json!({
+            "root": roots[0],
+            "roots": roots,
+            "modules": modules,
+        })))
     }
     fn goal_object(&self, goal: &Goal) -> Result<PathBuf> {
-        ensure!(
-            goal.source.foundation == self.session.foundation,
-            "goal foundation mismatch"
-        );
+        if goal.stored_meta.is_none() {
+            ensure!(
+                goal.source.foundation == self.session.foundation,
+                "goal foundation mismatch"
+            );
+        }
         let object = self.session.aux.object(&goal.object);
         ensure!(
             crate::store::copy_digest(&object, std::io::sink())? == goal.object,
@@ -1443,5 +1534,47 @@ pub fn query_theorem_with_goal_limits(
     if goal_file.is_some() {
         report.query_ms.insert("goal".into(), goal_ms);
     }
+    report
+}
+
+/// Query a theorem against a frozen goal previously issued by `leck goal` into `req.artifact_dir`.
+pub fn query_theorem_with_goal_id(
+    req: &VerifyRequest,
+    name: &str,
+    goal_id: &str,
+    policy_input: Option<&Value>,
+) -> TheoremReport {
+    let start = Instant::now();
+    if let Err(e) = single_target(req) {
+        return TheoremReport::incomplete(name, "setup", e.to_string());
+    }
+    let mut session = match Session::open(req) {
+        Ok(s) => s,
+        Err(e) => return TheoremReport::incomplete(name, "setup", format!("{e:#}")),
+    };
+    if policy_input.is_some() && session.goal_policy_id.is_none() {
+        return TheoremReport::incomplete(
+            name,
+            "setup",
+            "the selected worker has no goal policy".into(),
+        );
+    }
+    let goal_start = Instant::now();
+    let goal = match session.load_goal_by_id(goal_id) {
+        Ok(g) => g,
+        Err(e) => return TheoremReport::incomplete(name, "goal", format!("{e:#}")),
+    };
+    let goal_ms = elapsed(goal_start);
+    let mut module = match session.verify_module(req) {
+        Ok(m) => m,
+        Err(r) => return TheoremReport::initial(*r, name),
+    };
+    let mut t = module.theorem(name);
+    let mut report = match policy_input {
+        Some(input) => t.check_with_policy(&goal, input),
+        None => t.check(&goal),
+    };
+    report.timings_ms.total = elapsed(start);
+    report.query_ms.insert("goal".into(), goal_ms);
     report
 }

@@ -31,6 +31,7 @@ struct Scanned {
 pub(crate) struct Node {
     pub name: String,
     pub parts: Vec<PathBuf>,
+    pub hashes: Vec<String>,
     pub imports: Vec<Import>,
     pub key: String,
     pub direct: Vec<usize>,
@@ -334,6 +335,7 @@ pub(crate) fn compose_node(
     Ok(Node {
         name,
         parts,
+        hashes: hashes.to_vec(),
         imports,
         key,
         direct,

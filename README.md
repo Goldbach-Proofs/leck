@@ -40,8 +40,9 @@ To build from source on Linux, install Rust 1.89+ and Elan, check out the releas
 | Command | Operation | Input |
 | --- | --- | --- |
 | `leck verify` | The compiled declarations in the requested import graph | Whole Lake project, one module or source path, or a prepared manifest |
+| `leck goal` | Elaborate, kernel-check (`Prop`), and freeze one proposition; `warm` builds a cross-process Mathlib snapshot | UTF-8 file with optional Lean `import` header + one proposition, or `warm` |
 | `leck inspect` | The checked type and transitive axioms of a theorem | One owning module and a fully qualified theorem name |
-| `leck match` | Whether the theorem proves exactly the supplied proposition, up to Lean's definitional equality | Same as `inspect`, plus a UTF-8 file containing one term |
+| `leck match` | Whether the theorem proves exactly the supplied proposition, up to Lean's definitional equality | Same as `inspect`, plus `--expect FILE` or a frozen `--goal-id ID` |
 | `leck imports publish` | Verify shared imports and publish a snapshot that workers can mount read-only | Prepared dependency manifest and output directory |
 | `leck imports validate` | Check a transferred snapshot and its files against a trusted digest | Snapshot directory and expected SHA-256 |
 
@@ -56,6 +57,30 @@ leck verify +Diamond.Main -o Main.leck
 ```
 
 `--jobs` runs independent modules in parallel. `--threads-per-module` replays independent declaration groups within one module. Lake builds missing or stale compiled files. `--no-build` asks Lake to require an up-to-date build. `--fresh` requests new kernel replay of each selected target. Imports can still reuse verified records. Point `--artifact-dir DIR` at a store whose writers you trust. [Artifact identity and sharing](docs/artifact-cache.md) · [Scheduling and thread limits](docs/parallel-replay.md)
+
+### Check and freeze a standalone proposition
+
+Write a UTF-8 file with optional Lean `import` lines and one proposition (no `theorem` header or proof):
+
+```lean
+-- statement.lean
+import Mathlib
+
+∀ n : ℕ, n + 0 = n
+```
+
+```sh
+# Standalone check (omitted imports default to Lean's implicit Init)
+leck goal statement.lean --artifact-dir "$STORE" --json
+
+# Pre-warm a cross-process Mathlib snapshot once per host/toolchain (read-only for future jobs)
+leck goal warm --artifact-dir "$STORE" --json
+
+# Match a submitted proof directly against the issued frozen goal ID
+leck match +Lab.Proof --theorem Lab.answer --goal-id "$GOAL_ID" --artifact-dir "$STORE" --json
+```
+
+`leck goal` handles `False`, polymorphic `let`, `match`, `let rec`, and multi-line commented import headers, while rejecting non-`Prop` terms (`1 + 1`, `Nat`) and type errors with exit code `1` and original file/line/column diagnostics. Missing imports or resource limits exit `2`. Use `./warm` for a file literally named `warm`. [Full `leck goal` reference](docs/goal.md) · [CI zero-Lake integration](docs/integration.md#checking-standalone-statements-in-ci)
 
 ### Check one theorem against an independent specification
 

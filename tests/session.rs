@@ -911,3 +911,61 @@ fn pinned_views_preserve_split_visibility_and_ordered_proof_bindings() -> Result
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the pinned native worker"]
+fn goal_command_issues_and_matches_by_goal_id() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path();
+    fs::write(
+        project.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        project.join("lakefile.toml"),
+        "name=\"goalid\"\n[[lean_lib]]\nname=\"Spec\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    fs::write(
+        project.join("Spec.lean"),
+        "def ok (n : Nat) : Prop := n = 0\n",
+    )?;
+    fs::write(
+        project.join("Submission.lean"),
+        "import Spec\ntheorem Submission.answer : (let f := @id; ok 0 ∧ f True) := ⟨rfl, True.intro⟩\n",
+    )?;
+    let build = Command::new("lake")
+        .args(["build", "+Submission:olean"])
+        .current_dir(project)
+        .output()?;
+    ensure!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let store = project.join("store");
+    let stmt = project.join("stmt.lean");
+    fs::write(&stmt, "import Spec\n\nlet f := @id; ok 0 ∧ f True\n")?;
+    let report = leck::check_goal(&leck::GoalCommandRequest {
+        file: stmt,
+        artifact_dir: store.clone(),
+        goal_env_dir: None,
+        toolchain_dir: Some(project.to_path_buf()),
+        search_paths: vec![project.join(".lake/build/lib/lean")],
+        base_search_paths: Vec::new(),
+        baseline_modules: Vec::new(),
+        baseline_identity: None,
+        worker: None,
+        limits: leck::GoalLimits::default(),
+        fresh: false,
+        use_goal_env: true,
+    });
+    assert_eq!(report.outcome, Outcome::Verified, "{:?}", report.reason);
+    let goal_id = report.goal_id.expect("issued goal id");
+
+    let req = request(project, &store);
+    let matched = leck::query_theorem_with_goal_id(&req, "Submission.answer", &goal_id, None);
+    assert_eq!(matched.outcome, Outcome::Verified, "{:?}", matched.reason);
+    assert_eq!(matched.matches_goal, Some(true));
+    Ok(())
+}

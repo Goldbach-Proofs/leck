@@ -105,7 +105,7 @@ def package(dest):
             raise RuntimeError("worker toolchain differs from project")
         capabilities = json.loads(output(str(worker_bin), "capabilities", env=w_env))
         required = {"protocol": 1, "theoremQueries": 2, "policy": False, "goalPolicy": False,
-                    "goalApplications": 1, "goalLimits": 1}
+                    "goalApplications": 1, "goalLimits": 1, "goalCommand": 1, "goalEnvSnapshot": 1}
         for key, expected in required.items():
             actual = capabilities.get(key)
             if type(actual) is not type(expected) or actual != expected:
