@@ -84,7 +84,27 @@ flowchart LR
 
 Changing the proposition affects the goal and witness. Changing a proof can change its axioms while preserving its displayed theorem type. Leck qualifies each target audit by its module record and the effective ordered import view. When flat imports agree on the full contents of every overlapping declaration, it can also reuse the contributing module's facts across different submissions. A conflicting proof binding or split-module visibility selects the exact-view cache. A matching name and type alone cannot establish axiom provenance.
 
-The `queries/` subdirectory has its own `records/`, `objects/`, `locks/` and `staging/`. Records identify a frozen goal, a target audit, an exact import view or facts owned by a dependency. Source text, toolchain, architecture, trusted roots, foundation identity and any explicit goal elaboration limits bind goal issuance. Default limits preserve existing goal keys. Portable goal descriptions additionally bind the resulting object's digest. Query records use independent format domains so a change in audit semantics can leave kernel replay records intact. Truncated or missing objects trigger recomputation. A failed or interrupted audit cannot supply an empty axiom set.
+The `queries/` subdirectory has its own `records/`, `objects/`, `goals/`, `locks/` and `staging/`. Records identify a frozen goal, a target audit, an exact import view or facts owned by a dependency. `queries/goals/<goal-id>.json` stores metadata enabling `leck match --goal-id <ID>`. Source text, toolchain, architecture, trusted roots, foundation identity, all resolved non-foundation `.olean` parts and their transitive dependencies, and any explicit goal elaboration limits bind goal issuance. Modifying any imported community `.olean` automatically produces a new goal key and invalidates cached `leck goal` results. Default limits preserve existing v0.3.x goal keys. Portable goal descriptions additionally bind the resulting object's digest. Query records use independent format domains so a change in audit semantics can leave kernel replay records intact. Truncated or missing objects trigger recomputation. A failed or interrupted audit cannot supply an empty axiom set.
+
+## Three distinct cache layers
+
+| Store path | Reused work | Trust & mount mode |
+| --- | --- | --- |
+| `records/` + `objects/` | Kernel replay of compiled Lean modules | Writable by trusted verifiers; or published as read-only snapshots via `leck imports publish`. |
+| `queries/` (`records/`, `objects/`, `goals/`) | Identical single-goal elaborations and theorem axiom audits | Writable by verifiers issuing goals or audits; content-addressed objects verified by SHA-256. |
+| `goal-env/<env-key>/` (or custom `--goal-env-dir`) | Cross-process Mathlib import & syntax extension initialization across **distinct unseen** propositions | Written only by trusted `leck goal warm` (per-key lock + atomic rename); opened strictly **read-only** by `leck goal <FILE>`. |
+
+```text
+goal-env/
+  locks/<env-key>              Advisory lock used only by `leck goal warm`
+  staging/                     Temporary build directory used only by `leck goal warm`
+  <env-key>/
+    manifest.json              Toolchain, worker SHA-256, imports, dependency identity, and file digests
+    snapshot.bin               Lean v3 compacted region containing finalized Environment + init module indices
+    snapshot.bin.deps          Ordered ModuleArtifacts list pointing to backing .olean/.ir regions
+```
+
+For sandboxed CI deployments where `queries/` is shared across job sandboxes (e.g. `0777`), place `goal-env` in a **separate trusted host directory** (such as `/var/lib/goldbach-ci-v4/goal-env`, `root:root 0755`) warmed by the host worker process and mounted read-only into statement sandboxes via `--goal-env-dir`. Readers verify `manifest.json`, `snapshot.bin.deps`, and every byte of `snapshot.bin` before mapping the snapshot; missing, mismatched, or damaged snapshots fall back cleanly to full import. [Standalone `leck goal` reference](goal.md)
 
 ### Shared filesystem requirements
 

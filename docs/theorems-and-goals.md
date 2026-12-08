@@ -1,14 +1,19 @@
 # Theorems and goals
 
-A theorem query takes one owning module and the fully qualified name of a theorem declared in that module. Use `inspect` for the checked type and transitive axioms. Add an explicit proposition with `match` to check what that theorem proves.
+A theorem query takes one owning module and the fully qualified name of a theorem declared in that module. Use `inspect` for the checked type and transitive axioms. Use `goal` to independently check and freeze a standalone proposition (with optional Lean `import` header) before any proof exists, or add `--expect FILE` / `--goal-id ID` to `match` to check what that theorem proves.
 
 ```sh
 cd examples/specification
 leck inspect +Lab.Proof --theorem Lab.answer --json
 leck match Lab/Proof.lean --theorem Lab.answer --expect expected.txt --context +Lab.Spec --json
+
+# Or issue and freeze the proposition first, then match by goal ID:
+printf 'import Lab.Spec\n\nLab.IsZero ⟨0⟩\n' > statement.lean
+GOAL_ID=$(leck goal statement.lean --json | jq -r '.goal_id')
+leck match +Lab.Proof --theorem Lab.answer --goal-id "$GOAL_ID" --json
 ```
 
-Both commands also accept `--prepared MANIFEST` with one target. `--fresh` replays the selected target and preserves compatible dependency records. The source path and the module name select the same owner.
+`--expect` and `--goal-id` are mutually exclusive. Both `inspect` and `match` also accept `--prepared MANIFEST` with one target. `--fresh` replays the selected target and preserves compatible dependency records. The source path and the module name select the same owner. [Standalone `leck goal` and `goal-env` snapshots](goal.md)
 
 ## Which environment gives a goal its meaning?
 
@@ -130,4 +135,6 @@ For an applied goal, `goal_application` records `operator`, the frozen `argument
 
 ## Persisting a goal
 
-`Goal::save` writes the authoritative source description and the digest of the kernel object. `Session::load_goal` restores a compatible object from the trusted query store. For foundation-only goals, a missing object can be rebuilt if fresh elaboration reproduces its original digest. For a project-context goal, copy the matching query record and object, or reissue it using the independently verified specification. Changing the foundation or the specification requires new issuance. `prepare_goal_fresh` bypasses the shared source index for trusted foundation syntax that reads external state. [Shared records and objects](artifact-cache.md)
+`leck goal` persists both the frozen goal object in `queries/objects/<sha256>` and its metadata index in `queries/goals/<goal-id>.json`, allowing `leck match --goal-id <ID>` and `Session::load_goal_by_id` to match against it directly without re-elaborating the statement. When a goal was issued against project or community imports, `match --goal-id` verifies that the target imports the exact `.olean` SHA-256 digests recorded at issuance and runs Lean's kernel declaration-equality check (`checkGoalContext`).
+
+In Rust, `Goal::save` writes the authoritative source description and the digest of the kernel object. `Session::load_goal` restores a compatible object from the trusted query store. For foundation-only goals, a missing object can be rebuilt if fresh elaboration reproduces its original digest. For a project-context goal, copy the matching query record and object, or reissue it using the independently verified specification. Changing the foundation or the specification requires new issuance. `prepare_goal_fresh` bypasses the shared source index for trusted foundation syntax that reads external state. [Shared records and objects](artifact-cache.md) · [Standalone `leck goal` reference](goal.md)

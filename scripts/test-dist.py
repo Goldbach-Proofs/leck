@@ -128,7 +128,40 @@ def verify(assets_dir: Path | None) -> None:
             )
         )
         assert reused["outcome"] == "verified" and all(m["state"] == "reused" for m in reused["modules"])
-        print(f"[{triple}] Packaged binaries, sha256, scoped match, refusal, and cache reuse passed.")
+
+        goal_file = scratch / "standalone_goal.lean"
+        goal_file.write_text("import Lab.Spec\n\nLab.IsZero ⟨0⟩\n", encoding="utf-8")
+        issued_goal = json.loads(
+            subprocess.check_output(
+                [str(leck_bin), "goal", str(goal_file), "--artifact-dir", str(store_dir), "--json"],
+                cwd=spec_dir,
+                text=True,
+                env=env,
+            )
+        )
+        assert issued_goal["outcome"] == "verified" and issued_goal["code"] == "issued"
+        assert issued_goal["goal_id"] and issued_goal["object"]
+        matched_by_id = json.loads(
+            subprocess.check_output(
+                [
+                    str(leck_bin),
+                    "match",
+                    "+Lab.Proof",
+                    "--theorem",
+                    "Lab.answer",
+                    "--goal-id",
+                    issued_goal["goal_id"],
+                    "--artifact-dir",
+                    str(store_dir),
+                    "--json",
+                ],
+                cwd=spec_dir,
+                text=True,
+                env=env,
+            )
+        )
+        assert matched_by_id["outcome"] == "verified" and matched_by_id["matches_goal"] is True
+        print(f"[{triple}] Packaged binaries, sha256, scoped match, goal/goal-id, refusal, and cache reuse passed.")
 
 
 if __name__ == "__main__":

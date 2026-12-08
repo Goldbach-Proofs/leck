@@ -21,13 +21,23 @@ enum Command {
     Verify(VerifyArgs),
     /// Report a target theorem's checked type and transitive axioms.
     Inspect(TheoremArgs),
-    /// Check the selected theorem against exactly the proposition in FILE.
+    /// Check and freeze one Lean proposition (or `warm` the Mathlib goal-env snapshot).
+    Goal(GoalArgs),
+    /// Check the selected theorem against a proposition file (`--expect`) or frozen goal (`--goal-id`).
+    #[command(group(clap::ArgGroup::new("goal_spec").args(["expect", "goal_id"]).required(true)))]
     Match {
         #[command(flatten)]
         query: TheoremArgs,
         /// UTF-8 file containing one Lean proposition.
         #[arg(long, value_name = "FILE")]
-        expect: PathBuf,
+        expect: Option<PathBuf>,
+        /// Frozen goal ID previously issued by `leck goal` into the same artifact store.
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with_all = ["expect", "context", "goal_max_heartbeats", "goal_max_rec_depth"]
+        )]
+        goal_id: Option<String>,
         /// Elaborate the proposition in this verified import's public scope (e.g. +Spec).
         #[arg(long, value_name = "+MODULE")]
         context: Option<String>,
@@ -121,6 +131,54 @@ struct TheoremArgs {
     /// Fully qualified theorem declared by the selected target.
     #[arg(long, value_name = "NAME")]
     theorem: String,
+}
+
+#[derive(ClapArgs)]
+struct GoalArgs {
+    /// UTF-8 file containing optional Lean `import` lines and one proposition, or `warm` to
+    /// pre-warm the cross-process Mathlib snapshot (use `./warm` for a file literally named `warm`).
+    #[arg(value_name = "FILE|warm")]
+    target: String,
+    /// Trusted directory for verification records, frozen goals, and default goal-env snapshots.
+    #[arg(long, value_name = "DIR")]
+    artifact_dir: Option<PathBuf>,
+    /// Directory for cross-process Mathlib environment snapshots (defaults to `<artifact-dir>/goal-env`;
+    /// read-only during `leck goal <FILE>`, writable during `leck goal warm`).
+    #[arg(long, value_name = "DIR")]
+    goal_env_dir: Option<PathBuf>,
+    /// Lean toolchain sysroot (`<dir>/bin/lean`) or project directory selecting the toolchain.
+    #[arg(long, value_name = "DIR")]
+    toolchain_dir: Option<PathBuf>,
+    /// Explicit `.olean` search path directory (repeatable or OS-path-separated; avoids invoking Lake).
+    #[arg(long, value_name = "DIR")]
+    search_path: Vec<PathBuf>,
+    /// Immutable foundation `.olean` search path covered by `--baseline-identity` (repeatable).
+    #[arg(long, value_name = "DIR")]
+    base_search_path: Vec<PathBuf>,
+    /// Trusted foundation root module covered by `--baseline-identity` (repeatable, e.g. Mathlib).
+    #[arg(long, value_name = "MODULE")]
+    baseline_module: Vec<String>,
+    /// Precomputed 64-hex SHA-256 identity of the immutable foundation.
+    #[arg(long, value_name = "SHA256")]
+    baseline_identity: Option<String>,
+    /// Explicit matching native worker executable.
+    #[arg(long, value_name = "FILE")]
+    worker: Option<PathBuf>,
+    /// Lean heartbeat limit when elaborating the proposition (0 disables the limit).
+    #[arg(long, value_name = "N")]
+    goal_max_heartbeats: Option<u32>,
+    /// Lean recursion depth when elaborating the proposition (0 disables the limit).
+    #[arg(long, value_name = "N")]
+    goal_max_rec_depth: Option<u32>,
+    /// Bypass the single-goal cache (or force rebuilding the snapshot during `goal warm`).
+    #[arg(long)]
+    fresh: bool,
+    /// Disable cross-process `goal-env` snapshot restoration and always run full import.
+    #[arg(long)]
+    no_goal_env: bool,
+    /// Emit a machine-readable JSON report.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(ClapArgs)]
@@ -226,9 +284,121 @@ fn verify(args: VerifyArgs) -> ExitCode {
     ExitCode::from(report.exit_code())
 }
 
+fn goal_cmd(args: GoalArgs) -> ExitCode {
+    let artifact_dir = match args.artifact_dir {
+        Some(p) => p,
+        None => match leck::default_store() {
+            Ok(p) => p,
+            Err(e) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&leck::GoalReport::incomplete(
+                            "setup_error",
+                            format!("{e:#}")
+                        ))
+                        .expect("serializable goal report")
+                    );
+                } else {
+                    eprintln!("{e:#}");
+                }
+                return ExitCode::from(2);
+            }
+        },
+    };
+    if args.target == "warm" {
+        let req = leck::GoalWarmRequest {
+            artifact_dir,
+            goal_env_dir: args.goal_env_dir,
+            toolchain_dir: args.toolchain_dir,
+            search_paths: args.search_path,
+            base_search_paths: args.base_search_path,
+            baseline_modules: args.baseline_module,
+            baseline_identity: args.baseline_identity,
+            worker: args.worker,
+            fresh: args.fresh,
+        };
+        return match leck::warm_goal_env(&req) {
+            Ok(report) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("serializable warm report")
+                    );
+                } else if report.reused {
+                    println!(
+                        "Reused goal-env snapshot {} ({} bytes)",
+                        report.env_key, report.snapshot_bytes
+                    );
+                } else {
+                    println!(
+                        "Warmed goal-env snapshot {} ({} bytes, {} ms)",
+                        report.env_key, report.snapshot_bytes, report.total_ms
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                if args.json {
+                    let err = serde_json::json!({
+                        "schema_version": 1,
+                        "outcome": leck::Outcome::Incomplete,
+                        "code": "warm_error",
+                        "reason": format!("{e:#}"),
+                    });
+                    println!("{err}");
+                } else {
+                    eprintln!("{e:#}");
+                }
+                ExitCode::from(2)
+            }
+        };
+    }
+    let req = leck::GoalCommandRequest {
+        file: PathBuf::from(args.target),
+        artifact_dir,
+        goal_env_dir: args.goal_env_dir,
+        toolchain_dir: args.toolchain_dir,
+        search_paths: args.search_path,
+        base_search_paths: args.base_search_path,
+        baseline_modules: args.baseline_module,
+        baseline_identity: args.baseline_identity,
+        worker: args.worker,
+        limits: leck::GoalLimits {
+            max_heartbeats: args.goal_max_heartbeats,
+            max_rec_depth: args.goal_max_rec_depth,
+        },
+        fresh: args.fresh,
+        use_goal_env: !args.no_goal_env,
+    };
+    let report = leck::check_goal(&req);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).expect("serializable goal report")
+        );
+    } else {
+        if let Some(id) = &report.goal_id {
+            println!("goal_id: {id}");
+        }
+        if let Some(obj) = &report.object {
+            println!("object: {obj}");
+        }
+        println!(
+            "{:?} ({})  {} ms",
+            report.outcome, report.code, report.timings_ms.total
+        );
+        if let Some(reason) = &report.reason {
+            eprintln!("{reason}");
+        }
+    }
+    ExitCode::from(report.exit_code())
+}
+
 fn query(
     args: TheoremArgs,
     expect: Option<PathBuf>,
+    goal_id: Option<String>,
     context: Option<String>,
     policy_file: Option<PathBuf>,
     limits: leck::GoalLimits,
@@ -248,14 +418,20 @@ fn query(
         Ok((request(&args.input, None)?, context, policy))
     };
     let report = match setup() {
-        Ok((req, context, policy)) => leck::query_theorem_with_goal_limits(
-            &req,
-            &args.theorem,
-            expect.as_deref(),
-            context,
-            policy.as_ref(),
-            limits,
-        ),
+        Ok((req, context, policy)) => {
+            if let Some(id) = goal_id.as_deref() {
+                leck::query_theorem_with_goal_id(&req, &args.theorem, id, policy.as_ref())
+            } else {
+                leck::query_theorem_with_goal_limits(
+                    &req,
+                    &args.theorem,
+                    expect.as_deref(),
+                    context,
+                    policy.as_ref(),
+                    limits,
+                )
+            }
+        }
         Err(e) => TheoremReport::incomplete(&args.theorem, "setup", format!("{e:#}")),
     };
     if args.input.json {
@@ -288,23 +464,32 @@ fn main() -> ExitCode {
             }
         },
         Command::Verify(args) => verify(args),
-        Command::Inspect(args) => query(args, None, None, None, leck::GoalLimits::default()),
+        Command::Goal(args) => goal_cmd(args),
+        Command::Inspect(args) => query(args, None, None, None, None, leck::GoalLimits::default()),
         Command::Match {
             query: args,
             expect,
+            goal_id,
             context,
             policy_input,
             goal_max_heartbeats,
             goal_max_rec_depth,
-        } => query(
-            args,
-            Some(expect),
-            context,
-            policy_input,
-            leck::GoalLimits {
-                max_heartbeats: goal_max_heartbeats,
-                max_rec_depth: goal_max_rec_depth,
-            },
-        ),
+        } => {
+            if expect.is_none() && goal_id.is_none() {
+                eprintln!("error: `leck match` requires either --expect <FILE> or --goal-id <ID>");
+                return ExitCode::from(2);
+            }
+            query(
+                args,
+                expect,
+                goal_id,
+                context,
+                policy_input,
+                leck::GoalLimits {
+                    max_heartbeats: goal_max_heartbeats,
+                    max_rec_depth: goal_max_rec_depth,
+                },
+            )
+        }
     }
 }

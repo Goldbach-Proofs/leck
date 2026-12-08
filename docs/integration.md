@@ -115,6 +115,70 @@ let verdict = module.theorem(name).check_with_policy(&goal, &input);
 
 The session retains the verified module throughout this sequence. For a project-scoped reference, issue the effective goal using `prepare_imported_goal` with the same specification module. The runnable JSON Lines example demonstrates the contract for ordered premise texts, including the final policy veto. [Batch example](../examples/judge.rs) · [Example inspector and goal policy](../examples/AxiomPolicy.lean)
 
+## Checking standalone statements in CI
+
+CI workers checking newly submitted problem statements often run inside isolated, network-less sandboxes with pre-built Mathlib bases and dynamically compiled community dependencies, without invoking `lake`.
+
+```mermaid
+flowchart LR
+    Q["Enqueue statement + ordered imports"] --> R["Resolve transitive community DAG & pin commit SHA"]
+    R --> C["Check local & remote .olean cache"]
+    C -->|cache miss| B["Compile missing official deps (DagCompiler + OOM backoff)"]
+    B --> U["Backfill compiled official .olean cache"]
+    C -->|all hit| G["Write statement.lean (ordered imports + proposition)"]
+    U --> G
+    G --> L{"leck goal statement.lean (zero-lake flags, RO --goal-env-dir)"}
+    L -->|imports == Mathlib & valid snapshot| S["Restore goal-env/<env-key>/ snapshot"]
+    L -->|other imports or fallback| F["Full Lean import (community + base .oleans)"]
+    S --> K["Elaborate & kernel-check Prop -> freeze goal_id"]
+    F --> K
+    K -->|exit 0| OK["ACCEPTED (goal_id + object SHA-256)"]
+    K -->|exit 1| REJ["REJECTED (statement syntax/type/non-Prop error)"]
+    K -->|exit 2 / timeout / OOM| ERR["ERROR (resource/import/infra failure)"]
+```
+
+### 1. Warm the shared Mathlib snapshot once per host
+
+After worker startup verifies the Lean toolchain and local Mathlib base, the trusted worker host process warms a read-only shared directory (for example `/var/lib/goldbach-ci-v4/goal-env`, owned `root:root` mode `0755`):
+
+```sh
+leck goal warm \
+  --toolchain-dir /opt/goldbach-ci/toolchains/lean-4.36.0 \
+  --base-search-path /var/lib/goldbach-ci-v4/base/lean/.lake/build/lib/lean \
+  --base-search-path /var/lib/goldbach-ci-v4/base/lean/.lake/packages/mathlib/.lake/build/lib/lean \
+  --base-search-path /var/lib/goldbach-ci-v4/base/lean/.lake/packages/batteries/.lake/build/lib/lean \
+  --baseline-module Mathlib \
+  --baseline-identity "$BASE_IDENTITY_SHA256" \
+  --artifact-dir /var/lib/goldbach-ci-v4/cache/leck \
+  --goal-env-dir /var/lib/goldbach-ci-v4/goal-env \
+  --worker /opt/goldbach-ci-v4/bin/leck-worker \
+  --json
+```
+
+Concurrent workers on the same machine serialize on the per-key lock; if the snapshot is still warming when a statement arrives, `leck goal` falls back transparently to full import without blocking.
+
+### 2. Invoke `leck goal` inside each job sandbox (zero `lake`)
+
+Mount `--goal-env-dir` and the base `.olean` directories **read-only**, pass any job-compiled community `.olean` directory via `--search-path`, and invoke `leck goal`:
+
+```sh
+leck goal "$WORK_DIR/statement.lean" \
+  --toolchain-dir /opt/goldbach-ci/toolchains/lean-4.36.0 \
+  --search-path "$WORK_DIR/out" \
+  --base-search-path /var/lib/goldbach-ci-v4/base/lean/.lake/build/lib/lean \
+  --base-search-path /var/lib/goldbach-ci-v4/base/lean/.lake/packages/mathlib/.lake/build/lib/lean \
+  --baseline-module Mathlib \
+  --baseline-identity "$BASE_IDENTITY_SHA256" \
+  --artifact-dir /var/lib/goldbach-ci-v4/cache/leck \
+  --goal-env-dir /var/lib/goldbach-ci-v4/goal-env \
+  --worker /opt/goldbach-ci-v4/bin/leck-worker \
+  --json
+```
+
+- **Pure `Mathlib` statements** (`import Mathlib`) restore `goal-env/<env-key>/` directly, avoid re-scanning Mathlib via `--baseline-identity`, and produce frozen objects byte-identical to full import.
+- **Statements with community imports** (or mixed base imports like `Mathlib` + `ResearchSupport.Defs`, or `Init`-only files) skip the Mathlib snapshot, hash all resolved community `.olean`s and their transitive dependencies into the `queries/` cache key, and run a full import against the exact ordered imports.
+- **Verdict classification**: treat exit `0` as accepted, exit `1` (`"code":"goal_error"`) as a definite statement rejection, and exit `2` (`"resource_exhausted"`, `"import_error"`, `"setup_error"`, `"worker_error"`) or sandbox timeout/OOM as an infrastructure/resource error rather than an author error. [Full `leck goal` reference](goal.md)
+
 ## Process boundaries
 
 Lake project configuration, native syntax extensions and the worker executable are trusted code. A service compiles third-party submissions in its own isolated build environment, supplies controller-owned manifests and specifications, controls writers to its store and enforces resource limits. Leck returns kernel facts and policy decisions. The caller owns job identity, rate limiting, publication and durable receipts. The JSON Lines example exercises the same public SDK. [Batch processing](batch.md) · [Worker lifetime and pinning](pinned-imports.md) · [Theorem report schema](theorems-and-goals.md)
