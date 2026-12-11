@@ -136,6 +136,18 @@ pub struct ModuleReport {
     pub started_us: u64,
     pub finished_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub declarations: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

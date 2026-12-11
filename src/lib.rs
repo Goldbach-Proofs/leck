@@ -41,14 +41,95 @@ use prepare::{Plan, elapsed};
 use process::{Dependency, Worker};
 pub use query::*;
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 use store::{Claim, Record, Store};
+
+/// Prefix for structured per-module progress events emitted on stderr when `--progress jsonl` is enabled.
+pub const PROGRESS_PREFIX: &str = "@leck-progress ";
+
+static PROGRESS_JSONL: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable structured JSONL progress output on stderr (`@leck-progress {...}`).
+pub fn set_progress_jsonl(enabled: bool) {
+    PROGRESS_JSONL.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn progress_jsonl_enabled() -> bool {
+    if PROGRESS_JSONL.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ENV_ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENV_ENABLED.get_or_init(|| {
+        std::env::var("LECK_PROGRESS")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("jsonl"))
+    })
+}
+
+pub(crate) fn emit_progress(event: serde_json::Value) {
+    if !progress_jsonl_enabled() {
+        return;
+    }
+    if let Ok(line) = serde_json::to_string(&event) {
+        let stderr = std::io::stderr();
+        let mut handle = stderr.lock();
+        let _ = writeln!(handle, "{PROGRESS_PREFIX}{line}");
+        let _ = handle.flush();
+    }
+}
+
+pub(crate) fn emit_plan(req: &VerifyRequest, plan: &Plan, prepare_ms: u64) {
+    if !progress_jsonl_enabled() {
+        return;
+    }
+    emit_progress(serde_json::json!({
+        "event": "plan",
+        "total": plan.nodes.len(),
+        "targets": plan.targets,
+        "lanes": req.jobs.min(plan.nodes.len().max(1)),
+        "threads": req.threads_per_module,
+        "prepare_ms": prepare_ms,
+    }));
+}
+
+fn olean_parts_bytes(parts: &[PathBuf]) -> u64 {
+    parts
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum()
+}
+
+fn emit_module_done(lane: usize, target: bool, olean_bytes: u64, report: &ModuleReport) {
+    if !progress_jsonl_enabled() {
+        return;
+    }
+    emit_progress(serde_json::json!({
+        "event": "module_done",
+        "lane": lane,
+        "module": report.name,
+        "target": target,
+        "state": report.state,
+        "duration_ms": report.duration_ms,
+        "restore_ms": report.restore_ms,
+        "read_ms": report.read_ms,
+        "replay_ms": report.replay_ms,
+        "save_ms": report.save_ms,
+        "lock_wait_ms": report.lock_wait_ms,
+        "declarations": report.declarations,
+        "olean_bytes": olean_bytes,
+        "worker_rss_bytes": report.worker_rss_bytes,
+        "reason": report.reason,
+    }));
+}
 
 type Completed = (ModuleReport, Option<Record>);
 struct Job {
     index: usize,
+    lane: usize,
     deps: Vec<Dependency>,
     retain: bool,
 }
@@ -64,6 +145,12 @@ fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleRepo
         lock_wait_ms: 0,
         started_us: 0,
         finished_us: 0,
+        declarations: None,
+        restore_ms: None,
+        read_ms: None,
+        replay_ms: None,
+        save_ms: None,
+        worker_rss_bytes: None,
         spans: Vec::new(),
         policy: serde_json::Value::Null,
         module_policy: None,
@@ -80,6 +167,11 @@ fn check_one(
     let start = Instant::now();
     let node = &plan.nodes[job.index];
     let target = plan.targets.binary_search(&node.name).is_ok();
+    let olean_bytes = if progress_jsonl_enabled() {
+        olean_parts_bytes(&node.parts)
+    } else {
+        0
+    };
     let direct = node
         .direct
         .iter()
@@ -104,8 +196,16 @@ fn check_one(
         report.key = Some(node.key.clone());
         report.duration_ms = elapsed(start);
         report.lock_wait_ms = wait_ms;
+        emit_module_done(job.lane, target, olean_bytes, &report);
         return Ok((report, Some(record)));
     }
+    emit_progress(serde_json::json!({
+        "event": "module_start",
+        "lane": job.lane,
+        "module": node.name,
+        "target": target,
+        "olean_bytes": olean_bytes,
+    }));
     if worker.is_none() {
         *worker = Some(Worker::start(
             &plan.worker,
@@ -133,6 +233,7 @@ fn check_one(
         "incomplete" => State::Incomplete,
         other => anyhow::bail!("unexpected worker state {other}"),
     };
+    let worker_rss = worker.as_ref().and_then(Worker::resident_bytes);
     if state == State::Incomplete {
         worker.take();
     }
@@ -140,6 +241,28 @@ fn check_one(
     report.lock_wait_ms = wait_ms;
     report.key = Some(node.key.clone());
     report.replay_count = reply.replay_count;
+    report.declarations = reply
+        .fields
+        .get("declarations")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n as usize);
+    report.restore_ms = reply
+        .fields
+        .get("restoreMs")
+        .and_then(serde_json::Value::as_u64);
+    report.read_ms = reply
+        .fields
+        .get("readMs")
+        .and_then(serde_json::Value::as_u64);
+    report.replay_ms = reply
+        .fields
+        .get("replayMs")
+        .and_then(serde_json::Value::as_u64);
+    report.save_ms = reply
+        .fields
+        .get("saveMs")
+        .and_then(serde_json::Value::as_u64);
+    report.worker_rss_bytes = worker_rss;
     report.spans = reply.spans;
     report.policy = reply.policy;
     if target && plan.policy {
@@ -189,6 +312,7 @@ fn check_one(
         None
     };
     report.duration_ms = elapsed(start);
+    emit_module_done(job.lane, target, olean_bytes, &report);
     Ok((report, record))
 }
 
@@ -228,14 +352,15 @@ fn dispatch(
                     let mut result =
                         check_one(req, plan, store, &mut worker, job).unwrap_or_else(|e| {
                             worker.take();
-                            (
-                                module_report(
-                                    &plan.nodes[index].name,
-                                    State::Incomplete,
-                                    Some(format!("{e:#}")),
-                                ),
-                                None,
-                            )
+                            let rep = module_report(
+                                &plan.nodes[index].name,
+                                State::Incomplete,
+                                Some(format!("{e:#}")),
+                            );
+                            let is_target =
+                                plan.targets.binary_search(&plan.nodes[index].name).is_ok();
+                            emit_module_done(lane, is_target, 0, &rep);
+                            (rep, None)
                         });
                     result.0.started_us = started;
                     result.0.finished_us = origin.elapsed().as_micros() as u64;
@@ -259,10 +384,10 @@ fn dispatch(
                     .find(|&&d| results[d].as_ref().is_none_or(|r| r.1.is_none()))
                 {
                     let cause = format!("blocked by {}", plan.nodes[d].name);
-                    finished = Some((
-                        index,
-                        (module_report(&n.name, State::Blocked, Some(cause)), None),
-                    ));
+                    let rep = module_report(&n.name, State::Blocked, Some(cause));
+                    let is_target = plan.targets.binary_search(&n.name).is_ok();
+                    emit_module_done(0, is_target, 0, &rep);
+                    finished = Some((index, (rep, None)));
                     break;
                 }
                 let deps = n
@@ -286,6 +411,7 @@ fn dispatch(
                 queues[lane]
                     .send(Job {
                         index,
+                        lane,
                         deps,
                         retain: false,
                     })
@@ -322,6 +448,7 @@ fn run(req: &VerifyRequest) -> Result<Report> {
     let plan = Plan::resolve(req)?;
     let store = Store::open(&req.artifact_dir)?;
     let prepared = elapsed(start);
+    emit_plan(req, &plan, prepared);
     let verify_start = Instant::now();
     let done = dispatch(req, &plan, &store, plan.nodes.len())?;
     finish_report(req, &plan, done, start, prepared, verify_start)

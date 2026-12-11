@@ -103,19 +103,29 @@ private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref Worker
   state.modify fun s => {s with prefixEnvs := history}
   return ⟨env, owners, uniform, conflict⟩
 
+private def nanosToMs (startNs stopNs : Nat) : Nat :=
+  (stopNs - startNs) / 1000000
+
 unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
     (onReplay : IO Unit := pure ()) : IO Json := do
   state.modify fun s => {s with last := none}
+  let tRestore0 ← IO.monoNanosNow
   let prepared ← restoreImports config state ⟨req.external, req.deps⟩
+  let tRestore1 ← IO.monoNanosNow
+  let mut restoreNs := tRestore1 - tRestore0
   let st ← state.get
   let mut env := prepared.env
   let mut owners := prepared.owners
   let conflict := prepared.conflict
+  let tRead0 ← IO.monoNanosNow
   let data ← readInput req.parts
+  let tRead1 ← IO.monoNanosNow
+  let readNs := tRead1 - tRead0
   unless data.imports == req.imports do
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
   if req.parts.size > 1 || conflict.isSome then
+    let tView0 ← IO.monoNanosNow
     try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome onReplay
     catch e => return workerError e
     let imported := req.deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
@@ -123,6 +133,9 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
       if (env.find? n).isNone then table else
         let owner := (env.const2ModIdx[n]?.bind (fun i => env.header.moduleNames[i.toNat]?)).getD original
         if imported.contains owner then table.insert n owner else table
+    let tView1 ← IO.monoNanosNow
+    restoreNs := restoreNs + (tView1 - tView0)
+  let tReplay0 ← IO.monoNanosNow
   let checked ← if let some cached := req.cached then do
     let (delta, _) ← CompactedRegion.read (α := Array ConstantInfo) cached #[]
     pure ⟨← restore env delta, delta, #[]⟩
@@ -131,6 +144,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     try replay env data.constants req.threads catch e => return workerError e
   try validateExports req.parts checked.env
   catch e => return workerError e
+  let tReplay1 ← IO.monoNanosNow
   let mut verdict := Json.null
   if req.target then
     for c in checked.delta do owners := owners.insert c.name req.name.toName
@@ -143,10 +157,19 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     | .ok report => verdict := report
     | .error reason => return response "rejected" [("reason", toJson reason), ("modulePolicyRejected", toJson true)]
     if req.retain then state.modify fun s => {s with last := some verified}
+  let tSave0 ← IO.monoNanosNow
   if req.cached.isNone then
     discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
-  return response (if req.cached.isSome then "reused" else "replayed") ([("policy", verdict), ("spans", toJson checked.spans),
-    ("declarations", toJson checked.delta.size)] ++ (if req.retain then [("extraRoots", toJson st.roots)] else []) ++
+  let tSave1 ← IO.monoNanosNow
+  return response (if req.cached.isSome then "reused" else "replayed") ([
+    ("policy", verdict),
+    ("spans", toJson checked.spans),
+    ("declarations", toJson checked.delta.size),
+    ("restoreMs", toJson (restoreNs / 1000000)),
+    ("readMs", toJson (readNs / 1000000)),
+    ("replayMs", toJson (nanosToMs tReplay0 tReplay1)),
+    ("saveMs", toJson (nanosToMs tSave0 tSave1))
+  ] ++ (if req.retain then [("extraRoots", toJson st.roots)] else []) ++
     (conflict.map (fun msg => [("reason", toJson s!"rechecked import closure: {msg}")])).getD [])
 
 def decode [FromJson α] (line : String) : IO α :=
