@@ -1,7 +1,14 @@
 use anyhow::{Result, ensure};
-use clap::{Args as ClapArgs, Parser, Subcommand};
+use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use leck::{Inputs, PreparedModules, Report, State, TargetReplay, TheoremReport, VerifyRequest};
 use std::{path::PathBuf, process::ExitCode};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum ProgressArg {
+    #[default]
+    None,
+    Jsonl,
+}
 
 #[derive(Parser)]
 #[command(version, about = "Incremental kernel verification for Lean 4")]
@@ -209,6 +216,9 @@ struct Args {
     /// Emit a machine-readable verification report.
     #[arg(long)]
     json: bool,
+    /// Emit structured per-module progress events on stderr (`none` or `jsonl`).
+    #[arg(long, value_enum, default_value_t = ProgressArg::None)]
+    progress: ProgressArg,
     /// Replay each target afresh while reusing verified imports.
     #[arg(long)]
     fresh: bool,
@@ -218,6 +228,7 @@ struct Args {
 }
 
 fn request(a: &Args, output: Option<PathBuf>) -> Result<VerifyRequest> {
+    leck::set_progress_jsonl(a.progress == ProgressArg::Jsonl);
     ensure!(
         a.jobs > 0 && a.threads_per_module > 0,
         "parallelism limits must be positive"

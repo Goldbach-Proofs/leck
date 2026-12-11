@@ -799,6 +799,7 @@ impl Session {
             "theorem query requires one explicit target module"
         );
         let prepared = elapsed(start);
+        crate::emit_plan(req, &plan, prepared);
         let verify = Instant::now();
         let pinned_imports = prior.as_ref().map_or(0, Vec::len);
         let mut done = match prior {
@@ -832,6 +833,7 @@ impl Session {
             let started = elapsed(verify) * 1000;
             let job = Job {
                 index,
+                lane: 0,
                 deps,
                 retain: true,
             };

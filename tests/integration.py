@@ -77,6 +77,48 @@ def main(tmp):
     assert parent["started_us"] >= max(a["finished_us"], b["finished_us"])
     print("cold diamond matches Lean's independent checker; both branch jobs overlap", flush=True)
 
+    # Verify --progress jsonl streams structured events on stderr while keeping stdout pure JSON
+    prog_store = tmp / "store-progress"
+    prog_res = subprocess.run(
+        [CLI, "verify", "--artifact-dir", prog_store, "--json", "--progress", "jsonl", "+" + MAIN, "-j2", "-t1"],
+        cwd=project,
+        text=True,
+        capture_output=True,
+    )
+    assert prog_res.returncode == 0, (prog_res.returncode, prog_res.stderr, prog_res.stdout)
+    prog_report = json.loads(prog_res.stdout)
+    assert prog_report["outcome"] == "verified", prog_report
+    prog_events = [
+        json.loads(line[len("@leck-progress "):])
+        for line in prog_res.stderr.splitlines()
+        if line.startswith("@leck-progress ")
+    ]
+    assert any(e.get("event") == "plan" and e.get("total") == 4 for e in prog_events), prog_events
+    started_mods = {e["module"] for e in prog_events if e.get("event") == "module_start"}
+    done_evts = {e["module"]: e for e in prog_events if e.get("event") == "module_done"}
+    assert started_mods == {SHARED, ALGEBRA, BOUNDS, MAIN}, prog_events
+    assert set(done_evts.keys()) == {SHARED, ALGEBRA, BOUNDS, MAIN}, prog_events
+    for mod_name, ev in done_evts.items():
+        assert ev["state"] == "replayed", ev
+        assert ev.get("restore_ms") is not None and ev.get("replay_ms") is not None and ev.get("save_ms") is not None, ev
+        assert ev.get("declarations", 0) >= 1 and ev.get("olean_bytes", 0) > 0, ev
+    # Warm run with --fresh: deps emit reused, target emits module_start + replayed
+    warm_res = subprocess.run(
+        [CLI, "verify", "--artifact-dir", prog_store, "--json", "--progress", "jsonl", "--fresh", "+" + MAIN, "-j2", "-t1"],
+        cwd=project,
+        text=True,
+        capture_output=True,
+    )
+    assert warm_res.returncode == 0, (warm_res.returncode, warm_res.stderr, warm_res.stdout)
+    warm_events = [
+        json.loads(line[len("@leck-progress "):])
+        for line in warm_res.stderr.splitlines()
+        if line.startswith("@leck-progress ")
+    ]
+    warm_done = {e["module"]: e["state"] for e in warm_events if e.get("event") == "module_done"}
+    assert warm_done == {SHARED: "reused", ALGEBRA: "reused", BOUNDS: "reused", MAIN: "replayed"}, warm_events
+    print("progress jsonl streaming verified (cold + warm/fresh)", flush=True)
+
     out = tmp / "main.leck"
     hot = run(project, store, "Diamond/Main.lean", "--no-build", "-o", out, "-t4")
     assert set(states(hot).values()) == {"reused"} and all(r["replay_count"] == 0 for r in hot["modules"])
