@@ -452,7 +452,7 @@ impl Session {
                 key: plan.nodes[i].key.clone(),
             }),
         };
-        let key = hash(&serde_json::to_vec(&("leck.goal.v1", &source))?);
+        let key = hash(&serde_json::to_vec(&("leck.goal.v2", &source))?);
         let (previous, _writer) = if fresh {
             (None, None)
         } else {
@@ -549,7 +549,7 @@ impl Session {
             crate::store::valid_digest(&object),
             "invalid frozen goal digest"
         );
-        let index = hash(&serde_json::to_vec(&("leck.goal.v1", &src))?);
+        let index = hash(&serde_json::to_vec(&("leck.goal.v2", &src))?);
         let frozen = hash(&serde_json::to_vec(&("leck.frozen.v1", &index, &object))?);
         for key in [&frozen, &index] {
             if let Some(r) = self.aux.lookup(key, "goal", &[]).ok().flatten()
