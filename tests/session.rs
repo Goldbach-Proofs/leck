@@ -969,3 +969,56 @@ fn goal_command_issues_and_matches_by_goal_id() -> Result<()> {
     assert_eq!(matched.matches_goal, Some(true));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the pinned native worker"]
+fn nested_let_chain_matches_without_zeta_explosion() -> Result<()> {
+    // A 24-deep doubling `let` chain expands to 2^24 (~16M) nodes if kernel `is_def_eq`
+    // misses structural `Expr::eqv` (e.g. due to `Expr.letE.nondep` mismatch between
+    // `axiom`-elaborated goals and `theorem`-elaborated submissions) and falls back to
+    // zeta-reduction. Elaborating goals via `theorem` preserves identical `nondep` bits
+    // so witness checking completes in milliseconds.
+    let dir = tempfile::tempdir()?;
+    let project = dir.path();
+    fs::write(
+        project.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        project.join("lakefile.toml"),
+        "name=\"letchain\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    let mut stmt = String::from("let p0 : Prop := True\n");
+    for i in 1..=24 {
+        stmt.push_str(&format!("let p{i} : Prop := p{} ∧ p{}\n", i - 1, i - 1));
+    }
+    stmt.push_str("p24 → True");
+    fs::write(
+        project.join("Submission.lean"),
+        format!("theorem Submission.answer : ({stmt}) := fun _ => True.intro\n"),
+    )?;
+    let build = Command::new("lake")
+        .args(["build", "+Submission:olean"])
+        .current_dir(project)
+        .output()?;
+    ensure!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let store = project.join("store");
+    let expected = project.join("expected.txt");
+    fs::write(&expected, &stmt)?;
+    let req = request(project, &store);
+    let start = std::time::Instant::now();
+    let matched = leck::query_theorem(&req, "Submission.answer", Some(&expected));
+    let elapsed = start.elapsed();
+    assert_eq!(matched.outcome, Outcome::Verified, "{:?}", matched.reason);
+    assert_eq!(matched.matches_goal, Some(true));
+    assert!(
+        elapsed.as_secs() < 30,
+        "witness check took too long ({elapsed:?}), likely zeta-expanding nested lets"
+    );
+    Ok(())
+}

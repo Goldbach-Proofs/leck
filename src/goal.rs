@@ -785,7 +785,7 @@ fn run_check_goal(req: &GoalCommandRequest, start: Instant) -> Result<GoalReport
         context: None,
         limits: req.limits,
     };
-    let key = hash(&serde_json::to_vec(&("leck.goal.v1", &source))?);
+    let key = hash(&serde_json::to_vec(&("leck.goal.v2", &source))?);
     let resolve_ms = elapsed(resolve_start);
 
     // Check single-goal result cache (`queries/`).

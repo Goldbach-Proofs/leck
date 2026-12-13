@@ -82,20 +82,19 @@ private partial def expandGoalAuxiliaries (base : Kernel.Environment) (elaborate
     | _ => none
 
 private unsafe def elaborateHeader (env : Environment) (input : Parser.InputContext) (term : Syntax)
-    (name : Name) (opts : Options) (liftRec : Bool) : IO Elab.Command.State := do
+    (name : Name) (opts : Options) : IO Elab.Command.State := do
   let cmd : Elab.Command.CommandElabM Unit := do
     let levels := universeNames term
     let id ← if levels.isEmpty then `(declId| $(mkIdent name))
       else `(declId| $(mkIdent name).{$levels,*})
-    -- A theorem lifts recursive definitions. Its domain is the sole occurrence of the input.
-    let stx ← if liftRec then
-      if env.header.isModule then
-        `(command| public theorem $id:declId : ($(⟨term⟩):term) → _root_.True := fun _ => _root_.True.intro)
-      else
-        `(command| theorem $id:declId : ($(⟨term⟩):term) → _root_.True := fun _ => _root_.True.intro)
-    else if env.header.isModule then
-      `(command| public axiom $id:declId : $(⟨term⟩):term)
-    else `(command| axiom $id:declId : $(⟨term⟩):term)
+    -- Always elaborate as a `theorem` (not an `axiom`) so Lean 4.36+'s theorem elaborator
+    -- assigns identical `Expr.letE.nondep` bits to user-submitted `theorem` declarations
+    -- and lifts recursive definitions in a single pass. Its domain is the sole occurrence
+    -- of the input.
+    let stx ← if env.header.isModule then
+      `(command| public theorem $id:declId : ($(⟨term⟩):term) → _root_.True := fun _ => _root_.True.intro)
+    else
+      `(command| theorem $id:declId : ($(⟨term⟩):term) → _root_.True := fun _ => _root_.True.intro)
     Elab.Command.elabCommandTopLevel stx
   let ctx : Elab.Command.Context := {
     cmdPos := 0, fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
@@ -126,23 +125,14 @@ unsafe def prepareGoal (env : Environment) (text : String) (limits : GoalLimits 
   let mut opts := ({} : Options).setBool `autoImplicit false |>.setBool `Elab.async false
   if let some n := limits.maxHeartbeats then opts := Lean.maxHeartbeats.set opts n
   if let some n := limits.maxRecDepth then opts := Lean.maxRecDepth.set opts n
-  let (st, liftRec) ← try
-    pure (← elaborateHeader env input term name opts false, false)
-  catch e =>
-    -- The pinned elaborator reports declHasMVars as a rendered kernel diagnostic.
-    -- Checking the issuer's declaration also covers recursion introduced by a term macro.
-    let .userError msg := e | throw e
-    unless msg.contains s!"(kernel) declaration has metavariables '{name}'" do throw e
-    pure (← elaborateHeader env input term name opts true, true)
+  let st ← elaborateHeader env input term name opts
   let some declaration := st.env.toKernelEnv.find? name
     | throw <| IO.userError "missing elaborated goal"
-  let type ← match liftRec, declaration with
-    | false, .axiomInfo d => pure d.type
-    | true, .thmInfo {type := .forallE _ domain (.const ``True []) _, ..} => pure domain
-    | _, _ => throw <| IO.userError "unexpected goal declaration"
+  let .thmInfo {type := .forallE _ type (.const ``True []) _, ..} := declaration
+    | throw <| IO.userError "unexpected goal declaration"
   -- Elaborators can introduce auxiliary declarations. A portable goal must type-check
   -- using only its original foundation, independent of temporary elaborator state.
-  let proposition := (expandGoalAuxiliaries env.toKernelEnv st.env liftRec type).run' {}
+  let proposition := (expandGoalAuxiliaries env.toKernelEnv st.env true type).run' {}
   let check := Declaration.defnDecl {
     name, levelParams := declaration.levelParams, type := mkSort .zero, value := proposition
     hints := .abbrev, safety := .safe }
