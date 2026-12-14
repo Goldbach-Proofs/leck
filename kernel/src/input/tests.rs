@@ -171,17 +171,59 @@ fn explicit_parameters_and_fresh_elimination_universe() {
 }
 
 #[test]
-fn elimination_depends_on_the_checked_universe() {
-    // sflean/leanbugs lean-0014, lean-0026. See fixtures/README.md.
-    // HasData : Sort (imax 1 0) has a Bool field. Prop is correct here.
-    example(include_bytes!("fixtures/imax-prop.ndjson"))
-        .check(1)
-        .unwrap();
-    // autoParam Prop Type reduces to Type. The data field of P (p : Type)
-    // cannot become a proof just because its annotation says "Prop".
-    let p = example(include_bytes!("fixtures/annotation-elim.ndjson"));
-    rejects(&p, "wrong recursor universe parameters");
+fn elimination_uses_the_normalized_sort() {
+    // Ticket α stores data. A universe that computes to zero still
+    // requires a Prop-only recursor, even with two nested imax nodes.
+    let src = include_str!("fixtures/ticket.ndjson");
+    let normalized = src.replace(
+        r#"{"ie":1,"sort":0}"#,
+        r#"{"il":2,"succ":1}
+{"il":3,"imax":[2,0]}
+{"il":4,"imax":[1,3]}
+{"ie":1,"sort":4}"#,
+    );
+    for s in [src, &normalized] {
+        example(s.as_bytes()).check(1).unwrap();
+        // Keep the same recursor but change its motive from Prop to Sort u.
+        let large = s
+            .replace(
+                r#"{"forallE":{"binderInfo":"default","body":1,"name":7,"type":9}"#,
+                r#"{"in":9,"str":{"pre":0,"str":"u"}}
+{"il":5,"param":9}
+{"ie":28,"sort":5}
+{"forallE":{"binderInfo":"default","body":28,"name":7,"type":9}"#,
+            )
+            .replace(
+                r#""levelParams":[],"name":5"#,
+                r#""levelParams":[9],"name":5"#,
+            );
+        rejects(
+            &example(large.as_bytes()),
+            "wrong recursor universe parameters",
+        );
+    }
 }
+
+#[test]
+fn only_erase_transparent_annotations() {
+    // Ticket.issue now has a field of type outParam α. The annotation
+    // must preserve the type of α even when its name is familiar.
+    let annotated = include_str!("fixtures/ticket.ndjson").replace(
+        r#"{"forallE":{"binderInfo":"default","body":6,"name":4,"type":3}"#,
+        r#"{"in":9,"str":{"pre":0,"str":"outParam"}}
+{"forallE":{"binderInfo":"default","body":0,"name":2,"type":0},"ie":28}
+{"ie":29,"lam":{"binderInfo":"default","body":3,"name":2,"type":0}}
+{"def":{"all":[9],"hints":"abbrev","levelParams":[],"name":9,"safety":"safe","type":28,"value":29}}
+{"const":{"name":9,"us":[]},"ie":30}
+{"app":{"arg":3,"fn":30},"ie":31}
+{"forallE":{"binderInfo":"default","body":6,"name":4,"type":31}"#,
+    );
+    example(annotated.as_bytes()).check(1).unwrap();
+    // fun α : Type => Prop instead of fun α => α
+    let altered = annotated.replace(r#""body":3,"name":2"#, r#""body":1,"name":2"#);
+    rejects(&example(altered.as_bytes()), "invalid type annotation");
+}
+
 #[test]
 fn structural_names_and_metadata_cannot_hide_duplicates() {
     let prefix = r#"{"in":1,"str":{"pre":0,"str":"Top"}}
@@ -281,7 +323,7 @@ fn a_copied_constructor_can_use_a_dependent_family() {
 }
 #[test]
 fn validate_binder_names_before_erasure() {
-    // Same malformed reference as nano-lean's dangling-ref operator.
+    // A binder name is erased after decoding, but still has to exist.
     for binder in [
         r#"{"forallE":{"binderInfo":"default","body":0,"name":2,"type":0},"ie":1}"#,
         r#"{"ie":1,"lam":{"binderInfo":"default","body":0,"name":2,"type":0}}"#,
