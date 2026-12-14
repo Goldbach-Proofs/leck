@@ -141,6 +141,10 @@ struct Machine<'a> {
     // can be recycled. A key is the source expression and *all* slots it
     // reads, in de Bruijn order. It cannot contain open universes.
     weak: Map<[T; 4], T>,
+    // Keep a bounded set of single-slot thunks through collection. Both
+    // the captured slot and its result are GC roots with movable IDs.
+    // Larger heaps revert to generation-local sharing.
+    captured: Map<(E, T), T>,
     symbol: Name,
 }
 
@@ -185,6 +189,7 @@ impl<'a> Machine<'a> {
             mask_cache: Map::default(),
             last: Atom(0),
             weak: Map::default(),
+            captured: Map::default(),
             symbol: 0,
         }
     }
@@ -250,6 +255,9 @@ impl<'a> Machine<'a> {
         for &t in self.closed.values() {
             todo.push((t, ALL))
         }
+        for (&(_, x), &v) in &self.captured {
+            todo.extend([(x, ALL), (v, ALL)]);
+        }
         for (&(_, x, y), &v) in &self.calls {
             todo.extend([(x, ALL), (y, ALL), (v, ALL)])
         }
@@ -303,6 +311,9 @@ impl<'a> Machine<'a> {
     #[cold]
     fn collect(&mut self, control: &mut Control) -> Option<()> {
         self.weak.clear();
+        if self.big_bytes > 1 << 20 || self.threshold > 1 << 20 {
+            self.captured.clear();
+        }
         self.intern.clear();
         if self.big_bytes >= 32 << 20 || self.threshold >= 1 << 21 || self.gc_count % 8 == 3 {
             self.trim(*control)
@@ -337,6 +348,13 @@ impl<'a> Machine<'a> {
             forward(old, &mut live, t);
             self.origins.insert(*t, e);
         }
+        let mut cap = Map::default();
+        for ((e, mut x), mut t) in self.captured.drain() {
+            forward(old, &mut live, &mut x);
+            forward(old, &mut live, &mut t);
+            cap.insert((e, x), t);
+        }
+        self.captured = cap;
         let mut calls = Map::default();
         for ((k, mut x, mut y), mut v) in self.calls.drain() {
             forward(old, &mut live, &mut x);
@@ -815,6 +833,19 @@ impl<'a> Machine<'a> {
                     key[k] = v;
                     k += 1;
                     mask &= mask - 1
+                }
+                if k == 2 {
+                    if let Some(&t) = self.captured.get(&(e, key[1])) {
+                        return Some(t);
+                    }
+                    if self.captured.len() < 512
+                        && self.big_bytes < 1 << 20
+                        && self.threshold <= 1 << 20
+                    {
+                        let t = self.alloc(Cell::Thunk(e, env));
+                        self.captured.insert((e, key[1]), t);
+                        return Some(t);
+                    }
                 }
                 if let Some(&t) = self.weak.get(&key) {
                     return Some(t);
@@ -1528,6 +1559,37 @@ mod tests {
         let n = machine.num(1 << 32);
         assert_eq!(machine.op(Op::Shl, NUM, n), Some(NUM));
         assert_eq!(machine.op(Op::Pow, NUM, n), None);
+    }
+
+    #[test]
+    fn captured_argument_moves_with_its_thunk() {
+        let mut p = Program::default();
+        p.exprs
+            .extend([Expr::new(BVAR, 0, 0), Expr::new(APP, 0, 0)]);
+        p.uses.extend([1, 1]);
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        // A dead cell makes both the argument and the thunk move.
+        m.alloc(Cell::Wide(10));
+        let x = m.alloc(Cell::Wide(11));
+        let env = m.alloc(Cell::Slot(x, 0));
+        let thunk = m.suspend(1, env).unwrap();
+        assert_eq!(m.suspend(1, env), Some(thunk));
+        let mut control = Code(1, env);
+        m.collect(&mut control).unwrap();
+        let Code(_, env) = control else {
+            unreachable!()
+        };
+        let x = m.slot(env, 0).unwrap();
+        let moved = m.captured[&(1, x)];
+        assert_ne!(thunk, moved);
+        assert_eq!(m.suspend(1, env), Some(moved));
+        let other = m.alloc(Cell::Slot(NUM | 12, 0));
+        assert_ne!(m.suspend(1, other), Some(moved));
+        m.threshold = 1 << 21;
+        m.collect(&mut control).unwrap();
+        assert!(m.captured.is_empty());
     }
 
     // A sparse, hand-expandable square. At 4001 64-bit limbs the NTT
