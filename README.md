@@ -31,29 +31,28 @@ We selected proofs with expensive kernel computations. The table shows wall time
 
 ### Check a Lean export
 
-With Rust 1.89+ and a C compiler, build the standalone checker from the repository root. Lean 4.36.0 supplies `leanexport` for creating the example input. The checker itself runs without Lean or Lake.
+The [release archive](https://github.com/Goldbach-Proofs/leck/releases/latest) includes a standalone checker and a small export. From the extracted directory, run the example without installing Lean or Lake.
 
 ```sh
-cargo build --release --locked --manifest-path kernel/Cargo.toml
-leanexport Init.Prelude > prelude.ndjson
-kernel/target/release/leck-kernel -j 4 --stats prelude.ndjson
+./bin/leck-kernel -j 4 --stats examples/pair-eta.ndjson
 ```
 
-A successful check establishes that the declarations type-check relative to the axioms in the export. To verify that a particular submission solves the assigned problem, use [`leck match`](#check-one-theorem-against-an-independent-specification) with a statement supplied by the judge.
+You can [create your own export](docs/independent-kernel.md#check-a-lean-export) with Lean 4.36.0. A successful check establishes that the declarations type-check relative to the axioms in the export. To verify that a particular submission solves the assigned problem, use [`leck match`](#check-one-theorem-against-an-independent-specification) with a statement supplied by the judge.
 
 ## Install
 
-**To try the Rust backend**, build the CLI and its Lean worker from this checkout. The [v0.4.2 release](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.4.2) predates the independent kernel. On Linux or macOS, install Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan), then run the following commands from the repository root. [Windows source build](docs/install.md#project-verifier-from-source)
+Starting with v0.5.0, each [release](https://github.com/Goldbach-Proofs/leck/releases/latest) includes `leck`, `leck-worker` and `leck-kernel`. Use the [prebuilt binaries](#release-archives) or build from source. For a source build on Linux or macOS, install Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan), then run the following commands from the repository root. [Windows source build](docs/install.md#project-verifier-from-source)
 
 ```sh
 ./scripts/install.sh "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 leck --version
+leck-kernel --version
 ```
 
 ### Release archives
 
-Download the archive for your platform (`x86_64-unknown-linux-gnu.tar.gz`, `x86_64-pc-windows-msvc.zip`, or `aarch64-apple-darwin.tar.gz`) together with its `.sha256` file into an empty directory. Each archive contains the CLI and matching native worker. Select Lean **4.36.0** in your project via Elan, then unpack and add `bin/` to `PATH`. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/latest) · [Pinned Lean toolchain](lean-toolchain)
+Download the archive for your platform (`x86_64-unknown-linux-gnu.tar.gz`, `x86_64-pc-windows-msvc.zip`, or `aarch64-apple-darwin.tar.gz`) together with its `.sha256` file into an empty directory. For project verification, select Lean **4.36.0** via Elan. The standalone checker can run on its own. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/latest) · [Pinned Lean toolchain](lean-toolchain)
 
 #### Linux and macOS
 
@@ -65,9 +64,10 @@ else
 fi || exit 1
 tar -xzf leck-v*.tar.gz
 install -d "$HOME/.local/bin"
-install -m 755 ./leck-v*/bin/{leck,leck-worker} "$HOME/.local/bin/"
+install -m 755 ./leck-v*/bin/{leck,leck-worker,leck-kernel} "$HOME/.local/bin/"
 export PATH="$HOME/.local/bin:$PATH"
 leck --version
+leck-kernel --version
 ```
 
 #### Windows
@@ -81,6 +81,7 @@ if ((Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash -ne $ex
 Expand-Archive -LiteralPath $archive.FullName -DestinationPath .\leck
 $env:PATH = "$((Resolve-Path .\leck\leck-v*\bin).Path);$env:PATH"
 leck --version
+leck-kernel --version
 ```
 
 ### Build options

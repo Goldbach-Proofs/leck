@@ -32,6 +32,12 @@ fn stderr(out: &Output) -> String {
 
 #[test]
 fn help_and_valid_replay_return_zero() {
+    for flag in ["--version", "-V"] {
+        let out = run(&[flag]);
+        assert_eq!(code(&out), 0);
+        let expected = concat!("leck-kernel ", env!("CARGO_PKG_VERSION"), "\n");
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
     for flag in ["--help", "-h"] {
         let out = run(&[flag]);
         assert_eq!(code(&out), 0);

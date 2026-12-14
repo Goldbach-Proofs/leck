@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
 import tarfile
@@ -25,25 +24,62 @@ def check_source_bundle(package_dir: Path, scratch: Path) -> None:
         bundle.extractall(scratch, filter="data")
     source = scratch / "source"
     assert not list((source / "lean").rglob(".lake"))
-    assert (source / "Cargo.lock").read_bytes() == (ROOT / "Cargo.lock").read_bytes()
-    for file in ("src/main.rs", "kernel/src/lib.rs", "kernel/src/check/arithmetic.rs",
+    for file in ("Cargo.lock", "kernel/Cargo.lock", "src/main.rs", "kernel/src/main.rs",
+                 "kernel/src/lib.rs", "kernel/src/check/arithmetic.rs",
                  "lean/native/lakefile.lean", "lean/native/lake-manifest.json", "lean/native/nat_bytes.c"):
         assert (source / file).read_bytes() == (ROOT / file).read_bytes()
     args = ["cargo", "metadata", "--offline", "--features", "malachite", "--format-version", "1"]
-    locked = json.loads(subprocess.check_output([*args, "--locked"], cwd=source))
-    crates = [p for p in locked["packages"] if p["name"] in MALACHITE]
-    assert {p["name"] for p in crates} == MALACHITE
-    for dep in crates:
-        folder = dep["name"] + "-" + dep["version"]
+    manifests = ["Cargo.toml", "kernel/Cargo.toml"]
+    vendor = {}
+    for manifest in manifests:
+        locked = json.loads(subprocess.check_output(
+            [*args, "--locked", "--manifest-path", manifest], cwd=source,
+        ))
+        crates = {p["name"]: p["version"] for p in locked["packages"] if p["name"] in MALACHITE}
+        assert set(crates) == MALACHITE and (not vendor or crates == vendor), (manifest, crates)
+        vendor = crates
+    for name, version in vendor.items():
+        folder = f"{name}-{version}"
         for text in ("LGPL-3.0.txt", "GPL-3.0.txt"):
             license_file = package_dir / "licenses/crates" / folder / text
             assert license_file.read_bytes() == (ROOT / "licenses" / text).read_bytes()
         with (source / "vendor" / folder / "src/lib.rs").open("a", encoding="utf-8") as f:
             f.write("\n// Local change for the relinking test.\n")
-    editable = json.loads(subprocess.check_output([*args, "--config", ".cargo/relink.toml"], cwd=source))
-    for pkg in editable["packages"]:
-        if pkg["name"] in MALACHITE:
-            assert pkg["source"] is None and Path(pkg["manifest_path"]).is_relative_to(source / "vendor")
+    for manifest in manifests:
+        editable = json.loads(subprocess.check_output(
+            [*args, "--config", ".cargo/relink.toml", "--manifest-path", manifest], cwd=source,
+        ))
+        patched = [p for p in editable["packages"] if p["name"] in MALACHITE]
+        assert {p["name"] for p in patched} == MALACHITE
+        for pkg in patched:
+            name = pkg["name"]
+            expected = source / "vendor" / f"{name}-{vendor[name]}" / "Cargo.toml"
+            # macOS can expose the same temporary directory via /var and /private/var.
+            assert pkg["source"] is None and expected.samefile(pkg["manifest_path"]), (
+                manifest, pkg["source"], pkg["manifest_path"], expected,
+            )
+
+
+def check_standalone(package_dir: Path, scratch: Path, exe: str, version: str) -> None:
+    binary = package_dir / "bin" / f"leck-kernel{exe}"
+    example = package_dir / "examples/pair-eta.ndjson"
+    # Exercise the extracted file, with no Lean, Lake or installed checker on PATH.
+    env = dict(os.environ, PATH=str(scratch))
+    actual = subprocess.check_output([str(binary), "--version"], cwd=scratch, env=env, text=True)
+    assert actual.strip() == f"leck-kernel {version}", actual
+    args = [str(binary), "-j", "2", "--stats"]
+    result = subprocess.run([*args, str(example)], cwd=scratch, env=env, text=True, capture_output=True)
+    assert result.returncode == 0 and "checked " in result.stderr, result.stderr
+
+    # Keep the input well-formed but supply the proposition as its own proof.
+    lines = example.read_text(encoding="utf-8").splitlines()
+    last = json.loads(lines[-1])
+    last["thm"]["value"] = last["thm"]["type"]
+    lines[-1] = json.dumps(last)
+    invalid = scratch / "invalid.ndjson"
+    invalid.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = subprocess.run([*args, str(invalid)], cwd=scratch, env=env, text=True, capture_output=True)
+    assert result.returncode == 1 and "type mismatch" in result.stderr, result.stderr
 
 
 def verify(assets_dir: Path | None) -> None:
@@ -75,13 +111,10 @@ def verify(assets_dir: Path | None) -> None:
                 tf.extractall(scratch, filter="data")
 
         pkg_dir = scratch / stem
+        check_standalone(pkg_dir, scratch, exe, version)
         check_source_bundle(pkg_dir, scratch)
         bin_dir = pkg_dir / "bin"
         leck_bin = bin_dir / f"leck{exe}"
-        worker_bin = bin_dir / f"leck-worker{exe}"
-        if platform.system() != "Windows":
-            os.chmod(leck_bin, 0o755)
-            os.chmod(worker_bin, 0o755)
 
         env = os.environ.copy()
         env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
@@ -199,7 +232,7 @@ def verify(assets_dir: Path | None) -> None:
             )
         )
         assert matched_by_id["outcome"] == "verified" and matched_by_id["matches_goal"] is True
-        print(f"[{triple}] Packaged binaries, sha256, scoped match, goal/goal-id, refusal, and cache reuse passed.")
+        print(f"[{triple}] Standalone accept/reject, offline sources, sha256, match, goal/goal-id and cache reuse passed.")
 
 
 if __name__ == "__main__":

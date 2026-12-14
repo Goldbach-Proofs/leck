@@ -2,9 +2,13 @@
 
 ## Standalone Rust checker
 
-Build `leck-kernel` from the repository root with Rust 1.89 or newer and a C
-compiler for the allocator. The standalone binary accepts a Lean NDJSON
-export. It has no runtime dependency on Lean, Lake, or the Leck worker.
+The [release archives](#release-archives) include `leck-kernel` starting with
+v0.5.0. Run `./bin/leck-kernel --stats examples/pair-eta.ndjson` from the
+unpacked directory. Checking a Lean NDJSON export needs no Lean, Lake or Leck
+worker at runtime.
+
+To build just the checker from source, install Rust 1.89 or newer and a C
+compiler for the allocator, then run these commands from the repository root.
 
 ```sh
 cargo install --locked --path kernel
@@ -16,8 +20,7 @@ large-integer arithmetic as the Arena workflow. See [relinking and licenses](red
 
 ## Project verifier from source
 
-To try the independent backend, use a checkout that contains `kernel/`. Install
-Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan). Select the repository's
+Install Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan). Select the repository's
 [Lean toolchain](../lean-toolchain) in the project you plan to check.
 Build the CLI and worker from the same revision. On Linux and macOS, run
 the installer from the repository root.
@@ -26,6 +29,7 @@ the installer from the repository root.
 ./scripts/install.sh "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 leck --version
+leck-kernel --version
 ```
 
 On Windows, build from the repository root in PowerShell. The CLI looks for
@@ -35,14 +39,12 @@ separate directories.
 ```powershell
 lake build leck-worker
 cargo build --release --locked
+cargo build --release --locked --manifest-path kernel/Cargo.toml
 $env:LECK_WORKER = (Resolve-Path -LiteralPath .\.lake\build\bin\leck-worker.exe).Path
-$env:PATH = "$((Resolve-Path -LiteralPath .\target\release).Path);$env:PATH"
+$env:PATH = "$PWD\target\release;$PWD\kernel\target\release;$env:PATH"
 leck --version
+leck-kernel --version
 ```
-
-The [v0.4.2 release](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.4.2)
-predates the independent kernel. The release archive installs the project CLI
-and its worker. Build the standalone checker separately.
 
 ## Release archives
 
@@ -67,9 +69,10 @@ else
 fi || exit 1
 tar -xzf leck-v*.tar.gz
 install -d "$HOME/.local/bin"
-install -m 755 ./leck-v*/bin/{leck,leck-worker} "$HOME/.local/bin/"
+install -m 755 ./leck-v*/bin/{leck,leck-worker,leck-kernel} "$HOME/.local/bin/"
 export PATH="$HOME/.local/bin:$PATH"
 leck --version
+leck-kernel --version
 ```
 
 ### Windows
@@ -85,6 +88,7 @@ if ((Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash -ne $ex
 Expand-Archive -LiteralPath $archive.FullName -DestinationPath .\leck
 $env:PATH = "$((Resolve-Path .\leck\leck-v*\bin).Path);$env:PATH"
 leck --version
+leck-kernel --version
 ```
 
 [Kernel selection](independent-kernel.md) · [Project example](../README.md#check-one-theorem-against-an-independent-specification) · [Distribution and relinking](redistribution.md)

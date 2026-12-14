@@ -38,17 +38,19 @@ with changes to the verifier.
 
 ## Check a Lean export
 
-The standalone checker takes an NDJSON export. For a small example, use
-Lean 4.36.0 to compile a theorem and export its dependencies. From the
-repository root, run the following commands in a POSIX shell.
+The standalone checker takes an NDJSON export. Each release archive includes
+a small input you can check without Lean, using
+`./bin/leck-kernel --stats examples/pair-eta.ndjson`.
+
+To export a theorem of your own, install [`leck-kernel`](install.md) and
+use Lean 4.36.0 in a POSIX shell.
 
 ```sh
-cargo build --release --locked --manifest-path kernel/Cargo.toml
 work=$(mktemp -d)
 printf '%s\n' 'theorem three : [2, 3, 5].length = 3 := by decide +kernel' > "$work/Three.lean"
 lean -R "$work" -o "$work/Three.olean" "$work/Three.lean"
 LEAN_PATH="$work" leanexport Three -- three > "$work/three.ndjson"
-kernel/target/release/leck-kernel -j 4 --stats "$work/three.ndjson"
+leck-kernel -j 4 --stats "$work/three.ndjson"
 ```
 
 Only the last command checks the export. It includes decoding and runs
@@ -141,6 +143,14 @@ artifact records individual verdicts, timings and input digests.
   count. Compare results from the same counter source, input and build.
 - An `either` case permits acceptance or rejection. Timeouts, crashes,
   unsupported inputs and missing cases fail the run.
+
+For a standalone build with the same training data, run
+`bash scripts/arena/build.sh --train-init` from the repository root.
+It exports the pinned Lean toolchain's `Init`, checks the export digest,
+and trains the checker on this file alone. The binary is written to
+`kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel`.
+The build needs a matching `llvm-profdata` from Rust's `llvm-tools-preview`
+or on `PATH`. The resulting binary has no Lean runtime dependency.
 
 To reproduce the Mathlib job on x86-64-v3 Linux, install Python 3.12+,
 GNU time, `perf` and Rust with `llvm-tools-preview`. The generator uses

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the Leck CLI, its matching Lean worker, and redistribution notices for the current host."""
+"""Package Leck, its matching Lean worker, the standalone Rust kernel and notices."""
 import argparse
 import gzip
 import hashlib
@@ -100,7 +100,8 @@ def archive_sources(tree: Path, crates: dict[str, str]):
         dst = source / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, dst)
-    for folder, pattern in (("src", "*.rs"), ("kernel/src", "*.rs"), ("lean", "*.lean")):
+    for folder, pattern in (("src", "*.rs"), ("kernel/src", "*.rs"), ("kernel/tests", "*.rs"),
+                            ("kernel/src/input/fixtures", "*.ndjson"), ("lean", "*.lean")):
         for src in (ROOT / folder).rglob(pattern):
             if ".lake" in src.relative_to(ROOT).parts:
                 continue
@@ -108,7 +109,8 @@ def archive_sources(tree: Path, crates: dict[str, str]):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
     shutil.copytree(ROOT / "licenses", source / "licenses")
-    subprocess.run(["cargo", "vendor", "--locked", "--versioned-dirs", "--respect-source-config",
+    subprocess.run(["cargo", "vendor", "--locked", "--sync", "kernel/Cargo.toml",
+                    "--versioned-dirs", "--respect-source-config",
                     str(source / "vendor")], cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
     config = source / ".cargo"
     config.mkdir()
@@ -157,25 +159,35 @@ def crate_notices(notices: Path, packages: list[dict]) -> dict[str, str]:
 
 def package(dest):
     triple, exe, fmt = detect_target()
-    metadata = json.loads(output("cargo", "metadata", "--locked", "--format-version", "1",
-                                 "--features", RELEASE_FEATURES, "--filter-platform", triple))
-    project = next(p for p in metadata["packages"] if Path(p["manifest_path"]).resolve() == (ROOT / "Cargo.toml").resolve())
+    # The CLI links the kernel library. The standalone binary has its own
+    # manifest, lockfile and release profile. Cover both dependency graphs.
+    packages = {}
+    for manifest in ("Cargo.toml", "kernel/Cargo.toml"):
+        options = ["--manifest-path", manifest, "--locked", "--features", RELEASE_FEATURES]
+        metadata = json.loads(output("cargo", "metadata", "--format-version", "1",
+                                     "--filter-platform", triple, *options))
+        packages.update((p["id"], p) for p in metadata["packages"])
+        subprocess.run(["cargo", "build", "--release", *options], cwd=ROOT, check=True)
+    project = next(p for p in packages.values() if Path(p["manifest_path"]).resolve() == (ROOT / "Cargo.toml").resolve())
     version = project["version"]
     archive_stem = f"leck-v{version}-{triple}"
-    subprocess.run(["cargo", "build", "--release", "--locked", "--features", RELEASE_FEATURES], cwd=ROOT, check=True)
     subprocess.run(["lake", "build", "leck-worker"], cwd=ROOT, check=True)
     w_env = worker_env()
     with tempfile.TemporaryDirectory() as work:
         tree = Path(work) / archive_stem
         (tree / "bin").mkdir(parents=True)
-        for file in (ROOT / f"target/release/leck{exe}", ROOT / f".lake/build/bin/leck-worker{exe}"):
+        for file in (ROOT / f"target/release/leck{exe}", ROOT / f".lake/build/bin/leck-worker{exe}",
+                     ROOT / f"kernel/target/release/leck-kernel{exe}"):
             target = tree / "bin" / file.name
             shutil.copy2(file, target)
             strip_binary(target)
         leck_bin = tree / "bin" / f"leck{exe}"
+        kernel_bin = tree / "bin" / f"leck-kernel{exe}"
         worker_bin = tree / "bin" / f"leck-worker{exe}"
         if output(str(leck_bin), "--version") != "leck " + version:
             raise RuntimeError("binary version differs from Cargo package")
+        if output(str(kernel_bin), "--version") != "leck-kernel " + version:
+            raise RuntimeError("standalone kernel version differs from Leck")
         if output(str(worker_bin), "version", env=w_env) != output("lean", "--githash"):
             raise RuntimeError("worker toolchain differs from project")
         capabilities = json.loads(output(str(worker_bin), "capabilities", env=w_env))
@@ -192,6 +204,7 @@ def package(dest):
         # can be present in a maintainer's checkout and must never enter a release archive.
         examples = tree / "examples"
         examples.mkdir()
+        shutil.copy2(ROOT / "kernel/src/input/fixtures/pair-eta.ndjson", examples)
         for name in ("AxiomPolicy.lean", "Policy.lean", "judge.rs"):
             shutil.copy2(ROOT / "examples" / name, examples / name)
         spec = Path("examples/specification")
@@ -223,7 +236,7 @@ def package(dest):
             src_r = rust / name
             if src_r.is_file():
                 shutil.copy2(src_r, notices / "rust" / name)
-        crates = crate_notices(notices, metadata["packages"])
+        crates = crate_notices(notices, list(packages.values()))
         shutil.copy2(ROOT / "docs/redistribution.md", tree / "THIRD-PARTY.md")
         archive_sources(tree, crates)
         dest.mkdir(parents=True, exist_ok=True)

@@ -23,6 +23,10 @@ fn run() -> Result<(), Error> {
                 println!("leck-kernel [--jobs N] [--stats] FILE.ndjson");
                 return Ok(());
             }
+            Some("--version" | "-V") => {
+                println!("leck-kernel {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             _ if path.is_none() => path = Some(a),
             _ => return Err(Error::unsupported("too many arguments")),
         }
