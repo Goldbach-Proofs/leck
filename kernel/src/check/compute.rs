@@ -1107,6 +1107,11 @@ impl<'a> Machine<'a> {
         path: &mut Args,
         probe: bool,
     ) -> Option<Scalar> {
+        // A short run of application or lambda nodes needs no intermediate
+        // continuation. Bound the distance between GC checks. Probes still
+        // count every dispatch against their own small search budgets.
+        const RUN: usize = 8;
+        let batch = !SYMBOLIC && !self.selecting && !probe;
         let mut next = Atom(start);
         'run: loop {
             self.fuel += 1;
@@ -1156,19 +1161,57 @@ impl<'a> Machine<'a> {
                             }
                             let arg = self.suspend(b, env)?;
                             self.args.push(arg);
-                            Code(a, env)
+                            // Pending arguments prevent the binary shortcut
+                            // above from firing on any interior application.
+                            let mut f = a;
+                            if batch {
+                                for _ in 1..RUN {
+                                    let fun = self.p.expr(f);
+                                    match fun.tag() {
+                                        APP => {
+                                            let arg = self.suspend(fun.b(), env)?;
+                                            self.args.push(arg);
+                                            f = fun.a();
+                                        }
+                                        CONST => {
+                                            next = Atom(SYM | fun.a());
+                                            continue 'run;
+                                        }
+                                        BVAR => {
+                                            next = Atom(self.slot(env, fun.b())?);
+                                            continue 'run;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                            Code(f, env)
                         }
                         LAM => {
                             if self.args.len() == self.base {
                                 return None;
                             }
-                            let arg = self.args.pop()?;
-                            let ext = if self.p.uses[b as usize] & BVAR_MASK == 0 {
-                                0
-                            } else {
-                                self.alloc(Cell::Slot(arg, env))
-                            };
-                            Code(b, ext)
+                            let mut body = b;
+                            let mut scope = env;
+                            let mut count = 0;
+                            loop {
+                                let arg = self.args.pop()?;
+                                scope = if self.p.uses[body as usize] & BVAR_MASK == 0 {
+                                    0
+                                } else {
+                                    self.alloc(Cell::Slot(arg, scope))
+                                };
+                                count += 1;
+                                if !batch || count == RUN || self.args.len() == self.base {
+                                    break;
+                                }
+                                let inner = self.p.expr(body);
+                                if inner.tag() != LAM {
+                                    break;
+                                }
+                                body = inner.b();
+                            }
+                            Code(body, scope)
                         }
                         LET => {
                             let v = self.suspend(self.p.lets[a as usize].1, env)?;
@@ -1793,6 +1836,53 @@ mod tests {
             });
         }
         p
+    }
+
+    #[test]
+    fn batched_calls_preserve_slots_and_caller_arguments() {
+        // (fun a₀ ... aₙ => aᵢ) 1 ... (n+1), around the run boundary.
+        // The probe follows the original one-dispatch-at-a-time path.
+        for arity in [1, 2, 7, 8, 9, 13] {
+            for index in 0..arity {
+                let mut p = two_symbols();
+                p.exprs.push(Expr::new(BVAR, 0, index));
+                p.uses.push(1 << index);
+                let mut root = 0;
+                for _ in 0..arity {
+                    p.exprs.push(Expr::new(LAM, 0, root));
+                    p.uses.push(p.uses[root as usize] >> 1);
+                    root += 1;
+                }
+                for n in 1..=arity {
+                    p.exprs.push(Expr::new(NAT, 0, n));
+                    p.exprs.push(Expr::new(APP, root, root + 1));
+                    p.uses.extend([0, 0]);
+                    root += 2;
+                }
+                let naturals = Naturals::default();
+                let c = Check::for_test(&p, &naturals);
+                for probe in [false, true] {
+                    let mut m = Machine::new(&c);
+                    m.args.push(NUM | 99);
+                    m.base = 1;
+                    assert!(
+                        m.run(RAW | root, &mut Args::new(), probe)
+                            == Some(Scalar::Number(u64::from(arity - index)))
+                    );
+                    assert_eq!(m.args, [NUM | 99]);
+                    // Removing the last argument cannot consume the caller's.
+                    let mut partial = Machine::new(&c);
+                    partial.args.push(NUM | 99);
+                    partial.base = 1;
+                    assert!(
+                        partial
+                            .run(RAW | (root - 2), &mut Args::new(), probe)
+                            .is_none()
+                    );
+                    assert_eq!(partial.args, [NUM | 99]);
+                }
+            }
+        }
     }
 
     #[test]

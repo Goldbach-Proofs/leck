@@ -34,6 +34,9 @@ impl Check<'_> {
     }
     pub(super) fn sort(&mut self, t: V) -> R<U> {
         let ty = self.infer(t)?;
+        if let Sort(l) = self.node(ty) {
+            return Ok(l);
+        }
         let w = self.whnf(ty)?;
         match self.node(w) {
             Sort(l) => Ok(l),
@@ -89,6 +92,9 @@ impl Check<'_> {
     }
     fn known_sort(&mut self, v: V) -> R<U> {
         let t = self.known_type(v)?;
+        if let Sort(l) = self.node(t) {
+            return Ok(l);
+        }
         let t = self.whnf(t)?;
         let Sort(l) = self.node(t) else {
             invalid!("expected a sort")
@@ -168,6 +174,10 @@ impl Check<'_> {
         Ok(())
     }
     pub(super) fn pi(&mut self, t: V) -> R<(V, Scope)> {
+        // A visible binder is already in weak-head normal form.
+        if let Pi(d, s) = self.node(t) {
+            return Ok((d, s));
+        }
         let ty = self.whnf(t)?;
         let Pi(d, s) = self.node(ty) else {
             invalid!("expected function type, got {}", self.describe(ty, 5))
