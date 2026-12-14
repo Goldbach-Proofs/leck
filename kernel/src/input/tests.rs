@@ -279,3 +279,18 @@ fn a_copied_constructor_can_use_a_dependent_family() {
         p.check(j).unwrap();
     }
 }
+#[test]
+fn validate_binder_names_before_erasure() {
+    // Same malformed reference as nano-lean's dangling-ref operator.
+    for binder in [
+        r#"{"forallE":{"binderInfo":"default","body":0,"name":2,"type":0},"ie":1}"#,
+        r#"{"ie":1,"lam":{"binderInfo":"default","body":0,"name":2,"type":0}}"#,
+        r#"{"ie":1,"letE":{"body":0,"name":2,"nondep":false,"type":0,"value":0}}"#,
+    ] {
+        let stream = format!("{{\"ie\":0,\"sort\":0}}\n{binder}");
+        for s in [stream.clone(), stream.replace(':', ": ")] {
+            assert!(read(&s).is_err());
+        }
+        read(&stream.replace("\"name\":2", "\"name\":0")).unwrap();
+    }
+}

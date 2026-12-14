@@ -93,6 +93,15 @@ impl Reader {
     fn names(&self, x: &Json, k: &str) -> R<Vec<Name>> {
         items(x, k)?.iter().map(|v| self.name(num(v)?)).collect()
     }
+    // Binder spellings are erased by conversion. Validate their references
+    // before erasing them. Only binders may use the anonymous name (0).
+    #[inline]
+    fn binder(&self, name: Name) -> R<()> {
+        if name != 0 {
+            self.name(name)?;
+        }
+        Ok(())
+    }
     fn level(&self, n: U) -> R<U> {
         require!(
             !matches!(self.p.levels.get(n as usize), None | Some(Level::Absent)),
@@ -315,6 +324,18 @@ impl Reader {
             } else {
                 return Err(Error::unsupported("unknown expression"));
             };
+            self.binder(get(b, "name")?)?;
+            if tag == LET {
+                flag(b, "nondep")?;
+            } else {
+                require!(
+                    matches!(
+                        field(b, "binderInfo")?.as_str(),
+                        Some("default" | "implicit" | "instImplicit" | "strictImplicit")
+                    ),
+                    "invalid binder information"
+                );
+            }
             let d = self.expr(get(b, "type")?)?;
             let body = self.expr(get(b, "body")?)?;
             if tag == LET {
@@ -617,7 +638,7 @@ impl Reader {
             if let Some(mut q) = p.strip_prefix(br#","letE":{"body":"#) {
                 let body = dec(&mut q)?;
                 let mut q = q.strip_prefix(br#","name":"#)?;
-                let _name = dec(&mut q)?;
+                let name = dec(&mut q)?;
                 let mut q = q
                     .strip_prefix(br#","nondep":false,"type":"#)
                     .or_else(|| q.strip_prefix(br#","nondep":true,"type":"#))?;
@@ -628,6 +649,7 @@ impl Reader {
                     return None;
                 }
                 return Some((|| {
+                    self.binder(name)?;
                     self.expr(ty)?;
                     self.expr(v)?;
                     self.expr(body)?;
@@ -688,8 +710,9 @@ impl Reader {
     #[inline]
     fn line(&mut self, s: &[u8]) -> R<()> {
         if self.meta
-            && let Some((id, tag, x, y)) = fast(s)
+            && let Some((id, tag, x, y, name)) = fast(s)
         {
+            self.binder(name)?;
             self.expr(x)?;
             self.expr(y)?;
             return self.add_expr(id, Expr::new(tag, x, y));
@@ -757,14 +780,14 @@ fn dec(s: &mut &[u8]) -> Option<u32> {
     Some(v)
 }
 #[inline]
-fn fast(mut s: &[u8]) -> Option<(u32, u32, u32, u32)> {
+fn fast(mut s: &[u8]) -> Option<(u32, u32, u32, u32, Name)> {
     if let Some(mut a) = s.strip_prefix(br#"{"app":{"arg":"#) {
         let arg = dec(&mut a)?;
         a = a.strip_prefix(br#","fn":"#)?;
         let f = dec(&mut a)?;
         a = a.strip_prefix(br#"},"ie":"#)?;
         let i = dec(&mut a)?;
-        return (a == b"}").then_some((i, APP, f, arg));
+        return (a == b"}").then_some((i, APP, f, arg, 0));
     }
     let (tag, i) = if let Some(v) = s.strip_prefix(br#"{"forallE":{"binderInfo":""#) {
         s = v;
@@ -786,15 +809,15 @@ fn fast(mut s: &[u8]) -> Option<(u32, u32, u32, u32)> {
     };
     let body = dec(&mut s)?;
     s = s.strip_prefix(br#","name":"#)?;
-    dec(&mut s)?;
+    let name = dec(&mut s)?;
     s = s.strip_prefix(br#","type":"#)?;
     let ty = dec(&mut s)?;
     if tag == PI {
         s = s.strip_prefix(br#"},"ie":"#)?;
         let id = dec(&mut s)?;
-        return (s == b"}").then_some((id, PI, ty, body));
+        return (s == b"}").then_some((id, PI, ty, body, name));
     }
-    (s == b"}}").then_some((i, LAM, ty, body))
+    (s == b"}}").then_some((i, LAM, ty, body, name))
 }
 impl Program {
     pub fn read(path: &Path) -> R<Self> {
