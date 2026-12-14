@@ -81,26 +81,28 @@ impl Index{
     }
 }
 
-#[derive(Default)]
 pub(super) struct ValueCache{
-    slots:Vec<(u32,u32,V)>,
+    slots:Box<[(u64,V);1<<Self::BITS]>,
     writes:usize,
+}
+impl Default for ValueCache{
+fn default()->Self{Self{slots:vec![(0,0);1<<Self::BITS].into_boxed_slice().try_into().expect("fixed probe table size"),writes:0}}
 }
 impl ValueCache{
     const BITS:u32=18;
-    #[inline(always)]fn pos(a:u32,b:u32)->usize{(mix(a,b)>>(32-Self::BITS))as usize}
+    #[inline(always)]fn pos(a:u32,b:u32)->usize{(((a as u64)<<32|b as u64).wrapping_mul(0x9e3779b97f4a7c15)>>(64-Self::BITS))as usize}
     #[inline(always)]
     pub(super) fn get(&self,a:u32,b:u32)->V{
-        if self.slots.is_empty(){return 0}
-        let (x,y,v)=self.slots[Self::pos(a,b)];
-        if x==a&&b==y{v}else{0}
+
+        let (k,v)=self.slots[Self::pos(a,b)];
+        if (a as u64)<<32 | b as u64==k{v}else{0}
     }
     #[inline(always)]
     pub(super) fn put(&mut self,a:u32,b:u32,v:V){
-        if self.slots.is_empty(){self.slots.resize(1<<Self::BITS,(0,0,0))}
+
         self.writes+=1;
-        self.slots[Self::pos(a,b)]=(a,b,v)
+        self.slots[Self::pos(a,b)]=((a as u64)<<32|b as u64,v)
     }
-    pub fn clear(&mut self){ self.slots.fill((0,0,0));self.writes=0 }
+    pub fn clear(&mut self){ self.slots.fill((0,0));self.writes=0 }
     pub(super) fn len(&self)->usize{self.writes}
 }

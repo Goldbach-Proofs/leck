@@ -50,7 +50,7 @@ impl Check<'_>{
  }
  fn eq_binders(&mut self,d:V,s:Scope,e:V,t:Scope)->R<bool>{
     if !self.eq(d,e)?{return Ok(false)}
-    let x=self.eigen(d,self.scope_top(s).max(self.scope_top(t)));
+    let x=self.eigen(d,merge(self.scope_top(s),self.scope_top(t)));
     let l=self.inst(s,x)?;
     let r=self.inst(t,x)?;
     self.eq(l,r)
@@ -210,7 +210,7 @@ impl Check<'_>{
     let ty=self.whnf(ty)?;
     let Pi(d,_)=self.node(ty) else{return Ok(false)};
     if !self.eq(domain,d)?{return Ok(false)}
-    let x=self.eigen(domain,self.scope_top(s).max(self.top(v)));
+    let x=self.eigen(domain,merge(self.scope_top(s),self.top(v)));
     let a=self.inst(s,x)?;
     let b=self.app(v,x);
     self.eq(a,b)

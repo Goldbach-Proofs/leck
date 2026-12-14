@@ -2,7 +2,16 @@ use super::*;
 
 impl Check<'_> {
  pub(super) fn declaration(&mut self,d:Decl)->R<()> {
-    let (_,ctx)=self.fresh(d);
+    // Disjoint declarations can use the same canonical universe variables.
+    // Keep the source names for structural rules that mention them directly.
+    let ctx=if matches!(d.kind,Kind::Quot(..)){
+        self.fresh(d).1
+    }else if d.params==0{0}else{
+        let mut xs:SmallVec<[U;4]>=SmallVec::new();
+        for i in 1..=self.p.lists.get(d.params).len(){xs.push(self.h.levels.param(i as u32))}
+        let args=self.h.levels.lists.intern(&xs);
+        self.root(d.params,args)
+    };
     let ty=self.eval(d.ty,ctx)?;
     let level=self.sort(ty)?;
     match d.kind {
@@ -75,7 +84,9 @@ impl Check<'_> {
     Ok(matches!(self.node(w),Sort(0)))
  }
  pub(super) fn check(&mut self,v:V,t:V)->R<()> {
-    if !matches!(self.h.memo[v as usize].ty,1..ABS) {
+    let known=self.h.memo[v as usize].ty;
+    if t==known{return Ok(())}
+    if !matches!(known,1..ABS) {
         if matches!(self.node(v),Lam(..)|Let(..)) && let Some(&prev)=self.h.checked_binders.get(&v) {
                 if self.eq(prev,t)?{return Ok(())}
                 if self.trace {eprintln!("RECHECK {v} {} prev {} {prev} vs {} {t}",self.describe(v,4),self.describe(prev,4),self.describe(t,4))}
@@ -89,7 +100,7 @@ impl Check<'_> {
                     self.sort(d)?;
                     require!(self.eq(d,e)?,"lambda domain mismatch {} vs {}",self.describe(d,4),self.describe(e,4))
                 }
-                let x=self.eigen(d,self.top(v).max(self.top(t)));
+                let x=self.eigen(d,merge(self.top(v),self.top(t)));
                 let rhs=self.inst(s,x)?;
                 let out=self.inst(r,x)?;
                 self.start()?;

@@ -23,6 +23,8 @@ pub(super) type V=u32;
 type Env=u32;
 type Args=SmallVec<[V;8]>;
 const ABS:u32=1<<31;
+mod locals;
+use locals::{merge,mark,absent};
 
 /// A binder is either a delayed source expression with its lexical
 /// environment, or an abstraction of a checked value over a fresh local.
@@ -37,7 +39,7 @@ enum Val {
 }
 use Val::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Binding {tail: Env, slot: V, sub:u32}
+struct Binding {tail: Env, slot: V, sub:u32,jump:u32}
 
 #[derive(Clone,Copy,Debug,Default)]
 struct Memo {
@@ -81,7 +83,7 @@ impl Heap {
         s.val.push(Sort(0));s.memo.push(Memo::default());
         s.roots.push(0);
         s.env_top.push(0);
-        s.env.push(Binding{tail:0, slot:0, sub:0});
+        s.env.push(Binding{tail:0, slot:0, jump:0, sub:0});
     }
     fn clear(&mut self){
         // Reuse ordinary tables, but give back the large buffers after
@@ -131,7 +133,7 @@ impl Program {
     if first==count{return Ok(Vec::new())}
     crate::prelude::validate(self,self.groups[first].first)?;
     let next=AtomicUsize::new(first);
-    let chunk=if count-first<4096{1}else{6};
+    let chunk=if count-first<4096{1}else if count-first<80_000{12}else{256};
     let workers=jobs.clamp(1,256).min(count-first);
     let naturals=compute::Naturals::default();
     thread::scope(|scope| {
@@ -207,11 +209,11 @@ impl Check<'_>{
     if let Some(v)=self.h.ids.insert(&self.h.val,t){return v}
     let i=self.h.val.len() as V;
     let top=match t {
-        Local(i,ty)=>self.top(ty).max(i&!ABS),
+        Local(i,ty)=>merge(self.top(ty),mark(i)),
         App(..)=>unreachable!(),
         Proj(_,_,x)=>self.top(x),
-        Pi(d,s)|Lam(d,s)=>self.top(d).max(self.scope_top(s)),
-        Let(d,x,b)=>self.top(d).max(self.top(x)).max(self.top(b)),
+        Pi(d,s)|Lam(d,s)=>merge(self.top(d),self.scope_top(s)),
+        Let(d,x,b)=>merge(merge(self.top(d),self.top(x)),self.top(b)),
         _=>0
     };
     self.h.memo.push(Memo{top,..Default::default()});
@@ -241,7 +243,7 @@ impl Check<'_>{
         matches!(vals[j],App(g,start,k) if f==g && n==k && *xs==args[start as usize..(start+k)as usize])
     }){return v}
     let mut top=self.top(f);
-    for &x in xs{top=top.max(self.top(x))}
+    for &x in xs{top=merge(top,self.top(x))}
     let start=self.h.args.len() as u32;
     self.h.args.extend_from_slice(xs);
     self.h.val.push(App(f,start,n));
@@ -253,13 +255,12 @@ impl Check<'_>{
  }
  #[inline]fn top(&self,v:V)->u32 {self.h.memo[v as usize].top}
  #[inline]fn scope_top(&self,s:Scope)->u32{
-    if s.0&ABS!=0 {self.top(s.1).max(self.top(s.0&!ABS))} else {self.h.env_top[s.1 as usize]}
+    if s.0&ABS!=0 {merge(self.top(s.1),self.top(s.0&!ABS))} else {self.h.env_top[s.1 as usize]}
  }
- // Locals are interchangeable after weakening. Taking a level above all
- // free variables of both operands preserves freshness and shares repeated
- // checks under equivalent binders.
+ // A common fresh local must avoid both operands as well as the domain.
  #[inline]fn eigen(&mut self,domain:V,top:u32)->V{
-    self.v(Local(top.max(self.top(domain))+1,domain))
+    let used=merge(top,self.top(domain));
+    self.v(Local(locals::fresh(used,domain),domain))
  }
  fn abstract_pi(&mut self,x:V,b:V)->V{
     let Local(_,ty)=self.node(x) else{unreachable!()};
@@ -274,14 +275,14 @@ impl Check<'_>{
  #[inline]
  fn binding(&mut self,b:Binding)->Env{
     let id=self.h.env.len() as Env;
-    self.h.env_top.push(self.h.env_top[b.tail as usize].max(self.top(b.slot)));
+    self.h.env_top.push(merge(self.h.env_top[b.tail as usize],self.top(b.slot)));
     self.h.env.push(b);id
  }
  fn root(&mut self,params:List,us:List)->Env{
     if params==0&&us==0 {return 0}
     let sub=self.h.levels.bind(params,us);
     if self.h.roots.len()<=sub as usize{
-        let env=self.binding(Binding{tail:0,slot:0,sub});
+        let env=self.binding(Binding{tail:0,slot:0,jump:0,sub});
         self.h.roots.resize(sub as usize+1,0);
         self.h.roots[sub as usize]=env;
         return env
@@ -297,7 +298,11 @@ impl Check<'_>{
     let hash=(key.wrapping_mul(0x9e3779b97f4a7c15)>>32)as u32;
     let nodes=&self.h.env;
     if let Some(id)=self.h.eids.register(nodes.len(),hash,|i|nodes[i].tail==env&&nodes[i].slot==x){return id}
-    let b=Binding{tail:env,slot:x,sub:self.h.env[env as usize].sub};
+    // Keep one four-binder skip link. Empty environments link to zero.
+    let rows=&self.h.env;
+    let parent=rows[env as usize];
+    let jump=rows[rows[parent.tail as usize].tail as usize].tail;
+    let b=Binding{tail:env,slot:x,sub:parent.sub,jump};
     self.binding(b)
  }
  #[inline]fn extend(&mut self,env:Env,x:V,body:E)->Env{
@@ -333,7 +338,8 @@ impl Check<'_>{
  #[inline]
  fn slot(&self,mut env:Env,i:u32)->R<V>{
     if i>=env{invalid!("loose bound variable {i}")}
-    for _ in 0..i {env=self.h.env[env as usize].tail}
+    for _ in 0..i/4 {env=self.h.env[env as usize].jump}
+    for _ in 0..i%4 {env=self.h.env[env as usize].tail}
     let v=self.h.env[env as usize].slot;
     require!(v!=0,"loose bound variable {i}");
     Ok(v)
@@ -371,18 +377,18 @@ impl Check<'_>{
     if mask==u128::MAX{return Ok(Scope(e,env))}
     let mut fields=mask>>1;
     let mut old=env;
-    let mut xs=Args::new();
+    let mut xs=[0u32;127];let mut len=0;
     let mut last=0;
     while fields!=0{
         let row=self.h.env[old as usize];
         require!(row.slot!=0,"escaping bound variable");
         let slot=if fields&1==0{1}else{row.slot};
-        xs.push(slot);
-        if slot!=row.slot{last=xs.len();scope=row.tail}
+        xs[len]=slot;len+=1;
+        if slot!=row.slot{last=len;scope=row.tail}
         old=row.tail;fields>>=1
     }
     if old!=self.h.roots[sub as usize]{
-        last=xs.len();
+        last=len;
         scope=self.h.roots[sub as usize]
     }else if last==0{return Ok(Scope(e,env))}
     for &x in xs[..last].iter().rev(){scope=self.push(scope,x)}
@@ -486,6 +492,7 @@ impl Check<'_>{
  fn replace(&mut self,v:V,local:V,arg:V)->R<V>{
     if v==local{return Ok(arg)}
     if v<local||arg==local{return Ok(v)}
+    if let Local(i,_)=self.node(local)&&absent(self.top(v),i){return Ok(v)}
     if let Some(&r)=self.h.replaced.get(&(v,local,arg)){return Ok(r)}
     self.start()?;
     let t=match self.node(v){
@@ -514,7 +521,7 @@ impl Check<'_>{
  fn captures(&self,v:V,y:V)->bool{
     if v<=y{return v==y}
     let Local(i,_)=self.node(y) else{unreachable!()};
-    if i&ABS==0 && self.top(v)<i{return false}
+    if absent(self.top(v),i){return false}
     let mut todo:Args=smallvec::smallvec![v];
     let mut seen=rustc_hash::FxHashSet::default();
     while let Some(t)=todo.pop(){
