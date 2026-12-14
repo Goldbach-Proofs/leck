@@ -97,6 +97,24 @@ a 46-second test budget. These reductions apply only when the definitions
 match those checked for the standard library. Other definitions use ordinary
 reduction.
 
+### A batch of 320 submissions
+
+We ran `leck verify` on 320 [public submissions](https://github.com/CGandGameEngineLearner/goldbach-proofs/tree/35ca72c0f150308cb04932cc900af34b5151e051/lean) from 14 December 2026.
+The Rust backend checked their combined import graph in one invocation with
+`--jobs 4 --threads-per-module 1`. Both runs verified all 320 targets.
+
+| New process | Replayed | Reused | Wall seconds | Peak PSS (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Empty store | 3,653 | 0 | 357.80 | 15.17 |
+| Same store | 0 | 3,653 | 12.01 | 2.82 |
+
+We separately ran `leck match` on 19 of the submissions. All 19 matched.
+The [largest of these graphs](https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/35ca72c0f150308cb04932cc900af34b5151e051/lean/Conjectures/Goldbach/Maynard2025UniformApAndPascadiSmooth5over8.lean)
+shows why a fast replay can still leave a long wait. With 941 imports reused,
+`match --fresh` took 64.95 seconds. Replaying the target took 21 milliseconds.
+The axiom audit took 53.39 seconds. Repeating the query with the audit cached
+took 7.01 seconds in total.
+
 ### Measurement details
 
 The project runs used a release build with native CPU code generation,
