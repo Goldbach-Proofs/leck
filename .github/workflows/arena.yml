@@ -66,6 +66,9 @@ jobs:
           bash scripts/arena/exports.sh "$SUITE" .arena
 
       - name: Build the standalone kernel
+        env:
+          # Keep code generation comparable across runners, including Cachegrind.
+          RUSTFLAGS: -Ctarget-cpu=x86-64-v3
         run: |
           if [[ "$SUITE" == mathlib ]]; then
             bash scripts/arena/build.sh .arena/_build/tests/init.ndjson

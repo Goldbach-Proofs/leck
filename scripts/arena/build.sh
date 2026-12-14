@@ -6,8 +6,8 @@ dest="$PWD/kernel/target/arena"
 binary="$dest/$target/release/leck-kernel"
 build=(cargo build --manifest-path kernel/Cargo.toml --bin leck-kernel --locked --release
        --features malachite --target "$target" --target-dir "$dest")
-# Keep codegen identical on runners with and without AVX-512, including the software counter.
-export RUSTFLAGS="-Ctarget-cpu=x86-64-v3 -Csymbol-mangling-version=v0"
+# Leave CPU selection to the caller. Use the same flags in both PGO passes.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Csymbol-mangling-version=v0"
 if [[ $# == 0 ]]; then
     "${build[@]}"
     exit

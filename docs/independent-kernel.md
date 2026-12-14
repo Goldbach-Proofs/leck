@@ -144,8 +144,13 @@ artifact records individual verdicts, timings and input digests.
 - An `either` case permits acceptance or rejection. Timeouts, crashes,
   unsupported inputs and missing cases fail the run.
 
-For a standalone build with the same training data, run
-`bash scripts/arena/build.sh --train-init` from the repository root.
+For a benchmark on the build machine, select the host CPU in `RUSTFLAGS`.
+
+```sh
+RUSTFLAGS="-Ctarget-cpu=native" bash scripts/arena/build.sh --train-init
+```
+
+Run the command from the repository root with Lean 4.36.0 installed.
 It exports the pinned Lean toolchain's `Init`, checks the export digest,
 and trains the checker on this file alone. The binary is written to
 `kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel`.
@@ -162,7 +167,7 @@ export RUSTUP_TOOLCHAIN=1.100.1
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
 arena=$(mktemp -d)
 bash scripts/arena/exports.sh mathlib "$arena"
-bash scripts/arena/build.sh "$arena/_build/tests/init.ndjson"
+RUSTFLAGS="-Ctarget-cpu=x86-64-v3" bash scripts/arena/build.sh "$arena/_build/tests/init.ndjson"
 python3 scripts/arena/run.py mathlib --exports "$arena/_build/tests" --estimate \
   --binary kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel
 ```
