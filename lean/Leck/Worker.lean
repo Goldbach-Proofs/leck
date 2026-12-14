@@ -8,6 +8,7 @@ structure WorkerConfig where
   basePath : Array FilePath
   foundation : Array String
   independent : Option Bool := none
+  literalPull : Option Bool := none
   deriving FromJson
 
 structure CheckRequest extends ModuleInfo where
@@ -127,7 +128,9 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
   if req.parts.size > 1 || conflict.isSome then
     let tView0 ← IO.monoNanosNow
-    try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome onReplay (config.independent.getD false)
+    try
+      env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv
+        (← state.get).loaded conflict.isSome onReplay (config.independent.getD false) (config.literalPull.getD false)
     catch e => return workerError e
     let imported := req.deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
     owners := owners.foldl (init := {}) fun table n original =>
@@ -142,7 +145,9 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     pure ⟨← restore env delta, delta, #[]⟩
   else do
     onReplay
-    try replay env data.constants req.threads (config.independent.getD false) catch e => return workerError e
+    try
+      replay env data.constants req.threads (config.independent.getD false) (config.literalPull.getD false)
+    catch e => return workerError e
   try validateExports req.parts checked.env
   catch e => return workerError e
   let tReplay1 ← IO.monoNanosNow

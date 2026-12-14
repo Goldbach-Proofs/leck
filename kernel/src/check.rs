@@ -162,6 +162,7 @@ struct Check<'a> {
     limit: u32,
     prim: primitive::Primitives,
     naturals: &'a compute::Naturals,
+    fetch: Option<&'a crate::literal::Fetch<'a>>,
     depth: u32,
     steps: u64,
     budget: u64,
@@ -175,6 +176,7 @@ impl<'a> Check<'a> {
             p,
             prim: primitive::Primitives::new(p),
             naturals,
+            fetch: None,
             h: Heap::new(),
             depth: 0,
             limit: 0,
@@ -204,6 +206,15 @@ impl Program {
         jobs: usize,
         first: usize,
         origin: std::time::Instant,
+    ) -> R<Vec<WorkerSpan>> {
+        self.check_with(jobs, first, origin, None)
+    }
+    pub(crate) fn check_with(
+        &self,
+        jobs: usize,
+        first: usize,
+        origin: std::time::Instant,
+        fetch: Option<&crate::literal::Fetch<'_>>,
     ) -> R<Vec<WorkerSpan>> {
         use std::thread;
         let count = self.groups.len();
@@ -254,6 +265,7 @@ impl Program {
                             p: self,
                             h: Heap::new(),
                             naturals,
+                            fetch,
                             limit: 0,
                             prim,
                             depth: 0,
@@ -363,7 +375,9 @@ impl Check<'_> {
     #[inline]
     fn big(&self, i: u32) -> &BigUint {
         if i & ABS != 0 {
-            &self.p.big[(i & !ABS) as usize]
+            self.p.big[(i & !ABS) as usize]
+                .ready()
+                .expect("evaluated literal")
         } else {
             &self.h.big[i as usize]
         }
@@ -889,7 +903,7 @@ impl Check<'_> {
             }
             NAT if a == 0 => Small(b as u64),
             NAT => {
-                let n = &self.p.big[b as usize];
+                let n = self.p.big[b as usize].load(self.fetch)?;
                 if let Some(k) = num_traits::ToPrimitive::to_u64(n) {
                     Small(k)
                 } else {

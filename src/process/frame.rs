@@ -41,16 +41,33 @@ pub(super) enum Receipt {
     Cancelled,
     Failed(leck_kernel::Error),
 }
-pub(super) fn replay(
+fn read_literal(
     reader: &mut impl Read,
     writer: &mut impl Write,
+    ticket: u32,
+    dest: &mut [u8],
+) -> io::Result<()> {
+    writeln!(writer, "{{\"literal\":{ticket}}}")?;
+    writer.flush()?;
+    let mut header = [0u8; 8];
+    reader.read_exact(&mut header)?;
+    if header[..4] != ticket.to_le_bytes() || header[4..] != (dest.len() as u32).to_le_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wrong imported literal ticket or length",
+        ));
+    }
+    reader.read_exact(dest)
+}
+
+pub(super) fn replay(
+    reader: &mut (impl Read + Send),
+    writer: &mut (impl Write + Send),
     request: &Reply,
     threads: usize,
 ) -> Result<Receipt> {
-    ensure!(
-        request.fields.get("version").and_then(Value::as_u64) == Some(1),
-        "unknown replay protocol"
-    );
+    let version = request.fields.get("version").and_then(Value::as_u64);
+    ensure!(matches!(version, Some(1 | 2)), "unknown replay protocol");
     let count = request
         .fields
         .get("count")
@@ -62,7 +79,35 @@ pub(super) fn replay(
         done: false,
         cancelled: false,
     };
-    let outcome = leck_kernel::replay_worker(&mut blocks, usize::try_from(count)?, threads);
+    let count = usize::try_from(count)?;
+    let outcome = if version == Some(2) {
+        let mut broken = None;
+        let result = leck_kernel::replay_worker_with_literals(
+            &mut blocks,
+            count,
+            threads,
+            |stream, ticket, dest| {
+                if !stream.done || stream.cancelled {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "incomplete replay stream",
+                    ));
+                }
+                read_literal(stream.source, writer, ticket, dest).map_err(|e| {
+                    let kind = e.kind();
+                    broken = Some(e);
+                    io::Error::from(kind)
+                })
+            },
+        );
+        // A short or out-of-order reply leaves no safe framing boundary.
+        if let Some(error) = broken {
+            return Err(error.into());
+        }
+        result
+    } else {
+        leck_kernel::replay_worker(&mut blocks, count, threads)
+    };
     io::copy(&mut blocks, &mut io::sink())?;
     if blocks.cancelled {
         return Ok(Receipt::Cancelled);
@@ -79,4 +124,62 @@ pub(super) fn replay(
     };
     writer.flush()?;
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(version: u32) -> Reply {
+        serde_json::from_value(json!({"state": "kernel", "version": version, "count": 0})).unwrap()
+    }
+
+    #[test]
+    fn ticket_and_length_must_match_before_payload_is_read() {
+        for (ticket, length, bytes, valid) in [
+            (2u32, 8u32, 8, true),
+            (3, 8, 8, false),
+            (2, 9, 8, false),
+            (2, 8, 7, false),
+        ] {
+            let mut data = ticket.to_le_bytes().to_vec();
+            data.extend(length.to_le_bytes());
+            data.extend(vec![19; bytes]);
+            let mut input = data.as_slice();
+            let mut output = Vec::new();
+            let mut dest = [0; 8];
+            let result = read_literal(&mut input, &mut output, 2, &mut dest);
+            assert_eq!(output, b"{\"literal\":2}\n");
+            assert_eq!(result.is_ok(), valid);
+            if valid {
+                assert_eq!(dest, [19; 8]);
+            } else if ticket != 2 || length != 8 {
+                assert_eq!(input.len(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn only_complete_supported_frames_can_receive_a_positive_receipt() {
+        for v in [1, 2] {
+            for cancel in [false, true] {
+                let mut input = vec![1, 0, 0, 0, 0]; // one-byte end record
+                input.extend(if cancel { u32::MAX } else { 0 }.to_le_bytes());
+                let mut output = Vec::new();
+                let status = replay(&mut &input[..], &mut output, &start(v), 1).unwrap();
+                if cancel {
+                    assert!(matches!(status, Receipt::Cancelled));
+                    assert!(output.is_empty());
+                } else {
+                    assert!(matches!(status,Receipt::Accepted(spans) if spans.is_empty()));
+                    assert_eq!(output, b"{\"replayVerified\":true}\n");
+                }
+            }
+        }
+        let mut output = Vec::new();
+        let mut empty = io::empty();
+        assert!(replay(&mut empty, &mut output, &start(3), 1).is_err());
+        assert!(replay(&mut empty, &mut output, &start(2), 1).is_err());
+        assert!(output.is_empty());
+    }
 }

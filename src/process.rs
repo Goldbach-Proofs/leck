@@ -304,7 +304,12 @@ impl Worker {
             retained_external: None,
             pinned_imports: false,
         };
-        let reply = worker.request(&json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules,"independent":kernel==Kernel::Independent}))?;
+        let mut config = json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules,
+            "independent":kernel == Kernel::Independent});
+        if kernel == Kernel::Independent {
+            config["literalPull"] = Value::Bool(true);
+        }
+        let reply = worker.request(&config)?;
         ensure!(
             reply.state == "ready" && reply.githash.as_deref() == Some(LEAN_COMMIT),
             "worker handshake failed: {}",

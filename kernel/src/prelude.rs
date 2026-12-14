@@ -276,7 +276,7 @@ impl Definition<'_> {
                 if a == 0 {
                     h.update(b.to_le_bytes())
                 } else {
-                    h.update(self.p.big[b as usize].to_le_bytes())
+                    h.update(self.p.big[b as usize].load(None)?.to_le_bytes())
                 }
             }
             STR => h.update(self.p.strings[b as usize].as_bytes()),

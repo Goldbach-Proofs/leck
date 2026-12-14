@@ -153,6 +153,7 @@ pub(super) struct Machine<'a> {
     origins: Map<T, E>,
     saved: Vec<Arc<BigUint>>,
     naturals: &'a Naturals,
+    fetch: Option<&'a crate::literal::Fetch<'a>>,
     big_bytes: usize,
     expanded: std::cell::Cell<usize>,
     byte_target: usize,
@@ -190,13 +191,14 @@ pub(super) struct Machine<'a> {
 
 impl<'a> Machine<'a> {
     pub(super) fn new(c: &'a Check<'_>) -> Self {
-        Self::empty(c.p, &c.prim, c.limit, c.naturals)
+        Self::empty(c.p, &c.prim, c.limit, c.naturals, c.fetch)
     }
     fn empty(
         p: &'a Program,
         prim: &'a primitive::Primitives,
         limit: u32,
         naturals: &'a Naturals,
+        fetch: Option<&'a crate::literal::Fetch<'a>>,
     ) -> Self {
         Self {
             p,
@@ -209,6 +211,7 @@ impl<'a> Machine<'a> {
             origins: Map::default(),
             saved: Vec::new(),
             naturals,
+            fetch,
             big_bytes: 0,
             expanded: std::cell::Cell::new(0),
             byte_target: 80 << 20,
@@ -348,7 +351,11 @@ impl<'a> Machine<'a> {
             return None;
         };
         let n = if i & ABS != 0 {
-            View::Natural(&self.p.big[(i & !ABS) as usize])
+            View::Natural(
+                self.p.big[(i & !ABS) as usize]
+                    .ready()
+                    .expect("evaluated literal"),
+            )
         } else {
             self.wide[i as usize].as_ref()?.view(&self.expanded)
         };
@@ -1025,7 +1032,7 @@ impl<'a> Machine<'a> {
         if self.operations.len() >= 512 {
             return None;
         }
-        let mut test = Self::empty(self.p, self.prim, self.limit, self.naturals);
+        let mut test = Self::empty(self.p, self.prim, self.limit, self.naturals, self.fetch);
         test.cells.extend([Cell::Empty, Cell::Empty]);
         test.args.extend([2, 1]);
         test.drive::<true>(RAW | f, &mut Args::new(), false);
@@ -1055,7 +1062,7 @@ impl<'a> Machine<'a> {
             return None;
         }
         let scratch = Naturals::default();
-        let mut trial = Machine::empty(self.p, self.prim, self.limit, &scratch);
+        let mut trial = Machine::empty(self.p, self.prim, self.limit, &scratch, self.fetch);
         trial.selecting = true;
         trial.cells.extend([Cell::Empty, Cell::Empty]);
         trial.args.extend([NUM | index, 2, 1]);
@@ -1169,13 +1176,14 @@ impl<'a> Machine<'a> {
                         }
                         STR if !SYMBOLIC && !self.selecting => Atom(self.string(b)?),
                         NAT if a == 0 => Atom(self.num(b as u64)),
-                        NAT if !self.selecting => {
-                            Atom(if let Some(k) = self.p.big[b as usize].to_u64() {
+                        NAT if !self.selecting => Atom(
+                            if let Some(k) = self.p.big[b as usize].load(self.fetch).ok()?.to_u64()
+                            {
                                 self.num(k)
                             } else {
                                 self.alloc(Cell::Big(b | ABS))
-                            })
-                        }
+                            },
+                        ),
                         PROJ => {
                             self.need(Need::Project(self.p.projections[a as usize].1));
                             Code(b, env)

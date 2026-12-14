@@ -17,6 +17,8 @@ private structure Encoding where
   pending : Array Name := #[]
   seen : NameSet := {}
   buffer : ByteArray := .empty
+  deferImports : Bool := false
+  literals : Array Nat := #[]
 
 private abbrev Emit := StateRefT Encoding IO
 
@@ -164,10 +166,16 @@ private partial def termId (e : Expr) : Emit Nat := do
     need `Nat
     if n < 2^32 then append fun b => word (b.push 26) n.toUInt32
     else
-      append (·.push 23)
       let count := n.log2 / 64 + 1
       if count > 16 * 1024 * 1024 then throw <| IO.userError "worker literal limit"
-      blob (encodeNat n count)
+      if count >= 4096 && (← get).deferImports then
+        -- Ticket order is the order of tag 27 records in this frame.
+        append (·.push 27)
+        u32 (count * 8)
+        modify fun s => {s with literals := s.literals.push n}
+      else
+        append (·.push 23)
+        blob (encodeNat n count)
   | .lit (.strVal s) =>
     for n in [`String, `String.ofList, `Char, `Char.ofNat, `List.nil, `List.cons] do need n
     append (·.push 24)
@@ -255,9 +263,12 @@ private def emitConst (c : ConstantInfo) (imported : Bool) : Emit Unit := do
       | .lift => 2
       | .ind => 3
 
-private def encode (base : Kernel.Environment) (delta : Array ConstantInfo) : Emit Unit := do
+private def encode (base : Kernel.Environment) (delta : Array ConstantInfo)
+    (pull : Bool) : Emit Unit := do
   for c in delta do modify fun s => {s with seen := s.seen.insert c.name}
   for c in delta do emitConst c false
+  -- All local declarations, including their nested numerals, are inline.
+  modify fun s => {s with deferImports := pull}
   while let some n := (← get).pending.back? do
     modify fun s => {s with pending := s.pending.pop}
     let some c := base.find? n | throw <| IO.userError s!"unknown imported constant {n}"
@@ -268,22 +279,35 @@ private def encode (base : Kernel.Environment) (delta : Array ConstantInfo) : Em
 
 /-- The caller may restore the delta only after a positive acknowledgement.
     The parent rejects missing, extra, partial or unacknowledged frames. -/
-def check (base : Kernel.Environment) (delta : Array ConstantInfo) : IO Unit := do
+def check (base : Kernel.Environment) (delta : Array ConstantInfo)
+    (pull : Bool := false) : IO Unit := do
   let out ← IO.getStdout
-  out.putStrLn (Json.mkObj [("state", "kernel"), ("version", toJson 1),
+  out.putStrLn (Json.mkObj [("state", "kernel"), ("version", toJson (if pull then 2 else 1)),
     ("count", toJson delta.size)]).compress
   out.flush
-  try
-    discard <| (encode base delta).run {}
+  let literals ← try
+    let (_, encoded) ← (encode base delta pull).run {}
+    pure encoded.literals
   catch e =>
     out.write (word .empty 4294967295)
     out.flush
     throw e
   send .empty
   out.flush
-  let line ← (← IO.getStdin).getLine
-  let acknowledged := (Json.parse line).bind fun json => json.getObjValAs? Bool "replayVerified"
-  unless acknowledged.toOption == some true do
-    throw <| IO.Error.otherError 0 "independent replay failed"
+  let input ← IO.getStdin
+  repeat
+    let reply := Json.parse (← input.getLine)
+    let ticket := reply.bind fun json => json.getObjValAs? Nat "literal"
+    if let some id := ticket.toOption then
+      let some n := literals[id]? | throw <| IO.userError "unknown imported literal"
+      let bytes := encodeNat n (n.log2 / 64 + 1)
+      out.write (pair .empty id bytes.size)
+      out.write bytes
+      out.flush
+    else
+      let acknowledged := reply.bind fun json => json.getObjValAs? Bool "replayVerified"
+      unless acknowledged.toOption == some true do
+        throw <| IO.Error.otherError 0 "independent replay failed"
+      return
 
 end Leck.KernelStream

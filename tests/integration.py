@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -51,6 +52,32 @@ def binding(project, module):
     path = project / ".lake/build/lib/lean" / (module.replace(".", "/") + ".olean")
     parts = [x for x in [path, Path(str(path) + ".server"), Path(str(path) + ".private")] if x.exists()]
     return {"name": module, "path": str(path), "sha256": list(map(digest, parts))}
+
+
+def large_numeral_imports(tmp):
+    """Exercise both directions of the worker stream with real compiled imports."""
+    project = tmp / "large-numerals"
+    shutil.copytree(FIXTURE, project)
+    # Emit actual literals rather than small expressions that compute them.
+    # One is reachable through an unused argument but never forced.
+    high = "0x1" + "0" * 65535
+    (project / "Diamond/Huge.lean").write_text(
+        f"def firstNat (x _ : Nat) := x\ndef bigger : Nat := {high}2\n"
+        f"def smaller : Nat := {high}1\ndef unusedNat : Nat := {high}3\n"
+    )
+    (project / "Diamond/UseHuge.lean").write_text(
+        "import Diamond.Huge\n"
+        "theorem ok : firstNat bigger unusedNat = smaller + 1 := rfl\n"
+    )
+    store = tmp / "huge-store"
+    env = dict(os.environ, LECK_KERNEL="independent", LECK_KERNEL_STATS="1")
+    args = [CLI, "verify", "+Diamond.UseHuge", "-t2", "--artifact-dir", store, "--json"]
+    result = subprocess.run(args, cwd=project, text=True, capture_output=True, env=env, timeout=90)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["outcome"] == "verified"
+    sizes = re.findall(r"literal_bytes=(\d+) skipped_bytes=(\d+)", result.stderr)
+    assert any(int(sent) >= 65536 and int(skipped) >= 32768 for sent, skipped in sizes), result.stderr
+    assert set(states(run(project, store, "+Diamond.UseHuge", env=env)).values()) == {"reused"}
 
 
 def main(tmp):
@@ -296,6 +323,8 @@ def main(tmp):
     assert not list((interrupted / "records").iterdir())
     assert set(states(run(project, interrupted, "+" + MAIN)).values()) == {"replayed"}
     print("split import visibility and interrupted writer recovery passed", flush=True)
+    large_numeral_imports(tmp)
+    print("large imported numerals and replay reuse passed", flush=True)
 
 
 if __name__ == "__main__":

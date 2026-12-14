@@ -15,14 +15,91 @@ mod tests;
 /// [`Program::decode`] and [`Program::check`], which have no trusted prefix.
 pub fn replay_worker(input: impl Read, count: usize, jobs: usize) -> R<Vec<crate::WorkerSpan>> {
     let origin = std::time::Instant::now();
-    let (p, start) = decode(input, count)?;
+    let (p, start) = decode(input, count, false)?;
+    replay(&p, start, count, jobs, origin, None)
+}
+
+/// Replay the same trusted stream with demand-loaded imported natural numbers.
+/// Only the worker can assign these tickets. Calls to `exchange` are serialized
+/// and cannot begin until the entire declaration stream has been consumed.
+/// The caller must verify both the ticket and the exact byte count of each reply.
+pub fn replay_worker_with_literals<I, F>(
+    mut input: I,
+    count: usize,
+    jobs: usize,
+    exchange: F,
+) -> R<Vec<crate::WorkerSpan>>
+where
+    I: Read + Send,
+    F: FnMut(&mut I, u32, &mut [u8]) -> std::io::Result<()> + Send,
+{
+    let origin = std::time::Instant::now();
+    let (p, start) = decode(&mut input, count, true)?;
+    let channel = std::sync::Mutex::new((input, exchange, None::<Error>));
+    let fetch = |ticket, bytes| {
+        let mut data = vec![0; bytes as usize];
+        {
+            let mut guard = channel
+                .lock()
+                .map_err(|_| Error::internal("literal channel poisoned"))?;
+            let (input, exchange, failed) = &mut *guard;
+            if let Some(err) = failed {
+                return Err(err.clone());
+            }
+            if let Err(e) = exchange(input, ticket, &mut data) {
+                let err = Error::internal(format!("broken literal response: {e}"));
+                *failed = Some(err.clone());
+                return Err(err);
+            }
+        }
+        if data[data.len() - 8..].iter().all(|&b| b == 0) {
+            return Err(Error::internal("non-canonical imported natural"));
+        }
+        Ok(BigUint::from_le_bytes(&data))
+    };
+    let result = replay(&p, start, count, jobs, origin, Some(&fetch));
+    // A speculative reduction may ignore a failed optimization. A broken
+    // stream, even during speculation, must never produce a receipt.
+    for literal in &p.big {
+        if let Literal::Imported { value, .. } = literal
+            && let Some(Err(e)) = value.get()
+        {
+            return Err(e.clone());
+        }
+    }
+    result
+}
+
+fn replay(
+    p: &Program,
+    start: usize,
+    count: usize,
+    jobs: usize,
+    origin: std::time::Instant,
+    fetch: Option<&crate::literal::Fetch<'_>>,
+) -> R<Vec<crate::WorkerSpan>> {
     let ready = std::time::Instant::now();
-    let result = p.check_from(jobs, start, origin);
+    let result = p.check_with(jobs, start, origin, fetch);
     if std::env::var_os("LECK_KERNEL_STATS").is_some() {
         use dashu_base::BitTest;
-        let bytes: usize = p.big.iter().map(|v| v.bit_len().div_ceil(8)).sum();
+        let bytes: usize = p
+            .big
+            .iter()
+            .filter_map(Literal::ready)
+            .map(|v| v.bit_len().div_ceil(8))
+            .sum();
+        let skipped: u64 = p
+            .big
+            .iter()
+            .filter_map(|v| match v {
+                Literal::Imported { bytes, value, .. } if value.get().is_none() => {
+                    Some(u64::from(*bytes))
+                }
+                _ => None,
+            })
+            .sum();
         eprintln!(
-            "stream local={count} trusted={start} expressions={} literal_bytes={bytes} decode_ms={} check_ms={}",
+            "stream local={count} trusted={start} expressions={} literal_bytes={bytes} skipped_bytes={skipped} decode_ms={} check_ms={}",
             p.expressions(),
             ready.duration_since(origin).as_millis(),
             ready.elapsed().as_millis()
@@ -118,7 +195,7 @@ impl<I: Read> Wire<I> {
                     Expr::new(NAT, 0, k)
                 } else {
                     let i = r.p.big.len() as u32;
-                    r.p.big.push(value);
+                    r.p.big.push(Literal::Inline(value));
                     Expr::new(NAT, 1, i)
                 }
             }
@@ -212,9 +289,10 @@ impl<I: Read> Wire<I> {
     }
 }
 
-fn decode(input: impl Read, count: usize) -> R<(Program, usize)> {
+fn decode(input: impl Read, count: usize, pull: bool) -> R<(Program, usize)> {
     let mut reader = Reader::new();
     let mut blocks = Vec::new();
+    let mut ticket = 0u32;
     let mut wire = Wire(BufReader::with_capacity(128 << 10, input));
     loop {
         let tag = wire.byte()?;
@@ -246,6 +324,20 @@ fn decode(input: impl Read, count: usize) -> R<(Program, usize)> {
                 reader.add_level(reader.p.levels.len() as U, l)?
             }
             16..=26 => wire.node(&mut reader, tag - 16)?,
+            27 if pull && blocks.len() >= count => {
+                let bytes = wire.number()?;
+                if !(32768..=128 << 20).contains(&bytes) || bytes % 8 != 0 {
+                    return Err(Error::internal("invalid imported literal length"));
+                }
+                let index = reader.p.big.len() as u32;
+                reader.p.big.push(Literal::Imported {
+                    ticket,
+                    bytes,
+                    value: Box::default(),
+                });
+                ticket += 1;
+                reader.add_expr(reader.p.exprs.len() as u32, Expr::new(NAT, 1, index))?;
+            }
             32..=39 => {
                 if blocks.len() >= MAX as usize {
                     return Err(Error::unsupported("too many declarations"));

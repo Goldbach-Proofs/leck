@@ -1,4 +1,4 @@
-use dashu_int::UBig as BigUint;
+use crate::literal::Literal;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::{collections::HashMap, sync::Arc};
@@ -249,7 +249,7 @@ pub struct Program {
     pub(crate) level_open: Vec<bool>,
     pub(crate) lets: Vec<(E, E)>,
     pub(crate) projections: Vec<(Name, u32)>,
-    pub(crate) big: Vec<BigUint>,
+    pub(crate) big: Vec<Literal>,
     pub(crate) strings: Vec<Box<str>>,
     pub(crate) groups: Vec<Group>,
     pub(crate) decls: Vec<Decl>,

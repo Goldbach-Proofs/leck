@@ -1,6 +1,6 @@
 //! Streaming decoder for lean4export. Common expression records have an exact,
 //! allocation-free spelling. Other spellings go through the same checked writer.
-use crate::{Error, R, syntax::*};
+use crate::{Error, R, literal::Literal, syntax::*};
 use dashu_int::UBig as BigUint;
 use serde_json::Value as Json;
 use std::io::{BufRead, BufReader, Read};
@@ -292,7 +292,7 @@ impl Reader {
                     .parse::<BigUint>()
                     .map_err(|_| Error::invalid("bad Nat"))?;
                 let j = self.p.big.len() as u32;
-                self.p.big.push(n);
+                self.p.big.push(Literal::Inline(n));
                 Expr::new(NAT, 1, j)
             }
         } else if let Some(s) = o.get("strVal") {

@@ -193,11 +193,103 @@ fn literal_data_preserves_byte_order_and_utf8() {
         .blob(23, &[], &[14, 0, 0, 0, 0, 1])
         .blob(23, &[], &[17, 0])
         .blob(24, &[], "π🌱".as_bytes());
-    let (p, _) = decode(&s.finish()[..], 0).unwrap();
+    let (p, _) = decode(&s.finish()[..], 0, false).unwrap();
     assert_eq!(p.expr(0).b(), 23);
-    assert_eq!(p.big[0].to_u64(), Some((1 << 40) + 14));
+    assert_eq!(p.big[0].ready().unwrap().to_u64(), Some((1 << 40) + 14));
     assert_eq!(p.expr(2).b(), 17);
     assert_eq!(p.strings[0].as_ref(), "π🌱");
+}
+
+// Four local proofs of P n use a trusted h : P m. n is inline, m is
+// referenced by ticket. Changing even its lowest byte must reject all proofs.
+fn large_naturals() -> Vec<u8> {
+    let mut s = Stream::symbols(&["Nat"]);
+    s.blob(1, &[1], b"zero").blob(1, &[1], b"succ");
+    for name in ["P", "h", "a", "b", "c", "d"] {
+        s.blob(1, &[0], name.as_bytes());
+    }
+    let mut n = vec![0; 32768];
+    n[32767] = 1;
+    s.record(22, &[4, 0]) // 0 P
+        .record(22, &[5, 0]) // 1 h
+        .blob(23, &[], &n) // 2 n
+        .record(16, &[0, 2]); // 3 P n
+    for i in 6..=9 {
+        s.record(34, &[i, 0, 3, 1]);
+    }
+    s.record(4, &[0])
+        .record(21, &[1]) // 4 Type
+        .record(21, &[0]) // 5 Prop
+        .record(22, &[1, 0]) // 6 Nat
+        .record(17, &[6, 6]) // 7 Nat → Nat
+        .record(17, &[6, 5]) // 8 Nat → Prop
+        .record(36, &[1, 0, 4, 1, 1, 0, 0, 2, 2, 3, 0]);
+    s.0.extend([1, 0]);
+    s.record(37, &[2, 0, 6, 1, 0, 0, 0])
+        .record(37, &[3, 0, 7, 1, 1, 0, 1])
+        .record(32, &[4, 0, 8])
+        .record(27, &[32768]) // 9 not needed
+        .record(27, &[32768]) // 10 m
+        .record(16, &[0, 10]) // 11 P m
+        .record(32, &[5, 0, 11]);
+    s.finish()
+}
+
+#[test]
+fn imported_numbers_are_shared_on_demand_and_never_substitute_for_locals() {
+    let data = large_naturals();
+    assert_eq!(replay_worker(&data[..], 4, 1).unwrap_err().kind(), Internal);
+    for jobs in [1, 4] {
+        for change in [false, true] {
+            let mut requests = Vec::new();
+            let outcome = replay_worker_with_literals(&data[..], 4, jobs, |input, id, dest| {
+                assert!(input.is_empty());
+                assert_eq!(dest.len(), 32768);
+                requests.push(id);
+                dest[0] = u8::from(change);
+                dest[32767] = 1;
+                Ok(())
+            });
+            assert_eq!(requests, [1]);
+            if change {
+                assert_eq!(outcome.unwrap_err().kind(), Invalid);
+            } else {
+                assert_eq!(outcome.unwrap().iter().map(|s| s.count).sum::<usize>(), 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn broken_imported_numbers_are_infrastructure_failures() {
+    for inline in [false, true] {
+        for size in [0, 8, 32767, 32769, (128 << 20) + 8, u32::MAX] {
+            let mut s = Stream::default();
+            s.record(27, &[size]);
+            let bytes = s.finish();
+            let r = replay_worker_with_literals(&bytes[..], usize::from(inline), 2, |_, _, _| {
+                panic!("invalid request")
+            });
+            assert_eq!(r.unwrap_err().kind(), Internal);
+        }
+    }
+    let mut s = Stream::default();
+    s.record(27, &[32768]);
+    let local = s.finish();
+    let r = replay_worker_with_literals(&local[..], 1, 1, |_, _, _| {
+        panic!("local numeral was deferred")
+    });
+    assert!(r.unwrap_err().to_string().contains("unknown worker tag"));
+    for broken in [false, true] {
+        let bytes = large_naturals();
+        let r = replay_worker_with_literals(&bytes[..], 4, 4, |_, _, _| {
+            if broken {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(())
+        });
+        assert_eq!(r.unwrap_err().kind(), Internal);
+    }
 }
 
 #[test]

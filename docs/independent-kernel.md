@@ -48,6 +48,13 @@ specification when that matters.
 
 ## Large natural numbers
 
+When both sides support it, the worker sends large natural numbers from
+verified imports on demand. An imported numeral of at least 32 KiB gets
+a ticket scoped to that replay. Threads share a single response for each
+ticket. The host checks its number and length before reading the value.
+A failed request invalidates the replay. Every numeral in a **local**
+declaration still travels inline. Older workers send all the values inline.
+
 The worker uses a portable Lean encoder by default. With a compatible
 GMP-backed Lean toolchain, it can export a large natural in one call to
 [GMP](https://gmplib.org/manual/Integer-Import-and-Export.html) through

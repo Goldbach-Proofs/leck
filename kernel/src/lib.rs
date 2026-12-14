@@ -54,10 +54,11 @@ macro_rules! require { ($e:expr,$($arg:tt)*) => { if !$e { invalid!($($arg)*) } 
 mod check;
 mod input;
 mod level;
+mod literal;
 mod prelude;
 mod syntax;
 pub use check::WorkerSpan;
 pub use syntax::Program;
 
 #[cfg(feature = "worker")]
-pub use input::wire::replay_worker;
+pub use input::wire::{replay_worker, replay_worker_with_literals};
