@@ -103,6 +103,20 @@ impl Check<'_> {
     // Try a potentially costly congruence step, then change direction if it
     // did not settle quickly. Interrupted comparisons are never memoized.
     fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+        // Acc.rec (and other large eliminators on Prop) can reduce on a
+        // theorem but stay stuck on another proof of the same proposition.
+        // Lean attempts iota before comparing the two applications. Skipping
+        // a proof argument here could hide that one-sided reduction. The
+        // ordinary eq_args below still handles two stuck eliminators.
+        if congr
+            && let Const(n, _) = self.node(self.head(a))
+            && let Some(Kind::Rec(i)) = self.p.get(n).map(|d| d.kind)
+        {
+            let pos = self.p.recs[i as usize].major();
+            if self.slice(a).get(pos) != self.slice(b).get(pos) {
+                return Ok(None);
+            }
+        }
         if self.budget != u64::MAX {
             return if congr {
                 self.eq_args(a, b).map(Some)

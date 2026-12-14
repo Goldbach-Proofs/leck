@@ -252,3 +252,21 @@ fn nested_inductives_are_introduced_before_reduction() {
         rejects(&with(redex), "nested family introduced by reduction");
     }
 }
+#[test]
+fn reduce_eliminators_before_skipping_proof_arguments() {
+    // Lean 4.36 rejects this theorem even though h and witness both prove
+    // BoxP P. The RHS's recursor unfolds on witness. The LHS is stuck on h.
+    // theorem bad : F (BoxP.rec (motive := fun _ => Prop) (fun _ => P) h) := reduced
+    let source = include_str!("fixtures/box-prop.ndjson")
+        .replace(
+            r#""name":18,"us":[]},"ie":47"#,
+            r#""name":27,"us":[]},"ie":47"#,
+        )
+        .replace(r#""type":46,"value":47"#, r#""type":39,"value":47"#);
+    let mut p = example(source.as_bytes());
+    rejects(&p, "valid: type mismatch");
+    // With two opaque proofs the two eliminators both stay stuck.
+    let n = p.names.lookup("witness").unwrap();
+    p.decls[p.by_name[n as usize] as usize].kind = Kind::Axiom;
+    p.check(1).unwrap();
+}
