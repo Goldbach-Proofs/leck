@@ -1,0 +1,341 @@
+//! Streaming decoder for lean4export. Common expression records have an exact,
+//! allocation-free spelling. Other spellings go through the same checked writer.
+use crate::{Error, R, syntax::*};
+use num_bigint::BigUint;
+use serde_json::Value as Json;
+use std::io::{BufRead,BufReader,Read};
+use std::path::Path;
+
+fn field<'a>(x:&'a Json,key:&str)->R<&'a Json> {
+    x.get(key).ok_or_else(|| Error::invalid(format!("missing field {key}")))
+}
+fn num(x:&Json)->R<u32> {
+    x.as_u64().and_then(|x|u32::try_from(x).ok()).ok_or_else(|| Error::invalid("expected an unsigned index"))
+}
+fn get(x:&Json,k:&str)->R<u32>{num(field(x,k)?)}
+fn flag(x:&Json,k:&str)->R<bool>{field(x,k)?.as_bool().ok_or_else(||Error::invalid(format!("invalid {k}")))}
+fn items<'a>(x:&'a Json,k:&str)->R<&'a [Json]> {
+    field(x,k)?.as_array().map(Vec::as_slice).ok_or_else(||Error::invalid(format!("expected a list at {k}")))
+}
+fn numbers(x:&Json,k:&str)->R<Vec<u32>>{items(x,k)?.iter().map(num).collect()}
+fn count(x:&Json,k:&str)->R<u32>{
+    let n=get(x,k)?;
+    if n>=1<<22 {return Err(Error::unsupported(format!("excessive {k}")))}
+    Ok(n)
+}
+fn grow<T:Clone>(v:&mut Vec<T>,i:u32,missing:T)->R<()>{
+    if i>=MAX || i as usize > v.len()+1_000_000 {return Err(Error::unsupported("index too large"))}
+    if i as usize>=v.len(){v.resize(i as usize+1,missing)}
+    Ok(())
+}
+
+struct Reader {
+    p: Program,
+    meta: bool,
+}
+
+impl Reader {
+ fn new()->Self{
+    let mut p=Program::default();
+    p.names.nodes.push((0,Part::Num(0)));
+    p.by_name.push(NONE);
+    p.levels.push(Level::Zero);p.level_open.push(false);
+    p.lists.intern(&[]);
+    Self{p,meta:false}
+ }
+ fn name(&self,n:Name)->R<Name>{
+    require!(n!=0 && matches!(self.p.names.nodes.get(n as usize),Some((p,_)) if *p!=NONE),"undefined name #{n}");
+    Ok(n)
+ }
+ fn level(&self,n:U)->R<U>{
+    require!(!matches!(self.p.levels.get(n as usize),None|Some(Level::Absent)),"undefined level #{n}");
+    Ok(n)
+ }
+ #[inline]fn expr(&self,n:E)->R<E>{
+    require!(matches!(self.p.exprs.get(n as usize),Some(t) if *t!=Expr::BAD),"undefined expression #{n}");
+    Ok(n)
+ }
+ #[inline(always)]
+ fn add_expr(&mut self,i:u32,x:Expr)->R<()> {
+    let join=|a:u8,b:u8| (a|b)&128 | (a&127).max(b&127);
+    let bind=|v:u8|if v&127==127{v}else{v-u8::from(v&127!=0)};
+    let usage=|v:E|self.p.uses[v as usize];
+    let (a,b)=(x.a(),x.b());
+    let usage=match x.tag(){
+        APP=>join(usage(a),usage(b)),
+        PI|LAM=>join(usage(a),bind(usage(b))),
+        LET=>{let (ty,arg)=self.p.lets[a as usize];join(join(usage(ty),usage(arg)),bind(usage(b)))}
+        PROJ=>usage(b),
+        BVAR=>b.min(126)as u8+1,
+        CONST=>u8::from(self.p.lists.get(b).iter().any(|&l|self.p.level_open[l as usize]))<<7,
+        SORT=>u8::from(self.p.level_open[b as usize])<<7,
+        _=>0
+    };
+    if i as usize==self.p.exprs.len() && i<MAX {
+        self.p.uses.push(usage);
+        self.p.exprs.push(x);
+    } else {
+        grow(&mut self.p.uses,i,0)?;self.p.uses[i as usize]=usage;
+        grow(&mut self.p.exprs,i,Expr::BAD)?;
+        require!(self.p.exprs[i as usize]==Expr::BAD,"duplicate expression #{i}");
+        self.p.exprs[i as usize]=x;
+    }
+    Ok(())
+ }
+ fn name_record(&mut self,o:&Json,i:u32)->R<()>{
+    let (pre,part)=if let Some(s)=o.get("str"){
+        (get(s,"pre")?,self.p.names.text(field(s,"str")?.as_str().ok_or_else(||Error::invalid("bad name component"))?))
+    }else{
+        let s=field(o,"num")?;
+        (get(s,"pre")?,Part::Num(field(s,"i")?.as_u64().ok_or_else(||Error::invalid("bad numerical name"))?))
+    };
+    if pre!=0 { self.name(pre)?; }
+    let names=&mut self.p.names;
+    grow(&mut names.nodes,i,(NONE,Part::Num(0)))?;
+    require!(names.nodes[i as usize].0==NONE,"duplicate name index {i}");
+    require!(names.ids.insert((pre,part),i).is_none(),"duplicate interned name at {i}");
+    names.nodes[i as usize]=(pre,part);
+    if self.p.by_name.len()<=i as usize {self.p.by_name.resize(i as usize+1,NONE)}
+    Ok(())
+ }
+ fn level_record(&mut self,o:&Json,i:u32)->R<()>{
+    let l=if let Some(a)=o.get("param"){Level::Param(self.name(num(a)?)?)}
+      else if let Some(a)=o.get("succ"){Level::Succ(self.level(num(a)?)?)}
+      else {
+        let args=items(o,if o.get("max").is_some(){"max"}else{"imax"})?;
+        require!(args.len()==2,"bad level pair");
+        let a=self.level(num(&args[0])?)?;let b=self.level(num(&args[1])?)?;
+        if o.get("max").is_some(){Level::Max(a,b)}else{Level::IMax(a,b)}
+      };
+    grow(&mut self.p.levels,i,Level::Absent)?;
+    require!(self.p.levels[i as usize]==Level::Absent,"duplicate level #{i}");
+    let open=match l{
+        Level::Param(_)=>true, Level::Succ(x)=>self.p.level_open[x as usize],
+        Level::Max(x,y)|Level::IMax(x,y)=>self.p.level_open[x as usize]||self.p.level_open[y as usize],
+        _=>false
+    };
+    grow(&mut self.p.level_open,i,false)?;self.p.level_open[i as usize]=open;
+    self.p.levels[i as usize]=l;
+    Ok(())
+ }
+ fn slow_expr(&mut self,o:&Json,i:u32)->R<()> {
+    let x=if let Some(a)=o.get("app"){
+        Expr::new(APP,self.expr(get(a,"fn")?)?,self.expr(get(a,"arg")?)?)
+    }else if let Some(b)=o.get("bvar"){
+        Expr::new(BVAR,0,num(b)?)
+    }else if let Some(b)=o.get("sort"){
+        Expr::new(SORT,0,self.level(num(b)?)?)
+    }else if let Some(c)=o.get("const"){
+        let name=self.name(get(c,"name")?)?;
+        let us=numbers(c,"us")?;
+        for &u in &us {self.level(u)?;}
+        Expr::new(CONST,name,self.p.lists.intern(&us))
+    }else if let Some(n)=o.get("natVal"){
+        let s=n.as_str().ok_or_else(||Error::invalid("bad Nat"))?;
+        require!(!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit()),"invalid natural literal");
+        if let Ok(k)=s.parse::<u32>(){
+            Expr::new(NAT,0,k)
+        }else{
+            if s.len()>10000000{return Err(Error::unsupported("natural literal too large"))}
+            let n=s.parse::<BigUint>().map_err(|_|Error::invalid("bad Nat"))?;
+            let j=self.p.big.len()as u32;
+            self.p.big.push(n);
+            Expr::new(NAT,1,j)
+        }
+    }else if let Some(s)=o.get("strVal"){
+        let j=self.p.strings.len()as u32;
+        self.p.strings.push(s.as_str().ok_or_else(||Error::invalid("bad String"))?.into());
+        Expr::new(STR,0,j)
+    }else if let Some(q)=o.get("proj"){
+        let n=self.name(get(q,"typeName")?)?;
+        let j=self.p.projections.len()as u32;
+        self.p.projections.push((n,get(q,"idx")?));
+        Expr::new(PROJ,j,self.expr(get(q,"struct")?)?)
+    }else{
+        let (tag,b)=if let Some(l)=o.get("lam"){(LAM,l)}else if let Some(p)=o.get("forallE"){(PI,p)}
+                        else if let Some(l)=o.get("letE"){(LET,l)}else{return Err(Error::unsupported("unknown expression"))};
+        let d=self.expr(get(b,"type")?)?;
+        let body=self.expr(get(b,"body")?)?;
+        if tag==LET{
+            let v=self.expr(get(b,"value")?)?;
+            let j=self.p.lets.len()as u32;
+            self.p.lets.push((d,v));
+            Expr::new(LET,j,body)
+        }else{Expr::new(tag,d,body)}
+    };
+    self.add_expr(i,x)
+ }
+ fn head(&mut self,x:&Json,kind:Kind)->R<()>{
+    let name=self.name(get(x,"name")?)?;
+    let params=numbers(x,"levelParams")?;
+    for (i,&n) in params.iter().enumerate(){
+        self.name(n)?;
+        require!(!params[..i].contains(&n),"duplicate universe parameter");
+    }
+    let ty=self.expr(get(x,"type")?)?;
+    require!(self.p.by_name[name as usize]==NONE,"duplicate declaration {}",self.p.names.display(name));
+    self.p.by_name[name as usize]=self.p.decls.len()as u32;
+    let params=self.p.lists.intern(&params);
+    self.p.decls.push(Decl{name,params,ty,kind,group:self.p.groups.len()as u32});
+    Ok(())
+ }
+ fn inductive(&mut self,x:&Json)->R<()> {
+    let types=items(x,"types")?;
+    let names=types.iter().map(|t|get(t,"name")).collect::<R<Vec<_>>>()?;
+    require!(!types.is_empty(),"empty inductive group");
+    for t in types {
+        require!(numbers(t,"all")?==names,"inductive group members disagree");
+        require!(!flag(t,"isUnsafe")?,"unsafe inductive");
+        if t.get("isK").is_some(){return Err(Error::unsupported("new inductive flags"))}
+        let info=Ind{params:count(t,"numParams")?,indices:count(t,"numIndices")?,ctors:numbers(t,"ctors")?,nested:count(t,"numNested")?,rec:flag(t,"isRec")?,reflexive:flag(t,"isReflexive")?};
+        for &k in &info.ctors {self.name(k)?;}
+        self.head(t,Kind::Ind(self.p.inds.len()as u32))?;
+        self.p.inds.push(info);
+    }
+    for c in items(x,"ctors")? {
+        require!(!flag(c,"isUnsafe")?,"unsafe constructor");
+        let info=Ctor{induct:self.name(get(c,"induct")?)?,idx:get(c,"cidx")?,params:count(c,"numParams")?,fields:count(c,"numFields")?};
+        self.head(c,Kind::Ctor(self.p.ctors.len()as u32))?;
+        self.p.ctors.push(info);
+    }
+    for r in items(x,"recs")? {
+        require!(numbers(r,"all")?==names,"recursor group members disagree");
+        require!(!flag(r,"isUnsafe")?,"unsafe recursor");
+        let mut rules=Vec::new();
+        for t in items(r,"rules")? {
+            rules.push(Rule{ctor:self.name(get(t,"ctor")?)?,fields:count(t,"nfields")?,rhs:self.expr(get(t,"rhs")?)?});
+        }
+        let info=Rec{params:count(r,"numParams")?,indices:count(r,"numIndices")?,motives:count(r,"numMotives")?,minors:count(r,"numMinors")?,rules,k:flag(r,"k")?};
+        self.head(r,Kind::Rec(self.p.recs.len()as u32))?;
+        self.p.recs.push(info);
+    }
+    Ok(())
+ }
+ fn slow_line(&mut self,line:&[u8])->R<()>{
+    let o:Json=serde_json::from_slice(line).map_err(|e|Error::invalid(format!("invalid JSON: {e}")))?;
+    if let Some(m)=o.get("meta"){
+        require!(!self.meta && self.p.decls.is_empty(),"unexpected header");
+        if m["format"]["version"]!="3.1.0"{return Err(Error::unsupported("expected lean4export 3.1.0"))}
+        self.meta=true;return Ok(())
+    }
+    require!(self.meta,"expected export metadata");
+    if let Some(i)=o.get("ie"){return self.slow_expr(&o,num(i)?)}
+    if let Some(i)=o.get("in"){return self.name_record(&o,num(i)?)}
+    if let Some(i)=o.get("il"){return self.level_record(&o,num(i)?)}
+    let first=self.p.decls.len()as u32;
+    if let Some(x)=o.get("inductive"){self.inductive(x)?}
+    else if let Some(x)=o.get("quot"){
+        let kind=match field(x,"kind")?.as_str(){
+            Some("type")=>0,Some("ctor")=>1,Some("lift")=>2,Some("ind")=>3,_=>invalid!("bad quotient kind"),
+        };
+        self.head(x,Kind::Quot(kind))?;
+    }else if let Some(x)=o.get("axiom"){
+        require!(!flag(x,"isUnsafe")?,"unsafe axiom");
+        self.head(x,Kind::Axiom)?
+    }else if let Some(x)=o.get("def"){
+        require!(x["safety"]=="safe","unsafe or partial definition");
+        let hint=field(x,"hints")?;
+        let height=match hint.as_str(){Some("opaque")=>0,Some("abbrev")=>u32::MAX,_=>get(hint,"regular")?};
+        self.head(x,Kind::Def{rhs:self.expr(get(x,"value")?)?,height})?
+    }else if let Some(x)=o.get("opaque"){
+        require!(!flag(x,"isUnsafe")?,"unsafe opaque");
+        self.head(x,Kind::Opaque(self.expr(get(x,"value")?)?))?
+    }else if let Some(x)=o.get("thm"){
+        self.head(x,Kind::Thm(self.expr(get(x,"value")?)?))?
+    }else{return Err(Error::unsupported("unknown export record"))}
+    self.p.groups.push(Group{first,end:self.p.decls.len()as u32});
+    Ok(())
+ }
+ #[inline]
+ fn line(&mut self,s:&[u8])->R<()>{
+    if self.meta && let Some((id,tag,x,y))=fast(s) {
+        self.expr(x)?;self.expr(y)?;
+        return self.add_expr(id,Expr::new(tag,x,y))
+    }
+    self.slow_line(s)
+ }
+}
+
+#[inline(always)]
+fn dec(s:&mut &[u8])->Option<u32>{
+    let mut v=0;
+    let n=s.len();
+    while let Some(&c)=s.first() {
+        let d=c.wrapping_sub(b'0');
+        if d>9 {break}
+        if v>=MAX/10 {return None}
+        v=v*10+u32::from(d);
+        *s=&s[1..];
+    }
+    if s.len()==n{return None}
+    Some(v)
+}
+#[inline]
+fn fast(mut s:&[u8])->Option<(u32,u32,u32,u32)>{
+    if let Some(mut a)=s.strip_prefix(br#"{"app":{"arg":"#){
+        let arg=dec(&mut a)?;
+        a=a.strip_prefix(br#","fn":"#)?;
+        let f=dec(&mut a)?;
+        a=a.strip_prefix(br#"},"ie":"#)?;
+        let i=dec(&mut a)?;
+        return (a==b"}").then_some((i,APP,f,arg))
+    }
+    let (tag,i)=if let Some(v)=s.strip_prefix(br#"{"forallE":{"binderInfo":""#){
+        s=v;(PI,0)
+    }else{
+        s=s.strip_prefix(br#"{"ie":"#)?;
+        let id=dec(&mut s)?;
+        s=s.strip_prefix(br#","lam":{"binderInfo":""#)?;
+        (LAM,id)
+    };
+    s=if let Some(r)=s.strip_prefix(br#"default","body":"#){r}
+       else if let Some(r)=s.strip_prefix(br#"implicit","body":"#){r}
+       else if let Some(r)=s.strip_prefix(br#"instImplicit","body":"#){r}
+       else{s.strip_prefix(br#"strictImplicit","body":"#)?};
+    let body=dec(&mut s)?;
+    s=s.strip_prefix(br#","name":"#)?;
+    dec(&mut s)?;
+    s=s.strip_prefix(br#","type":"#)?;
+    let ty=dec(&mut s)?;
+    if tag==PI{
+        s=s.strip_prefix(br#"},"ie":"#)?;
+        let id=dec(&mut s)?;
+        return (s==b"}").then_some((id,PI,ty,body))
+    }
+    (s==b"}}").then_some((i,LAM,ty,body))
+}
+impl Program {
+    pub fn read(path:&Path)->R<Self>{
+        let file=std::fs::File::open(path).map_err(|e|Error::unsupported(format!("open input: {e}")))?;
+        let bytes=file.metadata().map(|m|m.len()).unwrap_or(0);
+        Self::decode(file,bytes)
+    }
+    pub fn decode(input:impl Read,estimated_bytes:u64)->R<Self>{
+        let mut decoder=Reader::new();
+        decoder.p.uses.reserve((estimated_bytes/52).min(u64::from(MAX))as usize);
+        decoder.p.exprs.reserve((estimated_bytes/52).min(u64::from(MAX))as usize);
+        let mut buf=BufReader::with_capacity(1<<20,input);
+        let mut scratch=Vec::new();
+        let mut line_num=0;
+        loop {
+            let data=buf.fill_buf().map_err(|e|Error::unsupported(format!("reading export: {e}")))?;
+            if data.is_empty(){break}
+            let mut at=0;
+            for end in memchr::memchr_iter(b'\n',data){
+                line_num+=1;
+                let slice=&data[at..end];
+                let line=if scratch.is_empty(){slice}else{scratch.extend_from_slice(slice);&scratch[..]};
+                if !line.is_empty(){decoder.line(line).map_err(|e|e.at(line_num))?}
+                scratch.clear();
+                at=end+1;
+            }
+            scratch.extend_from_slice(&data[at..]);
+            if scratch.len()>128<<20{return Err(Error::unsupported("record size limit"))}
+            let used=data.len();buf.consume(used);
+        }
+        if !scratch.is_empty(){decoder.line(&scratch).map_err(|e|e.at(line_num+1))?}
+        require!(decoder.meta,"empty input");
+        decoder.p.lists.freeze();
+        Ok(decoder.p)
+    }
+}
