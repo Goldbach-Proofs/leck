@@ -364,7 +364,9 @@ impl Check<'_> {
         if let Some(v) = self.h.ids.insert(&self.h.val, t) {
             return v;
         }
-        let i = self.h.val.len() as V;
+        let i = self.h.val.len();
+        assert!(i < ABS as usize, "value ID overlaps abstraction tag");
+        let i = i as V;
         let top = match t {
             Local(i, ty) => merge(self.top(ty), mark(i)),
             App(..) => unreachable!(),
@@ -407,18 +409,22 @@ impl Check<'_> {
         for &x in xs {
             hash = index::fold(hash, x);
         }
-        let n = xs.len() as u32;
+        let n = u32::try_from(xs.len()).expect("application arity");
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(v)=self.h.ids.register(id,index::mix(hash,n),|j|{
-        matches!(vals[j],App(g,start,k) if f==g && n==k && *xs==args[start as usize..(start+k)as usize])
-    }){return v}
+        if let Some(v) = self.h.ids.register(id, index::mix(hash, n), |j| {
+            matches!(vals[j], App(g, start, k)
+                if f == g && n == k && *xs == args[start as usize..][..k as usize])
+        }) {
+            return v;
+        }
         let mut top = self.top(f);
         for &x in xs {
             top = merge(top, self.top(x))
         }
-        let start = self.h.args.len() as u32;
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument offset");
         self.h.args.extend_from_slice(xs);
         self.h.val.push(App(f, start, n));
         self.h.memo.push(Memo {
@@ -428,7 +434,7 @@ impl Check<'_> {
         id as V
     }
     fn local(&mut self, t: V) -> V {
-        self.h.unique += 1;
+        self.h.unique = self.h.unique.checked_add(1).expect("local ID");
         self.v(Local(ABS | self.h.unique, t))
     }
     #[inline]
@@ -475,7 +481,7 @@ impl Check<'_> {
     }
     #[inline]
     fn binding(&mut self, b: Binding) -> Env {
-        let id = self.h.env.len() as Env;
+        let id = Env::try_from(self.h.env.len()).expect("environment ID");
 
         self.h.env.push(b);
         id
@@ -562,7 +568,7 @@ impl Check<'_> {
     #[inline]
     fn slice(&self, v: V) -> &[V] {
         if let App(_, start, n) = self.node(v) {
-            &self.h.args[start as usize..(start + n) as usize]
+            &self.h.args[start as usize..][..n as usize]
         } else {
             &[]
         }
@@ -576,17 +582,10 @@ impl Check<'_> {
         if self.steps >= self.budget {
             return Err(Error::unsupported("speculation budget"));
         }
-        if self.steps > 800_000_000
-            || self.depth >= 65536
-            || self.h.val.len() > 12_000_000
-            || self.h.args.len() > 100_000_000
-        {
-            return Err(Error::unsupported(format!(
-                "kernel work limit ({} values, {} steps, {} deep)",
-                self.h.val.len(),
-                self.steps,
-                self.depth
-            )));
+        // Total CPU and memory belong to the caller's resource policy.
+        // Keep the native stack guard separate from optional search budgets.
+        if self.depth >= 65536 {
+            return Err(Error::unsupported("checker recursion depth"));
         }
         self.depth += 1;
         Ok(())
@@ -781,9 +780,6 @@ impl Check<'_> {
                 let head = self.eval(f, env)?;
                 tail.reverse();
                 return Ok(self.apps(head, &tail));
-            }
-            if tail.len() > 1_000_000 {
-                return Err(Error::unsupported("excessive application spine"));
             }
         }
     }
@@ -1008,6 +1004,22 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cumulative_steps_are_statistics_except_during_speculation() {
+        let p = Program::default();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.steps = 1_000_000_000;
+        c.start().unwrap();
+        assert_eq!(c.steps, 1_000_000_001);
+        c.budget = c.steps + 1;
+        assert_eq!(c.start().unwrap_err().kind(), crate::ErrorKind::Unsupported);
+        c.budget = u64::MAX;
+        c.start().unwrap();
+        c.depth = 65536;
+        assert!(c.start().is_err());
+    }
 
     #[test]
     fn capture_avoiding_substitution_alpha_renames_bound_local() {

@@ -199,7 +199,7 @@ impl Levels {
             (Level::Max(x, y), _) => self.leq(x, b)? && self.leq(y, b)?,
             (_, Level::Max(x, y)) if a == x || a == y => true,
             (_, Level::IMax(_, y)) if a == y => true,
-            _ => self.decide(a, b, &mut Vec::new(), &mut 500_000)?,
+            _ => self.decide(a, b, &mut Vec::new())?,
         };
         self.le.insert((a, b), r);
         Ok(r)
@@ -207,30 +207,31 @@ impl Levels {
     // Under a fixed set of zero tests, every level is a maximum of
     // offsets and parameters + offsets. Only the right operand of imax
     // can require a case split. The positive branch substitutes v + 1.
-    fn decide(&self, a: U, b: U, known: &mut Vec<(Name, bool)>, fuel: &mut usize) -> R<bool> {
-        if *fuel == 0 || known.len() > 512 {
-            return Err(Error::unsupported("universe comparison budget"));
+    fn decide(&self, a: U, b: U, known: &mut Vec<(Name, bool)>) -> R<bool> {
+        // One recursive frame per unresolved guard. This is a stack
+        // bound, independent of how many branches have been checked.
+        if known.len() > 512 {
+            return Err(Error::unsupported("universe case split depth"));
         }
-        *fuel -= 1;
         let mut need = 0;
         let mut left = Form::default();
         let mut right = Form::default();
         let mut seen = Map::default();
-        self.flatten(a, 0, known, &mut left, &mut need, fuel, &mut seen)?;
+        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
         if need != 0 {
             known.push((need, false));
-            let zero = self.decide(a, b, known, fuel)?;
+            let zero = self.decide(a, b, known)?;
             known.pop();
             if !zero {
                 return Ok(false);
             }
             known.push((need, true));
-            let pos = self.decide(a, b, known, fuel)?;
+            let pos = self.decide(a, b, known)?;
             known.pop();
             return Ok(pos);
         }
         seen.clear();
-        self.flatten(b, 0, known, &mut right, &mut need, fuel, &mut seen)?;
+        self.flatten(b, 0, known, &mut right, &mut need, &mut seen)?;
         if need != 0 {
             // Left is a flat maximum. Its constant lower bound is hardest
             // to cover at the least assignment allowed by the guards.
@@ -243,12 +244,12 @@ impl Levels {
             // Splitting on unrelated right-hand guards instead creates an
             // exponential search even for a sum of independent maxima.
             seen.clear();
-            if self.at(b, known, NONE, fuel, &mut seen)? < left.min {
+            if self.at(b, known, NONE, &mut seen)? < left.min {
                 return Ok(false);
             }
             for (n, k) in left.args {
                 seen.clear();
-                if self.at(b, known, n, fuel, &mut seen)? < HIGH_VALUE + k {
+                if self.at(b, known, n, &mut seen)? < HIGH_VALUE + k {
                     return Ok(false);
                 }
             }
@@ -263,36 +264,25 @@ impl Levels {
     // Evaluate the right side at a least assignment, optionally adding
     // HIGH_VALUE to one free variable. A known-positive variable denotes
     // a fresh natural plus one in the corresponding flattened left term.
-    fn at(
-        &self,
-        a: U,
-        known: &[(Name, bool)],
-        high: Name,
-        fuel: &mut usize,
-        seen: &mut Map<U, u32>,
-    ) -> R<u32> {
+    fn at(&self, a: U, known: &[(Name, bool)], high: Name, seen: &mut Map<U, u32>) -> R<u32> {
         if let Some(&n) = seen.get(&a) {
             return Ok(n);
         }
-        if *fuel == 0 {
-            return Err(Error::unsupported("level evaluation budget"));
-        }
-        *fuel -= 1;
         let v = match self.nodes[a as usize] {
             Level::Zero => 0,
             Level::Param(n) => {
                 u32::from(known.contains(&(n, true))) + if n == high { HIGH_VALUE } else { 0 }
             }
-            Level::Succ(x) => self.at(x, known, high, fuel, seen)? + 1,
+            Level::Succ(x) => self.at(x, known, high, seen)? + 1,
             Level::Max(x, y) => self
-                .at(x, known, high, fuel, seen)?
-                .max(self.at(y, known, high, fuel, seen)?),
+                .at(x, known, high, seen)?
+                .max(self.at(y, known, high, seen)?),
             Level::IMax(x, y) => {
-                let r = self.at(y, known, high, fuel, seen)?;
+                let r = self.at(y, known, high, seen)?;
                 if r == 0 {
                     0
                 } else {
-                    r.max(self.at(x, known, high, fuel, seen)?)
+                    r.max(self.at(x, known, high, seen)?)
                 }
             }
             Level::Absent => unreachable!(),
@@ -301,13 +291,7 @@ impl Levels {
         Ok(v)
     }
     // 0: forced zero, NONE: positive, other: undecided parameter.
-    fn positive(
-        &self,
-        a: U,
-        known: &[(Name, bool)],
-        fuel: &mut usize,
-        seen: &mut Map<U, u32>,
-    ) -> R<Name> {
+    fn positive(&self, a: U, known: &[(Name, bool)], seen: &mut Map<U, u32>) -> R<Name> {
         if a == 0 {
             return Ok(0);
         }
@@ -317,23 +301,19 @@ impl Levels {
         if let Some(&n) = seen.get(&a) {
             return Ok(n);
         }
-        if *fuel == 0 {
-            return Err(Error::unsupported("level guard budget"));
-        }
-        *fuel -= 1;
         let r = match self.nodes[a as usize] {
             Level::Param(n) => match known.iter().find(|x| x.0 == n) {
                 None => n,
                 Some((_, false)) => 0,
                 Some((_, true)) => NONE,
             },
-            Level::IMax(_, y) => self.positive(y, known, fuel, seen)?,
+            Level::IMax(_, y) => self.positive(y, known, seen)?,
             Level::Max(x, y) => {
-                let l = self.positive(x, known, fuel, seen)?;
+                let l = self.positive(x, known, seen)?;
                 if l == NONE {
                     NONE
                 } else {
-                    l.max(self.positive(y, known, fuel, seen)?)
+                    l.max(self.positive(y, known, seen)?)
                 }
             }
             _ => unreachable!(),
@@ -341,10 +321,6 @@ impl Levels {
         seen.insert(a, r);
         Ok(r)
     }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each traversal uses separate output and DAG memo with shared search fuel"
-    )]
     fn flatten(
         &self,
         a: U,
@@ -352,7 +328,6 @@ impl Levels {
         known: &[(Name, bool)],
         out: &mut Form,
         need: &mut Name,
-        fuel: &mut usize,
         seen: &mut Map<U, u32>,
     ) -> R<()> {
         // The same node may occur exponentially many times in a level DAG.
@@ -361,10 +336,6 @@ impl Levels {
             return Ok(());
         }
         seen.insert(a, add);
-        if *fuel == 0 {
-            return Err(Error::unsupported("level expression budget"));
-        }
-        *fuel -= 1;
         match self.nodes[a as usize] {
             Level::Zero => out.min = out.min.max(add),
             Level::Param(n) => match known.iter().find(|x| x.0 == n) {
@@ -375,16 +346,16 @@ impl Levels {
                     out.min = out.min.max(off)
                 }
             },
-            Level::Succ(x) => self.flatten(x, add + 1, known, out, need, fuel, seen)?,
+            Level::Succ(x) => self.flatten(x, add + 1, known, out, need, seen)?,
             Level::Max(x, y) => {
-                self.flatten(x, add, known, out, need, fuel, seen)?;
-                self.flatten(y, add, known, out, need, fuel, seen)?;
+                self.flatten(x, add, known, out, need, seen)?;
+                self.flatten(y, add, known, out, need, seen)?;
             }
             Level::IMax(x, y) => {
-                let guard = self.positive(y, known, fuel, &mut Map::default())?;
+                let guard = self.positive(y, known, &mut Map::default())?;
                 if guard == NONE {
-                    self.flatten(x, add, known, out, need, fuel, seen)?;
-                    self.flatten(y, add, known, out, need, fuel, seen)?;
+                    self.flatten(x, add, known, out, need, seen)?;
+                    self.flatten(y, add, known, out, need, seen)?;
                 } else if guard != 0 {
                     *need = guard
                 } else {

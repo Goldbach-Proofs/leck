@@ -36,6 +36,7 @@ struct Block {
     syntax: NestedSyntax,
     first: u32,
     count: usize,
+    recursors: usize,
     params: Args,
     level: U,
     families: Vec<Family>,
@@ -217,9 +218,9 @@ impl Check<'_> {
             if !matches!(d.kind, Kind::Ind(_)) {
                 break;
             }
-            if b.families.len() >= 4096 {
-                return Err(Error::unsupported("nested family expansion limit"));
-            }
+            // Each family must have its own recursor in this block. Stop
+            // malformed, expanding inputs at the actual declaration boundary.
+            require!(b.families.len() < b.recursors, "missing or extra recursor");
             let (f, l) = self.family(*d, us, Args::from_slice(params), false, false)?;
             require!(
                 self.h.levels.eq(l, b.level)?,
@@ -646,6 +647,11 @@ impl Check<'_> {
             syntax: NestedSyntax::default(),
             first: g.first,
             count,
+            recursors: ds
+                .iter()
+                .rev()
+                .take_while(|d| matches!(d.kind, Kind::Rec(_)))
+                .count(),
             params: Args::new(),
             level: 0,
             families: Vec::new(),

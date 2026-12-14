@@ -69,14 +69,11 @@ impl Fields {
         &packed[self.start as usize..][..self.len as usize]
     }
     fn append(packed: &mut Vec<T>, xs: &[T]) -> Self {
-        // Between collections the field pool is bounded by four words
-        // per budgeted cell plus one argument stack.
-        debug_assert!(packed.len() + xs.len() <= u32::MAX as usize);
-        let start = packed.len() as u32;
+        let start = u32::try_from(packed.len()).expect("field offset");
         packed.extend_from_slice(xs);
         Self {
             start,
-            len: xs.len() as u32,
+            len: u32::try_from(xs.len()).expect("constructor arity"),
         }
     }
 }
@@ -234,6 +231,7 @@ impl<'a> Machine<'a> {
 
     #[inline(always)]
     fn alloc(&mut self, cell: Cell) -> T {
+        assert!(self.cells.len() <= ID as usize, "cell ID overlaps tag");
         let id = self.cells.len() as T;
         self.cells.push(cell);
         id
@@ -539,7 +537,7 @@ impl<'a> Machine<'a> {
         envs: &mut Map<Env, T>,
         depth: usize,
     ) -> Option<T> {
-        if depth > 10000 || self.cells.len() > 2_000_000 {
+        if depth > 10000 {
             return None;
         }
         if let Some(&t) = cache.get(&v) {
@@ -936,9 +934,6 @@ impl<'a> Machine<'a> {
         let nil = sym("List.nil")?;
         let cons = sym("List.cons")?;
         let chars = &self.p.strings[id as usize];
-        if chars.len() > 1_000_000 {
-            return None;
-        }
         let mut tail = self.alloc(Cell::App(nil, char_type));
         let cons = self.alloc(Cell::App(cons, char_type));
         for c in chars.chars().rev() {
@@ -995,7 +990,7 @@ impl<'a> Machine<'a> {
             return Some(v);
         }
         let n = self.naturals.get(key)?;
-        let i = self.saved.len() as u32;
+        let i = u32::try_from(self.saved.len()).ok()?;
         self.saved.push(n);
         let id = self.alloc(Cell::Saved(i));
         self.calls.insert(key, id);
@@ -1096,14 +1091,12 @@ impl<'a> Machine<'a> {
                 return None;
             }
             self.last = next;
-            if (probe && self.fuel > 120_000_000)
-                || self.fuel > 16_000_000_000
-                || self.frames.len() > 8_000_000
-                || self.args.len() > 12_000_000
-            {
+            // A probe is an optional attempt to disprove equality early.
+            // A demanded evaluation has no independent work cutoff.
+            if probe && self.fuel > 120_000_000 {
                 return None;
             }
-            if self.cells.len() * 4 + self.packed.len() > self.threshold * 4
+            if self.cells.len() + self.packed.len().div_ceil(4) > self.threshold
                 || self.big_bytes + self.expanded.get() > self.byte_target
             {
                 self.collect(&mut next)?;
@@ -1696,6 +1689,20 @@ mod tests {
             assert_eq!(m.selector(1, 0), None);
             assert_eq!(m.selectors.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_completed_observation_is_available_after_a_long_reduction() {
+        let p = Program::default();
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        m.fuel = 16_000_000_000;
+        assert!(m.run(NUM | 42, &mut Args::new(), true).is_none());
+        assert!(matches!(
+            m.run(NUM | 42, &mut Args::new(), false),
+            Some(Scalar::Number(42))
+        ));
     }
 
     #[test]

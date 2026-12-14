@@ -209,7 +209,7 @@ impl Machine<'_> {
                 Cell::Proj(_, x) | Cell::Family(_, x) | Cell::Alias(x) => link(old, &mut live, x),
                 Cell::Data(_, span) => {
                     let xs = span.slice(&self.packed);
-                    span.start = packed.len() as u32;
+                    span.start = u32::try_from(packed.len()).ok()?;
                     for mut t in xs.iter().copied() {
                         link(old, &mut live, &mut t);
                         packed.push(t);
@@ -236,39 +236,18 @@ impl Machine<'_> {
             live[i] = node;
             i += 1
         }
-        // Charge the packed pool to the same budget as ordinary cells.
+        // The live set determines when to collect again, not whether the
+        // computation is allowed to complete. Bound the extra allocation
+        // between copies of large heaps, rather than dropping the result.
         let used = live.len() + packed.len().div_ceil(4);
-        if used > 8_000_000 || bytes > 384 << 20 {
-            if std::env::var_os("LECK_MACHINE_PROFILE").is_some() {
-                let mut freq = Map::default();
-                for c in &live {
-                    let k = match *c {
-                        Cell::Data(n, _) => {
-                            format!("ctor:{}", self.p.names.display(n))
-                        }
-                        Cell::Thunk(e, _) => format!("thunk:{e}"),
-                        Cell::Slot(..) => "slot".to_string(),
-                        Cell::Alias(_) => "alias".to_string(),
-                        _ => "other".to_string(),
-                    };
-                    *freq.entry(k).or_insert(0usize) += 1;
-                }
-                let mut counts: Vec<_> = freq.into_iter().collect();
-                counts.sort_by_key(|x| std::cmp::Reverse(x.1));
-                eprintln!("live {} {:?}", live.len(), &counts[..counts.len().min(20)]);
-            }
-            return None;
-        }
-        self.threshold = (used * 2).max(1 << 20);
+        self.threshold = (used + used.min(8 << 20)).max(1 << 20);
         self.cells = live;
         self.packed = packed;
         self.wide = big;
         self.big_bytes = bytes;
         self.expanded.set(0);
-        // A large live graph is expensive to evacuate. Leave room for
-        // short-lived bitwise intermediates without raising the live limit.
         let headroom = if self.cells.len() > 1 << 20 { 192 } else { 80 };
-        self.byte_target = (bytes * 2).max(bytes + (headroom << 20));
+        self.byte_target = bytes + bytes.clamp(headroom << 20, 384 << 20);
         self.gc_count += 1;
         Some(())
     }
