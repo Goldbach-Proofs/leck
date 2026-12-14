@@ -97,6 +97,10 @@ enum Need {
     KLeft,
     KRight(T),
     FieldLeft(T),
+    Length(T, u32),
+    GetFin,
+    GetVal,
+    Index(u32),
 }
 struct Frame {
     need: Need,
@@ -146,6 +150,9 @@ struct Machine<'a> {
     // Larger heaps revert to generation-local sharing.
     captured: Map<(E, T), T>,
     symbol: Name,
+    lengths: Map<T, u32>,
+    operations: Map<E, Option<Op>>,
+    found: Option<Op>,
 }
 
 fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
@@ -162,16 +169,24 @@ fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
 }
 impl<'a> Machine<'a> {
     fn new(c: &'a Check<'_>) -> Self {
+        Self::empty(c.p, &c.prim, c.limit, c.naturals)
+    }
+    fn empty(
+        p: &'a Program,
+        prim: &'a primitive::Primitives,
+        limit: u32,
+        naturals: &'a Naturals,
+    ) -> Self {
         Self {
-            p: c.p,
-            prim: &c.prim,
-            limit: c.limit,
+            p,
+            prim,
+            limit,
             cells: vec![Cell::Empty],
             intern: Map::default(),
             wide: Vec::new(),
             origins: Map::default(),
             saved: Vec::new(),
-            naturals: c.naturals,
+            naturals,
             big_bytes: 0,
             byte_target: 80 << 20,
             threshold: 1 << 20,
@@ -191,6 +206,9 @@ impl<'a> Machine<'a> {
             weak: Map::default(),
             captured: Map::default(),
             symbol: 0,
+            lengths: Map::default(),
+            operations: Map::default(),
+            found: None,
         }
     }
 
@@ -247,7 +265,9 @@ impl<'a> Machine<'a> {
                 todo.push((x, ALL));
                 todo.push((y, ALL))
             }
-            if let Need::Right(_, t) | Need::KRight(t) | Need::FieldLeft(t) = f.need {
+            if let Need::Right(_, t) | Need::KRight(t) | Need::Length(t, _) | Need::FieldLeft(t) =
+                f.need
+            {
                 todo.push((t, ALL))
             }
         }
@@ -311,6 +331,7 @@ impl<'a> Machine<'a> {
     #[cold]
     fn collect(&mut self, control: &mut Control) -> Option<()> {
         self.weak.clear();
+        self.lengths.clear();
         if self.big_bytes > 1 << 20 || self.threshold > 1 << 20 {
             self.captured.clear();
         }
@@ -337,6 +358,7 @@ impl<'a> Machine<'a> {
             }
             if let Need::Right(_, ref mut t)
             | Need::KRight(ref mut t)
+            | Need::Length(ref mut t, _)
             | Need::FieldLeft(ref mut t) = f.need
             {
                 forward(old, &mut live, t)
@@ -1105,10 +1127,37 @@ impl<'a> Machine<'a> {
         self.worth_sharing.insert(key.0, ());
         Some(id)
     }
+    // A closed application of a typeclass projection often forwards its two
+    // arguments to a kernel primitive. Reduce that same term on two fresh,
+    // opaque, distinct slots. Only cache a primitive reached on exactly the
+    // original arguments with no pending computation.
+    #[cold]
+    fn resolve_binary(&mut self, f: E) -> Option<Op> {
+        if self.operations.len() >= 512 {
+            return None;
+        }
+        let mut test = Self::empty(self.p, self.prim, self.limit, self.naturals);
+        test.cells.extend([Cell::Empty, Cell::Empty]);
+        test.args.extend([2, 1]);
+        test.drive::<true>(RAW | f, &mut Args::new(), false);
+        self.operations.insert(f, test.found);
+        test.found
+    }
     fn run(&mut self, start: T, path: &mut Args, probe: bool) -> Option<Scalar> {
+        self.drive::<false>(start, path, probe)
+    }
+    fn drive<const SYMBOLIC: bool>(
+        &mut self,
+        start: T,
+        path: &mut Args,
+        probe: bool,
+    ) -> Option<Scalar> {
         let mut next = Atom(start);
         'run: loop {
             self.fuel += 1;
+            if SYMBOLIC && (self.fuel > 128 || self.cells.len() > 1024 || self.big_bytes > 0) {
+                return None;
+            }
             self.last = next;
             if (probe && self.fuel > 120_000_000)
                 || self.fuel > 16_000_000_000
@@ -1128,6 +1177,25 @@ impl<'a> Machine<'a> {
                         BVAR => Atom(self.slot(env, b)?),
                         CONST => Atom(SYM | a),
                         APP => {
+                            if !SYMBOLIC && self.args.len() == self.base {
+                                let left = self.p.expr(a);
+                                if left.tag() == APP
+                                    && self.p.uses[left.a() as usize] == 0
+                                    && self.p.expr(left.a()).tag() == APP
+                                {
+                                    let op = match self.operations.get(&left.a()) {
+                                        Some(v) => *v,
+                                        None => self.resolve_binary(left.a()),
+                                    };
+                                    if let Some(op) = op {
+                                        let right = self.suspend(b, env)?;
+                                        self.args.push(right);
+                                        self.need(Need::Left(op));
+                                        next = Code(left.b(), env);
+                                        continue;
+                                    }
+                                }
+                            }
                             let arg = self.suspend(b, env)?;
                             self.args.push(arg);
                             Code(a, env)
@@ -1148,7 +1216,7 @@ impl<'a> Machine<'a> {
                             let v = self.suspend(self.p.lets[a as usize].1, env)?;
                             Code(b, self.alloc(Cell::Slot(v, env)))
                         }
-                        STR => Atom(self.string(b)?),
+                        STR if !SYMBOLIC => Atom(self.string(b)?),
                         NAT if a == 0 => Atom(self.num(b as u64)),
                         NAT => Atom(if let Some(k) = self.p.big[b as usize].to_u64() {
                             self.num(k)
@@ -1172,14 +1240,41 @@ impl<'a> Machine<'a> {
                     }
                     let d = self.p.decls[id as usize];
                     let arity = self.args.len().checked_sub(self.base)?;
-                    if n == self.prim.zero {
+                    if !SYMBOLIC && n == self.prim.length && arity == 2 {
+                        self.args.pop()?;
+                        let l = self.args.pop()?;
+                        self.need(Need::Length(0, 0));
+                        next = Atom(l);
+                        continue;
+                    } else if !SYMBOLIC && n == self.prim.get && arity >= 3 {
+                        self.args.pop()?;
+                        let l = self.args.pop()?;
+                        let i = self.args.pop()?;
+                        self.args.push(l);
+                        self.need(Need::GetFin);
+                        next = Atom(i);
+                        continue;
+                    } else if n == self.prim.zero {
                         NUM
                     } else if n == self.prim.succ && arity == 1 {
+                        if SYMBOLIC {
+                            return None;
+                        }
                         let arg = self.args.pop()?;
                         self.need(Need::Succ);
                         next = Atom(arg);
                         continue;
                     } else if arity == 2 && self.prim.ops.contains_key(&n) {
+                        if SYMBOLIC {
+                            if self.args == [2, 1]
+                                && self.base == 0
+                                && self.frames.is_empty()
+                                && self.update == 0
+                            {
+                                self.found = Some(self.prim.ops[&n])
+                            }
+                            return None;
+                        }
                         let left = self.args.pop()?;
                         self.need(Need::Left(self.prim.ops[&n]));
                         next = Atom(left);
@@ -1187,7 +1282,7 @@ impl<'a> Machine<'a> {
                     } else {
                         match d.kind {
                             Kind::Def { rhs, .. } => {
-                                if arity == 2 && d.params == 0 {
+                                if !SYMBOLIC && arity == 2 && d.params == 0 {
                                     let x = self.args[self.base + 1];
                                     let y = self.args[self.base];
                                     if (x & KIND == 0 || x & KIND == NUM) && y & KIND == 0 && y != 0
@@ -1251,6 +1346,7 @@ impl<'a> Machine<'a> {
                                     self.alloc(Cell::Data(n, env))
                                 }
                             }
+                            _ if SYMBOLIC => return None,
                             Kind::Rec(i) => {
                                 let rec = &self.p.recs[i as usize];
                                 let index = rec.major();
@@ -1424,6 +1520,57 @@ impl<'a> Machine<'a> {
                         next = Atom(self.project(value, i)?);
                         continue 'run;
                     }
+                    Need::Length(first, n) => {
+                        let (h, x) = self.fields(value)?;
+                        let mut total = n;
+                        if h == self.prim.list_cons {
+                            if let Some(&m) = self.lengths.get(&value) {
+                                total = n.checked_add(m)?
+                            } else {
+                                self.need(Need::Length(
+                                    if n == 0 { value } else { first },
+                                    n.checked_add(1)?,
+                                ));
+                                next = Atom(self.slot(x, 0)?);
+                                continue 'run;
+                            }
+                        } else if h != self.prim.list_nil {
+                            return None;
+                        }
+                        if n != 0 && self.lengths.len() < 131072 {
+                            self.lengths.insert(first, total);
+                        }
+                        value = self.num(u64::from(total))
+                    }
+                    Need::GetFin => {
+                        let (h, x) = self.fields(value)?;
+                        if h != self.prim.fin_mk {
+                            return None;
+                        }
+                        self.need(Need::GetVal);
+                        next = Atom(self.slot(x, 1)?);
+                        continue 'run;
+                    }
+                    Need::GetVal => {
+                        let i = self.small(value)?;
+                        let l = self.args.pop()?;
+                        self.need(Need::Index(i.try_into().ok()?));
+                        next = Atom(l);
+                        continue 'run;
+                    }
+                    Need::Index(i) => {
+                        let (h, x) = self.fields(value)?;
+                        if h != self.prim.list_cons {
+                            return None;
+                        }
+                        if i == 0 {
+                            next = Atom(self.slot(x, 1)?)
+                        } else {
+                            self.need(Need::Index(i - 1));
+                            next = Atom(self.slot(x, 0)?);
+                        }
+                        continue 'run;
+                    }
                     Need::Succ => value = self.op(Op::Add, value, NUM | 1)?,
                     Need::Rec(r) => {
                         next = self.iota(r, value)?;
@@ -1531,6 +1678,109 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primitive_lookup_requires_the_qualified_name_and_definition() {
+        let src = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"sub"}}
+{"in":2,"str":{"pre":0,"str":"List"}}
+{"in":3,"str":{"pre":2,"str":"length"}}
+{"in":4,"str":{"pre":2,"str":"get"}}
+{"ie":0,"sort":0}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":0}}
+"#;
+        let p = Program::decode(&src[..], src.len() as u64).unwrap();
+        p.check(1).unwrap();
+        let prim = primitive::Primitives::new(&p);
+        assert!(prim.ops.is_empty());
+        assert_eq!(prim.get, NONE);
+        assert_eq!(prim.length, NONE);
+    }
+
+    // Mock only the dispatch table. These tests isolate machine operations
+    // from the independent prelude identity checks above.
+    fn two_symbols() -> Program {
+        let mut p = Program::default();
+        p.by_name.extend([NONE, 0, 1]);
+        for name in [1, 2] {
+            p.decls.push(Decl {
+                name,
+                params: 0,
+                ty: 0,
+                kind: Kind::Axiom,
+                group: 0,
+            });
+        }
+        p
+    }
+
+    #[test]
+    fn symbolic_call_must_preserve_both_arguments_in_order() {
+        // Three wrappers around subtraction: f x y, f y x, and f x x.
+        for (left, right, identity, result) in [(1, 0, true, 5), (0, 1, false, 0), (1, 1, false, 0)]
+        {
+            let mut p = two_symbols();
+            p.exprs.extend([
+                Expr::new(CONST, 1, 0),
+                Expr::new(BVAR, 0, left),
+                Expr::new(BVAR, 0, right),
+                Expr::new(APP, 0, 1),
+                Expr::new(APP, 3, 2),
+                Expr::new(LAM, 0, 4),
+                Expr::new(LAM, 0, 5),
+            ]);
+            let uses = (1 << left) | (1 << right);
+            p.uses
+                .extend([0, 1 << left, 1 << right, 1 << left, uses, uses >> 1, 0]);
+            let naturals = Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.prim.ops.insert(1, Op::Sub);
+            c.limit = 2;
+            let mut m = Machine::new(&c);
+            assert_eq!(matches!(m.resolve_binary(6), Some(Op::Sub)), identity);
+            m.args.extend([NUM | 2, NUM | 7]);
+            assert!(m.run(RAW | 6, &mut Args::new(), false) == Some(Scalar::Number(result)));
+        }
+    }
+
+    #[test]
+    fn list_observations_follow_the_spine_and_stop_on_unknown_data() {
+        let p = two_symbols();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.length = 1;
+        c.prim.get = 2;
+        c.prim.list_nil = 3;
+        c.prim.list_cons = 4;
+        c.prim.fin_mk = 5;
+        for (op, index, want) in [
+            (1, 0, Some(3)),
+            (2, 0, Some(7)),
+            (2, 2, Some(9)),
+            (2, 3, None),
+            (2, 4, None),
+        ] {
+            let mut m = Machine::new(&c);
+            let mut xs = m.alloc(Cell::Data(3, 0));
+            for n in [9, 8, 7] {
+                let item = m.alloc(Cell::Slot(NUM | n, 0));
+                let fields = m.alloc(Cell::Slot(xs, item));
+                xs = m.alloc(Cell::Data(4, fields));
+            }
+            if op == 2 {
+                let val = m.alloc(Cell::Slot(NUM | index, 0));
+                let fields = m.alloc(Cell::Slot(0, val));
+                let fin = m.alloc(Cell::Data(if index == 4 { 6 } else { 5 }, fields));
+                m.args.push(fin);
+            }
+            m.args.extend([xs, 0]);
+            assert!(m.run(SYM | op, &mut Args::new(), false) == want.map(Scalar::Number));
+        }
+    }
+
     #[test]
     fn oversized_counts_are_checked_in_both_evaluators() {
         let p = Program::default();

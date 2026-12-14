@@ -24,6 +24,12 @@ use Op::*;
 #[derive(Clone)]
 pub(super) struct Primitives {
     pub(super) nat: Name,
+    pub(super) length: Name,
+    pub(super) get: Name,
+    pub(super) list_nil: Name,
+    pub(super) list_cons: Name,
+    pub(super) fin_mk: Name,
+
     pub(super) string: Name,
     pub(super) zero: Name,
     pub(super) succ: Name,
@@ -52,7 +58,11 @@ impl Primitives {
             ("shiftRight", Shr),
         ]
         .into_iter()
-        .filter_map(|(s, op)| p.names.get(n("Nat"), s).map(|k| (k, op)))
+        .filter_map(|(s, op)| {
+            // An absent namespace must never fall back to the root scope.
+            let nat = p.names.lookup("Nat")?;
+            p.names.get(nat, s).map(|k| (k, op))
+        })
         .collect();
         let refl = n("Eq.refl");
         let eq = n("Eq");
@@ -79,7 +89,15 @@ impl Primitives {
             let head = p.expr(t);
             (head.tag() == CONST && head.a() == eq).then_some(refl)
         };
+        // Optional library shortcuts. A missing or changed declaration (including
+        // any of its dependencies) always uses ordinary reduction instead.
+        let [length, get] = crate::prelude::list_operations(p);
         Self {
+            list_nil: n("List.nil"),
+            list_cons: n("List.cons"),
+            fin_mk: n("Fin.mk"),
+            length,
+            get,
             refl: identity().unwrap_or(0),
             nat: n("Nat"),
             zero: n("Nat.zero"),

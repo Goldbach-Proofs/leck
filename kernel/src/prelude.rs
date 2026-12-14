@@ -376,6 +376,31 @@ fn fingerprint(p: &Program, known: &mut Map<Name, (Hash, Set<Name>)>, root: Name
     }
     Ok(format!("{:x}", h.finalize()))
 }
+
+pub(crate) fn list_operations(p: &Program) -> [Name; 2] {
+    let mut known = Map::default();
+    [
+        (
+            "List.length",
+            "1f736fc37bd741be6b44043940b2dd9c6e8eadda542ded92e01b9352e00d536b",
+        ),
+        (
+            "List.get",
+            "9d4259d804721c457a969f4c57b988c88e8a46e34bf85f9d4ffec6dc7b49539d",
+        ),
+    ]
+    .map(|(s, h)| {
+        if let Some(n) = p.names.lookup(s)
+            && p.get(n).is_some()
+            && fingerprint(p, &mut known, n).is_ok_and(|d| d == h)
+        {
+            n
+        } else {
+            NONE
+        }
+    })
+}
+
 pub(crate) fn validate(p: &Program, trusted: u32) -> R<()> {
     // Reserved names must have the matching kernel declaration kind even
     // when nothing uses the primitive. The type is checked in quotient.rs.
@@ -422,4 +447,7 @@ fn audit_pins() {
         versions &= compatible(key, expected, &digest);
     }
     assert_ne!(versions, 0);
+    let [length, get] = list_operations(&p);
+    assert_eq!(Some(length), p.names.lookup("List.length"));
+    assert_eq!(Some(get), p.names.lookup("List.get"));
 }
