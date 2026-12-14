@@ -85,7 +85,7 @@ impl Check<'_> {
                         let q = self.whnf(xs[pos])?;
                         if let Const(name, _) = self.node(self.head(q))
                             && matches!(self.decl(name)?.kind, Kind::Quot(1))
-                            && let Some(&a) = self.slice(q).last()
+                            && let [_, _, a] = *self.slice(q)
                         {
                             let f = self.app(xs[3], a);
                             let r = self.apps(f, &xs[pos + 1..]);

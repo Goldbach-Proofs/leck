@@ -364,3 +364,246 @@ impl Check<'_> {
         Ok(self.app(succ, pred))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bool_and_nat_program() -> Program {
+        let src = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"Nat"}}
+{"in":2,"str":{"pre":1,"str":"zero"}}
+{"in":3,"str":{"pre":1,"str":"succ"}}
+{"in":4,"str":{"pre":1,"str":"add"}}
+{"in":5,"str":{"pre":1,"str":"pow"}}
+{"in":6,"str":{"pre":0,"str":"Bool"}}
+{"in":7,"str":{"pre":6,"str":"false"}}
+{"in":8,"str":{"pre":6,"str":"true"}}
+{"in":9,"str":{"pre":0,"str":"Char"}}
+{"in":10,"str":{"pre":9,"str":"ofNat"}}
+{"in":11,"str":{"pre":0,"str":"List"}}
+{"in":12,"str":{"pre":11,"str":"nil"}}
+{"in":13,"str":{"pre":11,"str":"cons"}}
+{"in":14,"str":{"pre":0,"str":"String"}}
+{"in":15,"str":{"pre":14,"str":"ofList"}}
+{"in":16,"str":{"pre":0,"str":"opaqueNat"}}
+{"ie":0,"sort":0}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":5,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":6,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":7,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":8,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":9,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":10,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":11,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":12,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":13,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":14,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":15,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":16,"type":0}}
+"#;
+        let mut p = Program::decode(&src[..], src.len() as u64).unwrap();
+        // Mark Bool.false and Bool.true as constructors so boolean() accepts them.
+        for (i, name) in [7u32, 8u32].into_iter().enumerate() {
+            let idx = p.by_name[name as usize] as usize;
+            let cid = p.ctors.len() as u32;
+            p.ctors.push(Ctor {
+                induct: 6,
+                idx: i as u32,
+                params: 0,
+                fields: 0,
+            });
+            p.decls[idx].kind = Kind::Ctor(cid);
+        }
+        p
+    }
+
+    #[test]
+    fn all_binary_ops_agree_across_word_boundaries_and_evaluators() {
+        let p = bool_and_nat_program();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+
+        // Include zero, one, 32-bit/33-bit/63-bit/64-bit/65-bit/128-bit boundaries
+        // and lean-0017's 2^65 % (2^33 + 1) == 2^32 + 1.
+        let vals: Vec<BigUint> = vec![
+            BigUint::ZERO,
+            BigUint::ONE,
+            BigUint::from(2u32),
+            BigUint::from((1u64 << 31) - 1),
+            BigUint::from(1u64 << 32),
+            BigUint::from((1u64 << 32) + 1),
+            BigUint::from((1u64 << 33) + 1),
+            BigUint::from(1u64 << 63),
+            BigUint::from(u64::MAX),
+            BigUint::ONE << 64usize,
+            (BigUint::ONE << 64usize) + 1u32,
+            BigUint::ONE << 65usize,
+            (BigUint::ONE << 128usize) - 1u32,
+            BigUint::ONE << 128usize,
+        ];
+
+        // Explicit lean-0017 regression: 2^65 % (2^33 + 1) = 2^32 + 1.
+        let a65 = c.intern_big(BigUint::ONE << 65usize).unwrap();
+        let d33 = c.intern_big(BigUint::from((1u64 << 33) + 1)).unwrap();
+        let rem = c.binary(Mod, a65, d33).unwrap();
+        assert_eq!(c.as_big(rem), BigUint::from((1u64 << 32) + 1));
+
+        let ops = [
+            Add, Sub, Mul, Div, Mod, Gcd, Beq, Ble, And, Or, Xor, Shl, Shr, Pow,
+        ];
+        for x in &vals {
+            for y in &vals {
+                let vx = c.intern_big(x.clone()).unwrap();
+                let vy = c.intern_big(y.clone()).unwrap();
+                for &op in &ops {
+                    if matches!(op, Pow | Shl) && *y > BigUint::from(65u32) {
+                        continue;
+                    }
+                    let got_v = c.binary(op, vx, vy).unwrap();
+                    let mut m = compute::Machine::new(&c);
+                    let mx = m.bigint(x.clone()).unwrap();
+                    let my = m.bigint(y.clone()).unwrap();
+                    let got_m = m.op(op, mx, my).unwrap();
+                    match op {
+                        Beq | Ble => {
+                            let expected = if matches!(op, Beq) { x == y } else { x <= y };
+                            let want_name = if expected { c.prim.yes } else { c.prim.no };
+                            assert_eq!(c.node(got_v), Const(want_name, 0), "{op:?} {x} {y}");
+                            assert_eq!(got_m, compute::SYM | want_name, "{op:?} {x} {y}");
+                        }
+                        _ => {
+                            let bn = c.as_big(got_v);
+                            let mn = m.large(got_m).unwrap();
+                            assert_eq!(bn, mn, "general vs machine mismatch for {op:?}({x}, {y})");
+                            match op {
+                                Div => {
+                                    if y.is_zero() {
+                                        assert!(bn.is_zero());
+                                    } else {
+                                        let rv = c.binary(Mod, vx, vy).unwrap();
+                                        let r = c.as_big(rv);
+                                        assert!(r < *y);
+                                        assert_eq!(&bn * y + r, *x);
+                                    }
+                                }
+                                Mod if y.is_zero() => assert_eq!(bn, *x),
+                                Gcd => {
+                                    if y.is_zero() {
+                                        assert_eq!(bn, *x);
+                                    } else if x.is_zero() {
+                                        assert_eq!(bn, *y);
+                                    } else {
+                                        assert!((x % &bn).is_zero() && (y % &bn).is_zero());
+                                        let rev_v = c.binary(Gcd, vy, vx).unwrap();
+                                        let rev = c.as_big(rev_v);
+                                        assert_eq!(bn, rev);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduce_nat_handles_succ_overflow_partial_apps_and_non_literals() {
+        let p = bool_and_nat_program();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+
+        // Nat.succ Nat.zero -> 1; Nat.succ u64::MAX -> Big(2^64).
+        let succ = c.v(Const(c.prim.succ, 0));
+        let zero = c.v(Const(c.prim.zero, 0));
+        let one = c.app(succ, zero);
+        assert_eq!(c.reduce_nat(one).unwrap(), Some(c.v(Small(1))));
+
+        let max_u64 = c.v(Small(u64::MAX));
+        let wrap = c.app(succ, max_u64);
+        let next = c.reduce_nat(wrap).unwrap().unwrap();
+        assert_eq!(c.as_big(next), BigUint::ONE << 64usize);
+
+        // Partial application of Nat.add stays stuck.
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let three = c.v(Small(3));
+        let partial = c.app(add, three);
+        assert_eq!(c.reduce_nat(partial).unwrap(), None);
+
+        // Non-literal operand in Nat.pow stays stuck (lean-0022).
+        let pow = c.v(Const(p.names.lookup("Nat.pow").unwrap(), 0));
+        let sym = c.v(Const(p.names.lookup("opaqueNat").unwrap(), 0));
+        let two = c.v(Small(2));
+        let stuck_pow = c.apps(pow, &[sym, two]);
+        assert_eq!(c.reduce_nat(stuck_pow).unwrap(), None);
+
+        // validate_nat rejects a non-inductive Nat.
+        let err = c.validate_nat().unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+        assert!(
+            err.to_string()
+                .contains("literal requires the natural numbers")
+        );
+
+        // intern_big rejects numerals above MAX_BITS (lean-0015).
+        let too_big = BigUint::ONE << (arithmetic::MAX_BITS as usize);
+        let err = c.intern_big(too_big).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+        assert!(err.to_string().contains("numeral size limit"));
+    }
+
+    #[test]
+    fn expand_literal_handles_zero_small_big_and_utf8_strings() {
+        let mut p = bool_and_nat_program();
+        p.strings.push("".into());
+        p.strings.push("π🌱".into());
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+
+        // 0 -> Nat.zero; 5 -> Nat.succ 4; 2^64 -> Nat.succ u64::MAX.
+        let z = c.v(Small(0));
+        let want_z = c.v(Const(c.prim.zero, 0));
+        assert_eq!(c.expand_literal(z).unwrap(), want_z);
+        let five = c.v(Small(5));
+        let succ = c.v(Const(c.prim.succ, 0));
+        let four = c.v(Small(4));
+        let want_five = c.app(succ, four);
+        assert_eq!(c.expand_literal(five).unwrap(), want_five);
+        let two64 = c.intern_big(BigUint::ONE << 64usize).unwrap();
+        let max_u64 = c.v(Small(u64::MAX));
+        let want_two64 = c.app(succ, max_u64);
+        assert_eq!(c.expand_literal(two64).unwrap(), want_two64);
+
+        // Empty and multi-byte UTF-8 string expansion into String.ofList [Char.ofNat ...].
+        let s_empty = c.v(Str(0));
+        let expanded_empty = c.expand_literal(s_empty).unwrap();
+        let of_list = c.v(Const(p.names.lookup("String.ofList").unwrap(), 0));
+        assert_eq!(c.head(expanded_empty), of_list);
+
+        let s_utf8 = c.v(Str(1));
+        let expanded_utf8 = c.expand_literal(s_utf8).unwrap();
+        assert_eq!(c.head(expanded_utf8), of_list);
+        assert_ne!(expanded_empty, expanded_utf8);
+        // Inspect the two Unicode scalar values: 'π' = 960, '🌱' = 127793.
+        let list = c.slice(expanded_utf8)[0];
+        let cons = p.names.lookup("List.cons").unwrap();
+        assert!(matches!(c.node(c.head(list)), Const(k, _) if k == cons));
+        let first_char = c.slice(list)[1];
+        let first_val = c.slice(first_char)[0];
+        let want_pi = c.v(Small('π' as u64));
+        assert_eq!(first_val, want_pi);
+        let tail = c.slice(list)[2];
+        let second_char = c.slice(tail)[1];
+        let second_val = c.slice(second_char)[0];
+        let want_seedling = c.v(Small('🌱' as u64));
+        assert_eq!(second_val, want_seedling);
+    }
+}

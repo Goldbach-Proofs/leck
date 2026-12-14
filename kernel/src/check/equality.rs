@@ -511,3 +511,75 @@ impl Check<'_> {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_syntax_and_function_eta_cover_all_term_forms() {
+        let mut p = Program::default();
+        p.strings
+            .extend(["alpha".into(), "alpha".into(), "beta".into()]);
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+
+        // Sort level equivalence under same_syntax.
+        let u = c.h.levels.param(1);
+        let v = c.h.levels.param(2);
+        let uv = c.h.levels.max(u, v);
+        let vu = c.h.levels.max(v, u);
+        let su = c.h.levels.succ(u);
+        let s1 = c.v(Sort(uv));
+        let s2 = c.v(Sort(vu));
+        let s3 = c.v(Sort(su));
+        assert!(c.same_syntax(s1, s2).unwrap());
+        assert!(!c.same_syntax(s1, s3).unwrap());
+
+        // Strings, Bigs, Lets, Projs.
+        let st0 = c.v(Str(0));
+        let st1 = c.v(Str(1));
+        let st2 = c.v(Str(2));
+        assert!(c.same_syntax(st0, st1).unwrap());
+        assert!(!c.same_syntax(st0, st2).unwrap());
+
+        let b1 = c.intern_big(BigUint::ONE << 80usize).unwrap();
+        let b2 = c.intern_big(BigUint::ONE << 80usize).unwrap();
+        let b3 = c.intern_big((BigUint::ONE << 80usize) + 1u32).unwrap();
+        assert!(c.same_syntax(b1, b2).unwrap());
+        assert!(!c.same_syntax(b1, b3).unwrap());
+
+        let prop = c.v(Sort(0));
+        let ty = c.v(Sort(1));
+        let let1 = c.v(Let(ty, prop, prop));
+        let let2 = c.v(Let(ty, prop, ty));
+        assert!(c.same_syntax(let1, let1).unwrap());
+        assert!(!c.same_syntax(let1, let2).unwrap());
+
+        let proj1 = c.v(Proj(1, 0, b1));
+        let proj2 = c.v(Proj(1, 0, b2));
+        let proj3 = c.v(Proj(1, 1, b1));
+        assert!(c.same_syntax(proj1, proj2).unwrap());
+        assert!(!c.same_syntax(proj1, proj3).unwrap());
+
+        // Alpha-equivalent Lambdas and domain mismatch via eq_binders.
+        let x1 = c.local(ty);
+        let x2 = c.local(ty);
+        let y = c.local(prop);
+        let id1 = c.abstract_lam(x1, x1);
+        let id2 = c.abstract_lam(x2, x2);
+        let id_prop = c.abstract_lam(y, y);
+        assert!(c.same_syntax(id1, id2).unwrap());
+        assert!(!c.same_syntax(id1, id_prop).unwrap());
+        assert!(c.eq(id1, id2).unwrap());
+        assert!(!c.eq(id1, id_prop).unwrap());
+
+        // Function eta: `fun (x : Type) => f x` == `f` for `f : Type -> Type`.
+        let fn_ty = c.abstract_pi(x1, ty);
+        let f = c.local(fn_ty);
+        let fx = c.app(f, x1);
+        let eta_f = c.abstract_lam(x1, fx);
+        assert!(c.eq(eta_f, f).unwrap());
+        assert!(c.eq(f, eta_f).unwrap());
+    }
+}

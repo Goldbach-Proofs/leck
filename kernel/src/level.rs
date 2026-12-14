@@ -496,4 +496,50 @@ mod tests {
         let m = l.max(a, sb);
         assert_eq!(m, l.imax(a, sb));
     }
+
+    #[test]
+    fn imax_offsets_same_args_and_depth_bounds() {
+        let mut l = Levels::new();
+        let a = l.param(1);
+        let b = l.param(2);
+
+        // lean-0018: succ offset around imax must never be dropped.
+        let im = l.imax(a, b);
+        let im_plus_1 = l.succ(im);
+        assert!(!l.eq(im, im_plus_1).unwrap());
+        assert!(l.leq(im, im_plus_1).unwrap());
+        assert!(!l.leq(im_plus_1, im).unwrap());
+        let im0 = l.imax(a, 0);
+        assert_eq!(im0, 0);
+        assert_eq!(l.succ(im0), 1);
+
+        // eq with zero and nonzero mismatch.
+        assert!(!l.eq(0, 1).unwrap());
+        assert!(!l.eq(a, 1).unwrap());
+        assert!(!l.eq(a, 0).unwrap());
+
+        // same_args checks length and semantic equivalence of level lists.
+        let ab = l.max(a, b);
+        let ba = l.max(b, a);
+        let im_ab = l.imax(ab, b);
+        let x1 = l.lists.intern(&[ab, im]);
+        let x2 = l.lists.intern(&[ba, im_ab]);
+        let y = l.lists.intern(&[a]);
+        let z = l.lists.intern(&[ab, im_plus_1]);
+        assert!(l.same_args(x1, x2).unwrap());
+        assert!(!l.same_args(x1, y).unwrap());
+        assert!(!l.same_args(x1, z).unwrap());
+
+        // Depth > 8192 reports Unsupported instead of overflowing.
+        let mut deep = a;
+        for _ in 0..8200 {
+            deep = l.succ(deep);
+        }
+        let err = l.leq(deep, b).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Unsupported);
+        assert!(
+            err.to_string().contains("universe comparison depth"),
+            "{err}"
+        );
+    }
 }

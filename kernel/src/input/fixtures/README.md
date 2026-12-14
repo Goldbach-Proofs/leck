@@ -67,3 +67,111 @@ axiom orig : Mark obj
 theorem same : Mark ⟨obj.a, obj.b⟩ := orig
 axiom swap : Mark ⟨obj.b, obj.a⟩
 ```
+
+## Quotients, K-elimination, Mutual Inductives and Projections
+
+- `quotient.ndjson` uses `leanexport Quotient -- liftReduces liftStuck indTarget indStuck`. It exercises all four `Quot` declarations, `Quot.lift` and `Quot.ind` reduction on `Quot.mk`, and stuckness on an abstract quotient value. The tests mutate the `Eq` dependency, universe counts, kinds, and types individually.
+
+```lean
+import Init.Prelude
+set_option autoImplicit false
+set_option genSizeOf false
+set_option genSizeOfSpec false
+set_option genInjectivity false
+axiom Key : Type
+axiom edge : Key → Key → Prop
+axiom k : Key
+axiom result : Key
+axiom Property : Key → Prop
+axiom got : Property result
+axiom q : Quot edge
+noncomputable def readBack (x : Quot edge) : Key :=
+  Quot.lift (fun _ => result) (fun _ _ _ => rfl) x
+theorem liftReduces : Property (readBack (Quot.mk edge k)) := got
+axiom liftStuck : Property (readBack q)
+inductive BoxQ (p : Prop) : Prop where
+  | mk (h : p)
+axiom Hold : Prop
+axiom hold : Hold
+noncomputable def viaInd (x : Quot edge) : Key :=
+  BoxQ.rec (motive := fun _ => Key) (fun _ => result)
+    (Quot.ind (β := fun _ => BoxQ Hold) (fun _ => BoxQ.mk hold) x)
+axiom indTarget : Property (viaInd (Quot.mk edge k))
+axiom indStuck : Property (viaInd q)
+```
+
+- `k-elim.ndjson` uses `leanexport KElim -- kSame kDiff`. `chain` nests 20 doublings of `Eq.trans` (`2^20` steps if forced). K-elimination checks endpoint convertibility before forcing the proof argument, so `kSame` succeeds immediately while `kDiff` (`Eq a b`) must be rejected.
+
+```lean
+prelude
+set_option autoImplicit false
+set_option genSizeOf false
+set_option genSizeOfSpec false
+set_option genInjectivity false
+universe u
+inductive Eq {α : Sort u} (a : α) : α → Prop where
+  | refl : Eq a a
+axiom Item : Type
+axiom a : Item
+axiom b : Item
+axiom Tag : Item → Prop
+axiom tagA : Tag a
+axiom same : Eq a a
+axiom diff : Eq a b
+noncomputable def trans {α : Sort u} {x y z : α} (h1 : Eq x y) (h2 : Eq y z) : Eq x z :=
+  Eq.rec (motive := fun w _ => Eq x w) h1 h2
+noncomputable def step (h : Eq a a) : Eq a a := trans h h
+noncomputable def chain : Eq a a :=
+  step (step (step (step (step (step (step (step (step (step
+    (step (step (step (step (step (step (step (step (step (step same)))))))))))))))))))
+theorem kSame : Tag (Eq.rec (motive := fun _ _ => Item) a chain) := tagA
+axiom kDiff : Tag (Eq.rec (motive := fun _ _ => Item) a diff)
+```
+
+- `mutual-ind.ndjson` uses `leanexport MutualInd -- sample`. The tests mutate universe parameters, sorts, positivity, constructor field counts/returns, recursor metadata, and iota rules.
+
+```lean
+prelude
+set_option autoImplicit false
+set_option genSizeOf false
+set_option genSizeOfSpec false
+set_option genInjectivity false
+universe u
+axiom Tag : Type u
+mutual
+  inductive Even (α : Type u) : Type u where
+    | zero : Even α
+    | succ : Odd α → Even α
+  inductive Odd (α : Type u) : Type u where
+    | succ : Even α → Odd α
+end
+noncomputable def sample : Even Tag := Even.succ (Odd.succ Even.zero)
+```
+
+- `projections.ndjson` uses `leanexport Projections -- projPair projHide useExists useIdx unitEta`. It covers valid projections (including an independent `Prop` field after a data field in `Hide`), unit-like eta (`UnitT`), indexed projections on saturated single-constructor families ([Lean 4.36 `infer_proj`](https://github.com/leanprover/lean4/blob/v4.36.0/src/kernel/type_checker.cpp#L231-L256)), and single-mutation rejections for multi-constructor inductives, wrong structure names, out-of-range fields, and data/dependent projections from `Prop`.
+
+```lean
+import Init.Prelude
+set_option autoImplicit false
+set_option genSizeOf false
+set_option genSizeOfSpec false
+set_option genInjectivity false
+inductive Tag : Type where
+  | tt
+  | ff
+inductive UnitT : Type where
+  | unit
+inductive Pair (α : Type) : Type where
+  | mk (fst : α) (snd : α)
+inductive ExistsP (α : Type) (P : α → Prop) : Prop where
+  | intro (w : α) (h : P w)
+inductive Hide (α : Type) (Q : Prop) : Prop where
+  | mk (a : α) (q : Q)
+inductive Idx : Tag → Type where
+  | mk (x : Tag) : Idx Tag.tt
+def projPair (p : Pair Tag) : Tag := p.1
+theorem projHide (Q : Prop) (h : Hide Tag Q) : Q := h.2
+theorem useExists (α : Type) (P : α → Prop) (h : ExistsP α P) : ExistsP α P := h
+def useIdx (_v : Idx Tag.tt) : Tag := Tag.tt
+theorem unitEta (x y : UnitT) : x = y := rfl
+```
