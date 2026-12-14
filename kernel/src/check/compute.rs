@@ -101,6 +101,7 @@ enum Need {
     GetFin,
     GetVal,
     Index(u32),
+    Branch(bool),
 }
 struct Frame {
     need: Need,
@@ -153,6 +154,10 @@ struct Machine<'a> {
     lengths: Map<T, u32>,
     operations: Map<E, Option<Op>>,
     found: Option<Op>,
+    // Results contain no cell IDs and survive collections. Both misses
+    // and hits are local to the current immutable declaration prefix.
+    selectors: Map<(Name, u32), Option<u32>>,
+    selecting: bool,
 }
 
 fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
@@ -209,6 +214,8 @@ impl<'a> Machine<'a> {
             lengths: Map::default(),
             operations: Map::default(),
             found: None,
+            selectors: Map::default(),
+            selecting: false,
         }
     }
 
@@ -610,6 +617,9 @@ impl<'a> Machine<'a> {
                 return Some(self.num(n));
             }
         }
+        if self.selecting {
+            return None;
+        }
         self.op_big(op, a, b)
     }
     #[cold]
@@ -907,7 +917,7 @@ impl<'a> Machine<'a> {
     fn project(&self, id: T, i: u32) -> Option<T> {
         let (k, env) = self.fields(id)?;
         let c = self.p.ctor(k)?;
-        self.slot(env, c.fields.checked_sub(i + 1)?)
+        self.slot(env, c.fields.checked_sub(i.checked_add(1)?)?)
     }
     fn iota(&mut self, r: u32, t: T) -> Option<Control> {
         let r = &self.p.recs[r as usize];
@@ -1143,6 +1153,65 @@ impl<'a> Machine<'a> {
         self.operations.insert(f, test.found);
         test.found
     }
+
+    // A finite lookup implemented as a dependent match on a natural number
+    // often reduces to just one projection. Specialize only at an *already
+    // known* index, using two fresh, distinct, opaque arguments. Neither
+    // argument is assumed to be a constructor. The projection must be the
+    // very last operation, with no further arguments or pending tests.
+    #[cold]
+    fn probe_selector(&self, n: Name, index: u32) -> Option<u32> {
+        let mut ty = self.p.expr(self.p.get(n)?.ty);
+        for _ in 0..2 {
+            if ty.tag() != PI {
+                return None;
+            }
+            ty = self.p.expr(ty.b());
+        }
+        if ty.tag() != PI {
+            return None;
+        }
+        let dom = self.p.expr(ty.a());
+        if dom.tag() != CONST || dom.a() != self.prim.nat {
+            return None;
+        }
+        let scratch = Naturals::default();
+        let mut trial = Machine::empty(self.p, self.prim, self.limit, &scratch);
+        trial.selecting = true;
+        trial.cells.extend([Cell::Empty, Cell::Empty]);
+        trial.args.extend([NUM | index, 2, 1]);
+        trial.drive::<false>(SYM | n, &mut Args::new(), false);
+        if !matches!(trial.last, Atom(2)) || !trial.args.is_empty() || trial.gc_count != 0 {
+            return None;
+        }
+        let mut field = None;
+        for frame in &trial.frames {
+            match frame.need {
+                Need::Project(i) if field.is_none() => field = Some(i),
+                Need::Memo => (),
+                _ => return None,
+            }
+        }
+        field
+    }
+
+    fn selector(&mut self, n: Name, index: T) -> Option<u32> {
+        let index = self.deref(index);
+        if index & KIND != NUM || index & ID >= 64 {
+            return None;
+        }
+        let key = (n, index & ID);
+        if let Some(&cached) = self.selectors.get(&key) {
+            return cached;
+        }
+        if self.selectors.len() >= 512 {
+            return None;
+        }
+        let result = self.probe_selector(n, key.1);
+        self.selectors.insert(key, result);
+        result
+    }
+
     fn run(&mut self, start: T, path: &mut Args, probe: bool) -> Option<Scalar> {
         self.drive::<false>(start, path, probe)
     }
@@ -1155,6 +1224,9 @@ impl<'a> Machine<'a> {
         let mut next = Atom(start);
         'run: loop {
             self.fuel += 1;
+            if self.selecting && (self.fuel > 2048 || self.cells.len() > 4096) {
+                return None;
+            }
             if SYMBOLIC && (self.fuel > 128 || self.cells.len() > 1024 || self.big_bytes > 0) {
                 return None;
             }
@@ -1177,11 +1249,11 @@ impl<'a> Machine<'a> {
                         BVAR => Atom(self.slot(env, b)?),
                         CONST => Atom(SYM | a),
                         APP => {
-                            if !SYMBOLIC && self.args.len() == self.base {
+                            if !SYMBOLIC && !self.selecting && self.args.len() == self.base {
                                 let left = self.p.expr(a);
                                 if left.tag() == APP
                                     && self.p.uses[left.a() as usize] == 0
-                                    && self.p.expr(left.a()).tag() == APP
+                                    && matches!(self.p.expr(left.a()).tag(), APP | CONST)
                                 {
                                     let op = match self.operations.get(&left.a()) {
                                         Some(v) => *v,
@@ -1216,13 +1288,15 @@ impl<'a> Machine<'a> {
                             let v = self.suspend(self.p.lets[a as usize].1, env)?;
                             Code(b, self.alloc(Cell::Slot(v, env)))
                         }
-                        STR if !SYMBOLIC => Atom(self.string(b)?),
+                        STR if !SYMBOLIC && !self.selecting => Atom(self.string(b)?),
                         NAT if a == 0 => Atom(self.num(b as u64)),
-                        NAT => Atom(if let Some(k) = self.p.big[b as usize].to_u64() {
-                            self.num(k)
-                        } else {
-                            self.alloc(Cell::Big(b | ABS))
-                        }),
+                        NAT if !self.selecting => {
+                            Atom(if let Some(k) = self.p.big[b as usize].to_u64() {
+                                self.num(k)
+                            } else {
+                                self.alloc(Cell::Big(b | ABS))
+                            })
+                        }
                         PROJ => {
                             self.need(Need::Project(self.p.projections[a as usize].1));
                             Code(b, env)
@@ -1240,7 +1314,21 @@ impl<'a> Machine<'a> {
                     }
                     let d = self.p.decls[id as usize];
                     let arity = self.args.len().checked_sub(self.base)?;
-                    if !SYMBOLIC && n == self.prim.length && arity == 2 {
+                    if !SYMBOLIC && arity >= 5 && (n == self.prim.ite || n == self.prim.dite) {
+                        self.args.truncate(self.args.len() - 2);
+                        let h = self.args.pop()?;
+                        // The pinned conditional scrutinizes only Decidable.decide.
+                        // Keep the other field lazy and pass it to the selected
+                        // branch of dite, exactly as in its defining equation.
+                        if n == self.prim.dite {
+                            let proof = self.alloc(Cell::Proj(1, h));
+                            self.args.push(proof);
+                        }
+                        self.need(Need::Branch(n == self.prim.dite));
+                        self.need(Need::Project(0));
+                        next = Atom(h);
+                        continue;
+                    } else if !SYMBOLIC && n == self.prim.length && arity == 2 {
                         self.args.pop()?;
                         let l = self.args.pop()?;
                         self.need(Need::Length(0, 0));
@@ -1282,7 +1370,23 @@ impl<'a> Machine<'a> {
                     } else {
                         match d.kind {
                             Kind::Def { rhs, .. } => {
-                                if !SYMBOLIC && arity == 2 && d.params == 0 {
+                                if !SYMBOLIC
+                                    && !self.selecting
+                                    && arity == 3
+                                    && d.params == 0
+                                    && let Some(field) = self.selector(n, self.args[self.base])
+                                {
+                                    let record = self.deref(self.args[self.base + 1]);
+                                    self.args.truncate(self.base);
+                                    next = if let Some(v) = self.project(record, field) {
+                                        Atom(v)
+                                    } else {
+                                        self.need(Need::Project(field));
+                                        Atom(record)
+                                    };
+                                    continue;
+                                }
+                                if !SYMBOLIC && !self.selecting && arity == 2 && d.params == 0 {
                                     let x = self.args[self.base + 1];
                                     let y = self.args[self.base];
                                     if (x & KIND == 0 || x & KIND == NUM) && y & KIND == 0 && y != 0
@@ -1474,6 +1578,27 @@ impl<'a> Machine<'a> {
                 self.update = frame.update;
                 self.base = frame.base;
                 match frame.need {
+                    Need::Branch(dependent) => {
+                        let proof = if dependent {
+                            Some(self.args.pop()?)
+                        } else {
+                            None
+                        };
+                        let yes = self.args.pop()?;
+                        let no = self.args.pop()?;
+                        let branch = if value == (SYM | self.prim.yes) {
+                            yes
+                        } else if value == (SYM | self.prim.no) {
+                            no
+                        } else {
+                            return None;
+                        };
+                        if let Some(p) = proof {
+                            self.args.push(p);
+                        }
+                        next = Atom(branch);
+                        continue 'run;
+                    }
                     Need::Memo => {}
                     Need::Observe(k, x, y) => {
                         self.observing = false;
@@ -1686,10 +1811,14 @@ mod tests {
 {"in":2,"str":{"pre":0,"str":"List"}}
 {"in":3,"str":{"pre":2,"str":"length"}}
 {"in":4,"str":{"pre":2,"str":"get"}}
+{"in":5,"str":{"pre":0,"str":"ite"}}
+{"in":6,"str":{"pre":0,"str":"dite"}}
 {"ie":0,"sort":0}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":0}}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":5,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":6,"type":0}}
 "#;
         let p = Program::decode(&src[..], src.len() as u64).unwrap();
         p.check(1).unwrap();
@@ -1697,6 +1826,8 @@ mod tests {
         assert!(prim.ops.is_empty());
         assert_eq!(prim.get, NONE);
         assert_eq!(prim.length, NONE);
+        assert_eq!(prim.ite, NONE);
+        assert_eq!(prim.dite, NONE);
     }
 
     // Mock only the dispatch table. These tests isolate machine operations
@@ -1742,6 +1873,92 @@ mod tests {
             assert_eq!(matches!(m.resolve_binary(6), Some(Op::Sub)), identity);
             m.args.extend([NUM | 2, NUM | 7]);
             assert!(m.run(RAW | 6, &mut Args::new(), false) == Some(Scalar::Number(result)));
+        }
+    }
+
+    #[test]
+    fn selector_requires_one_final_projection_of_the_record() {
+        // fun A r i => r.2. Substituting A for r, adding a projection or
+        // applying the result must prevent specialization.
+        for (slot, outer, field) in [
+            (1, Expr::new(PROJ, 0, 4), Some(1)),
+            (2, Expr::new(PROJ, 0, 4), None),
+            (1, Expr::new(APP, 5, 0), None),
+            (1, Expr::new(PROJ, 0, 5), None),
+        ] {
+            let mut p = two_symbols();
+            p.decls[0].ty = 3;
+            p.decls[0].kind = Kind::Def { rhs: 9, height: 1 };
+            p.projections.push((2, 1));
+            p.exprs.extend([
+                Expr::new(CONST, 2, 0),
+                Expr::new(PI, 0, 0),
+                Expr::new(PI, 0, 1),
+                Expr::new(PI, 0, 2),
+                Expr::new(BVAR, 0, slot),
+                Expr::new(PROJ, 0, 4),
+                outer,
+                Expr::new(LAM, 0, 6),
+                Expr::new(LAM, 0, 7),
+                Expr::new(LAM, 0, 8),
+            ]);
+            let b = 1 << slot;
+            p.uses.extend([0, 0, 0, 0, b, b, b, b >> 1, b >> 2, 0]);
+            let naturals = Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = 2;
+            c.prim.nat = 2;
+            let mut m = Machine::new(&c);
+            assert_eq!(m.selector(1, NUM | 3), field);
+            assert_eq!(m.selector(1, NUM | 64), None);
+            assert_eq!(m.selector(1, 0), None);
+            assert_eq!(m.selectors.len(), 1);
+        }
+    }
+
+    #[test]
+    fn dependent_branch_forwards_its_evidence_without_forcing_the_other_branch() {
+        let mut p = two_symbols();
+        for (name, fields) in [(3, 2), (4, 0), (5, 0)] {
+            p.by_name.push(p.decls.len() as u32);
+            p.decls.push(Decl {
+                name,
+                params: 0,
+                ty: 0,
+                kind: Kind::Ctor(p.ctors.len() as u32),
+                group: 0,
+            });
+            p.ctors.push(Ctor {
+                induct: 0,
+                idx: 0,
+                params: 0,
+                fields,
+            });
+        }
+        p.exprs
+            .extend([Expr::new(BVAR, 0, 0), Expr::new(LAM, 0, 0)]);
+        p.uses.extend([1, 0]);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 5;
+        c.prim.ite = 1;
+        c.prim.dite = 2;
+        c.prim.yes = 4;
+        c.prim.no = 5;
+        for op in [1, 2] {
+            for tag in [4, 5] {
+                let mut m = Machine::new(&c);
+                let decision = m.alloc(Cell::Slot(SYM | tag, 0));
+                let fields = m.alloc(Cell::Slot(NUM | 8, decision));
+                let h = m.alloc(Cell::Data(3, fields));
+                let good = if op == 1 { NUM | 7 } else { RAW | 1 };
+                let (yes, no) = if tag == 4 { (good, 0) } else { (0, good) };
+                m.args.extend([no, yes, h, 0, 0]);
+                assert!(
+                    m.run(SYM | op, &mut Args::new(), false)
+                        == Some(Scalar::Number(6 + u64::from(op)))
+                );
+            }
         }
     }
 

@@ -377,9 +377,17 @@ fn fingerprint(p: &Program, known: &mut Map<Name, (Hash, Set<Name>)>, root: Name
     Ok(format!("{:x}", h.finalize()))
 }
 
-pub(crate) fn list_operations(p: &Program) -> [Name; 2] {
+pub(crate) fn library_operations(p: &Program) -> [Name; 4] {
     let mut known = Map::default();
     [
+        (
+            "ite",
+            "e7e55cf198368f65fc04913c03e89e481a5c73b4a965c258933249b4404e8c13",
+        ),
+        (
+            "dite",
+            "2ff52fd586f41cd15b6288695403ff275674412f2f30aca3e346885e85aa7e1b",
+        ),
         (
             "List.length",
             "1f736fc37bd741be6b44043940b2dd9c6e8eadda542ded92e01b9352e00d536b",
@@ -447,7 +455,9 @@ fn audit_pins() {
         versions &= compatible(key, expected, &digest);
     }
     assert_ne!(versions, 0);
-    let [length, get] = list_operations(&p);
+    let [ite, dite, length, get] = library_operations(&p);
+    assert_eq!(Some(ite), p.names.lookup("ite"));
+    assert_eq!(Some(dite), p.names.lookup("dite"));
     assert_eq!(Some(length), p.names.lookup("List.length"));
     assert_eq!(Some(get), p.names.lookup("List.get"));
 }

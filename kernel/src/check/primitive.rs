@@ -24,6 +24,8 @@ use Op::*;
 #[derive(Clone)]
 pub(super) struct Primitives {
     pub(super) nat: Name,
+    pub(super) ite: Name,
+    pub(super) dite: Name,
     pub(super) length: Name,
     pub(super) get: Name,
     pub(super) list_nil: Name,
@@ -91,11 +93,13 @@ impl Primitives {
         };
         // Optional library shortcuts. A missing or changed declaration (including
         // any of its dependencies) always uses ordinary reduction instead.
-        let [length, get] = crate::prelude::list_operations(p);
+        let [ite, dite, length, get] = crate::prelude::library_operations(p);
         Self {
             list_nil: n("List.nil"),
             list_cons: n("List.cons"),
             fin_mk: n("Fin.mk"),
+            ite,
+            dite,
             length,
             get,
             refl: identity().unwrap_or(0),
