@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="356" viewBox="0 0 920 356" role="img" aria-labelledby="title description">
   <title id="title">Parallel verification in Leck</title>
-  <desc id="description">The Rust scheduler reuses Shared and checks Algebra and Bounds concurrently. Both are imports of Main. Inside Main, the selected kernel can check four independent declaration groups at once. Once all groups pass, Leck publishes Main.leck to the shared store.</desc>
+  <desc id="description">The Rust scheduler reuses Shared and checks Algebra and Bounds concurrently. Both are imports of Main. Inside Main, the Rust kernel can check four independent declaration groups at once. Once all groups pass, Leck publishes Main.leck to the shared store.</desc>
   <style>
     :root {
       --paper: #fbfaf7;
@@ -67,12 +67,12 @@
   <text x="29" y="53" class="heading">Module scheduling</text>
   <text x="30" y="81" class="mono flag" style="fill:var(--indigo)">--jobs 2</text>
   <path d="M125 69v14" stroke="var(--module-stroke)"/>
-  <text x="140" y="81" class="role">Rust · Lake inputs</text>
+  <text x="140" y="81" class="role">Ready modules</text>
 
   <text x="452" y="53" class="heading">Replay inside Main</text>
   <text x="453" y="81" class="mono flag" style="fill:var(--teal)">--threads-per-module 4</text>
   <path d="M675 69v14" stroke="var(--group-stroke)"/>
-  <text x="690" y="81" class="role">Lean or Rust kernel</text>
+  <text x="690" y="81" class="role">Rust kernel</text>
 
   <!-- A single cached dependency feeds both ready modules. -->
   <g class="route module-route">

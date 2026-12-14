@@ -87,4 +87,4 @@ $env:PATH = "$((Resolve-Path .\leck\leck-v*\bin).Path);$env:PATH"
 leck --version
 ```
 
-[Kernel selection](independent-kernel.md) · [Project example](../README.md#check-a-submission) · [Distribution and relinking](redistribution.md)
+[Kernel selection](independent-kernel.md) · [Project example](../README.md#check-one-theorem-against-an-independent-specification) · [Distribution and relinking](redistribution.md)
