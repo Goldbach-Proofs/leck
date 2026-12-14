@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="519" viewBox="0 0 960 519" role="img" aria-labelledby="title desc">
+  <title id="title">Module replay and theorem matching in Leck</title>
+  <desc id="desc">For each compiled module Leck looks up a record for the selected kernel and inputs. A hit reuses the checked declarations. On a miss, or for a fresh target, the Lean worker restores imports and sends the declarations to the independent Rust kernel. Only a successful check produces a verified module. For match, the Lean worker checks the selected theorem against the judge's goal and reports the axioms.</desc>
+  <style>
+    :root {
+      --paper: #fbfaf7; --ink: #1e2b39; --muted: #46596b; --frame: #d9dedc;
+      --plain: #fff; --border: #cbd3dc; --line: #7486a3;
+      --blue: #384f88; --blue-bg: #eff3fb; --blue-edge: #bccbe4;
+      --green: #186347; --green-bg: #e4f3ea; --green-edge: #accfbd;
+      --green-line: #508972; --query: #f0f4f9;
+      --focus: #334d82; --contrast: #fff; --light: #e1ecff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #171d25; --ink: #edf1f6; --muted: #bccbd9; --frame: #384452;
+        --plain: #202a35; --border: #435064; --line: #92a6c8;
+        --blue: #b8caff; --blue-bg: #252f45; --blue-edge: #506387;
+        --green: #a6e6c5; --green-bg: #1d382e; --green-edge: #42735e;
+        --green-line: #77b89b; --query: #1c2634;
+        --focus: #aec5fd; --contrast: #142342; --light: #283f6d;
+      }
+    }
+    text { font: 17px Inter, "Segoe UI", Arial, sans-serif; fill: var(--ink); }
+    .head { font-size: 24px; font-weight: 650; }
+    .label { font-size: 19px; font-weight: 620; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+    .hint { fill: var(--muted); font-size: 16px; }
+    .blue { fill: var(--blue); }
+    .green { fill: var(--green); }
+    .box { fill: var(--plain); stroke: var(--border); }
+    .input { fill: var(--blue-bg); stroke: var(--blue-edge); }
+    .checked { fill: var(--green-bg); stroke: var(--green-edge); }
+    .wire, .icon { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .wire { stroke: var(--line); }
+    .pass { stroke: var(--green-line); }
+    .icon { stroke: var(--blue); stroke-width: 1.8; }
+  </style>
+
+  <rect x="1" y="1" width="958" height="517" rx="16" fill="var(--paper)" stroke="var(--frame)"/>
+  <path d="M2 325H958V502Q958 517 943 517H17Q2 517 2 502Z" fill="var(--query)"/>
+  <path d="M2 325H958" stroke="var(--frame)"/>
+
+  <!-- A record is specific to the selected backend, the compiled inputs and their import keys. -->
+  <text x="30" y="40" class="head">Module replay</text>
+  <path d="M216 22v20" stroke="var(--border)"/>
+  <text x="235" y="39" class="mono blue">leck verify</text>
+  <text x="930" y="39" class="mono green" text-anchor="end">LECK_KERNEL=independent</text>
+  <g class="wire">
+    <path d="M251 108H307m-7-5 7 5-7 5"/>
+    <path class="pass" d="M529 108H703m-7-5 7 5-7 5"/>
+    <path d="M421 147v23q0 13-13 13H153q-13 0-13 13v17m-5-7 5 7 5-7"/>
+    <path d="M251 259H416m-7-5 7 5-7 5"/>
+    <path class="pass" d="M665 259h79q14 0 14-14v-92m-5 7 5-7 5 7"/>
+  </g>
+  <text x="618" y="94" class="green" text-anchor="middle">Cache hit</text>
+  <text x="278" y="172" class="hint" text-anchor="middle">Miss or <tspan class="mono">--fresh</tspan></text>
+  <text x="333" y="246" class="hint" text-anchor="middle">Declarations</text>
+  <text x="702" y="246" class="green" text-anchor="middle">Pass</text>
+
+  <rect x="30" y="69" width="221" height="78" rx="11" class="input"/>
+  <g class="icon" transform="translate(49 93)">
+    <path d="M6 1h12l7 7v17H6zM18 1v7h7M1 7v23h18M11 14h9m-9 5h6"/>
+  </g>
+  <text x="89" y="102" class="label">Compiled files</text>
+  <text x="89" y="126" class="hint mono">.olean</text>
+
+  <rect x="313" y="69" width="216" height="78" rx="11" class="box"/>
+  <g class="icon" transform="translate(333 93)">
+    <ellipse cx="13" cy="6" rx="12" ry="4.5"/>
+    <path d="M1 6v18c0 6 24 6 24 0V6M1 15c0 6 24 6 24 0"/>
+  </g>
+  <text x="373" y="102" class="label">Store lookup</text>
+  <text x="373" y="126" class="hint">By module key</text>
+
+  <rect x="709" y="69" width="221" height="78" rx="11" class="checked"/>
+  <g class="icon" style="stroke:var(--green)" transform="translate(724 93)">
+    <circle cx="14" cy="15" r="12.5"/><path d="m8 15 4 4 8-9"/>
+  </g>
+  <text x="765" y="102" class="label green">Verified module</text>
+  <text x="765" y="126" class="hint">Ready for reuse</text>
+
+  <!-- Only the selected Rust backend runs on this branch. -->
+  <rect x="30" y="219" width="221" height="80" rx="11" class="box"/>
+  <text x="140" y="252" class="label" text-anchor="middle">Lean worker</text>
+  <text x="140" y="277" class="hint" text-anchor="middle">Restore imports</text>
+  <rect x="422" y="219" width="243" height="80" rx="11" class="checked"/>
+  <g class="icon" style="stroke:var(--green)" transform="translate(443 244)">
+    <path d="M0 8l14-7 14 7-14 7zM0 15l14 7 14-7M0 22l14 7 14-7"/>
+  </g>
+  <text x="490" y="252" class="label green">Rust kernel</text>
+  <text x="490" y="277" class="hint">Check types</text>
+
+  <!-- A reusable replay still needs a theorem query against the supplied goal. -->
+  <g transform="translate(0 -43)">
+    <text x="30" y="407" class="head">Theorem matching</text>
+    <path d="M261 389v20" stroke="var(--border)"/>
+    <text x="280" y="406" class="mono blue">leck match</text>
+    <g class="wire">
+      <path d="M844 190V426m-5-7 5 7 5-7"/>
+      <path d="M251 472H307m-7-5 7 5-7 5M709 472H650m7-5-7 5 7 5"/>
+    </g>
+    <rect x="30" y="432" width="221" height="80" rx="11" class="box"/>
+    <text x="140" y="465" class="label" text-anchor="middle">Reference goal</text>
+    <text x="140" y="490" class="mono hint" text-anchor="middle">--expect / --goal-id</text>
+    <rect x="709" y="432" width="221" height="80" rx="11" class="box"/>
+    <text x="819" y="465" class="label" text-anchor="middle">Selected theorem</text>
+    <text x="819" y="490" class="mono hint" text-anchor="middle">--theorem</text>
+    <rect x="313" y="432" width="331" height="80" rx="11" fill="var(--focus)"/>
+    <text x="478.5" y="465" class="label" text-anchor="middle" style="fill:var(--contrast)">Lean worker</text>
+    <text x="478.5" y="490" text-anchor="middle" style="fill:var(--light)">Check witness and audit axioms</text>
+    <text x="478.5" y="540" class="mono blue" text-anchor="middle">code · matches_goal · axioms</text>
+  </g>
+</svg>
