@@ -73,6 +73,31 @@ fn no_out_of_scope_reference_even_in_a_later_worker() {
 }
 
 #[test]
+fn all_claimed_chunks_finish_even_after_the_queue_is_empty() {
+    use std::fmt::Write;
+    use std::time::Instant;
+    let n = 4121;
+    let mut lines = String::from("{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"bvar\":0}\n");
+    for i in 1..=n {
+        writeln!(lines, r#"{{"in":{i},"num":{{"i":{i},"pre":0}}}}"#).unwrap();
+        writeln!(
+            lines,
+            r#"{{"axiom":{{"name":{i},"type":0,"levelParams":[],"isUnsafe":false}}}}"#
+        )
+        .unwrap();
+    }
+    let mut p = read(&lines).unwrap();
+    for (jobs, first) in [(1, 0), (4, 0), (8, 17)] {
+        let spans = p.check_from(jobs, first, Instant::now()).unwrap();
+        assert_eq!(spans.iter().map(|s| s.count).sum::<usize>(), n - first);
+    }
+    p.decls[n - 1].ty = 1;
+    for jobs in [1, 4, 8] {
+        assert_eq!(p.check(jobs).unwrap_err().kind(), crate::ErrorKind::Invalid);
+    }
+}
+
+#[test]
 fn large_elimination_does_not_license_prop_eta() {
     // Lean 4.36, leanexport Eta -- stuck reduced valid
     // inductive BoxP (a : Prop) : Prop where | mk (p : a)

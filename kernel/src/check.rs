@@ -7,7 +7,7 @@ use dashu_base::BitTest;
 use dashu_int::UBig as BigUint;
 use rustc_hash::FxHashMap as Map;
 use smallvec::SmallVec;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const WORKER_STACK: usize = 192 * 1024 * 1024;
 
@@ -211,7 +211,11 @@ impl Program {
             return Ok(Vec::new());
         }
         crate::prelude::validate(self, self.groups[first].first)?;
+        // A worker can run out of work while another is still checking
+        // a claimed chunk. Overshoot is normal and must never cancel it.
+        let remaining = self.decls.len() - self.groups[first].first as usize;
         let next = AtomicUsize::new(first);
+        let cancelled = AtomicBool::new(false);
         let chunk = if count - first < 4096 {
             1
         } else if count - first < 80_000 {
@@ -228,6 +232,7 @@ impl Program {
             let debug = std::env::var("LECK_TRACE_EQ").ok();
             for worker in 0..workers {
                 let next = &next;
+                let cancelled = &cancelled;
                 let debug = debug.clone();
                 let prim = prim.clone();
                 let naturals = &naturals;
@@ -260,7 +265,7 @@ impl Program {
                                 break;
                             }
                             for i in lo..(lo + chunk).min(count) {
-                                if next.load(Ordering::Relaxed) > count + 16384 {
+                                if cancelled.load(Ordering::Relaxed) {
                                     return Ok(span);
                                 }
                                 let group = self.groups[i];
@@ -283,7 +288,7 @@ impl Program {
                                     _ => check.declaration(decl),
                                 };
                                 if let Err(err) = result {
-                                    next.store(count + 65536, Ordering::Relaxed);
+                                    cancelled.store(true, Ordering::Relaxed);
                                     return Err(err.at(self.names.display(decl.name)));
                                 }
                                 total += check.steps;
@@ -339,7 +344,13 @@ impl Program {
                     _ => {}
                 }
             }
-            first.map_or(Ok(spans), Err)
+            if let Some(err) = first {
+                return Err(err);
+            }
+            if spans.iter().map(|span| span.count).sum::<usize>() != remaining {
+                return Err(Error::internal("incomplete declaration coverage"));
+            }
+            Ok(spans)
         })
     }
 }
