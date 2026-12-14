@@ -72,9 +72,9 @@ pub enum Part { Text(u32), Num(u32), Large(u32) }
 
 #[derive(Default)]
 pub struct Names {
-    components:Vec<Arc<str>>,
+    pub(crate) components:Vec<Arc<str>>,
     strings:HashMap<Arc<str>,u32>,
-    numbers:Vec<u64>,
+    pub(crate) numbers:Vec<u64>,
     large:FxHashMap<u64,u32>,
     pub nodes:Vec<(Name,Part)>,
     pub ids:FxHashMap<(Name,Part),Name>,

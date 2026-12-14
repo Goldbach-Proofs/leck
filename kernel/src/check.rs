@@ -115,6 +115,7 @@ struct Check<'a> {
 impl Program {
  pub fn check(&self,jobs:usize)->R<()>{
     use std::thread;
+    crate::prelude::validate(self,0)?;
     let next=AtomicUsize::new(0);
     let count=self.groups.len();
     let chunk=if count<4096{1}else{6};
@@ -170,7 +171,7 @@ impl Program {
         }
         let mut first=None;
         for j in joins {
-            let result=j.join().unwrap_or_else(|_|Err(Error::Internal("thread panicked".to_string())));
+            let result=j.join().unwrap_or_else(|_|Err(Error::internal("thread panicked".to_string())));
             if let Err(e)=result && first.is_none(){first=Some(e)}
         }
         first.map_or(Ok(()),Err)

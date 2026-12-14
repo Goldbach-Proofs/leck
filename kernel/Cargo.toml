@@ -9,12 +9,14 @@ repository = "https://github.com/Goldbach-Proofs/leck"
 
 [dependencies]
 serde_json = "1"
+serde = "1"
 dashu-base = "0.6"
 dashu-int = { version = "0.6.2", default-features = false, features = ["std", "num-traits"] }
 num-traits = "0.2"
 rustc-hash = "2.1"
 smallvec = { version = "1.15", features = ["union"] }
 memchr = "2"
+sha2 = "0.10"
 mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]

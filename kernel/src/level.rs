@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 #[derive(Default)]
 pub struct Levels {
     nodes: Vec<Level>,
+    depth:Vec<u16>,
     nz: Vec<bool>,
     ids: Map<Level,U>,
     pub lists:Lists,
@@ -28,6 +29,13 @@ impl Levels {
     #[inline]fn intern(&mut self,k:Level,nz:bool)->U{
         if let Some(&id)=self.ids.get(&k){return id}
         let id=self.nodes.len()as U;
+        let h=|u:U|self.depth[u as usize];
+        let below=match k{
+            Level::Succ(a)=>h(a),
+            Level::Max(a,b)|Level::IMax(a,b)=>h(a).max(h(b)),
+            _=>0,
+        };
+        self.depth.push(below.saturating_add(1));
         self.nodes.push(k);self.nz.push(nz);
         self.ids.insert(k,id);id
     }
@@ -105,6 +113,7 @@ impl Levels {
         if a==b||a==0{return Ok(true)}
         if b==0{return Ok(false)}
         if let Some(&r)=self.le.get(&(a,b)){return Ok(r)}
+        if self.depth[a as usize].max(self.depth[b as usize])>8192{return Err(Error::unsupported("universe comparison depth"))}
         let r=match (self.nodes[a as usize],self.nodes[b as usize]) {
             (Level::Succ(x),Level::Succ(y))=>self.leq(x,y)?,
             (Level::Max(x,y),_)=>self.leq(x,b)? && self.leq(y,b)?,

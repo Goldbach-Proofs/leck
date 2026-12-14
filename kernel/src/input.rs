@@ -5,6 +5,8 @@ use dashu_int::UBig as BigUint;
 use serde_json::Value as Json;
 use std::io::{BufRead,BufReader,Read};
 use std::path::Path;
+mod json;
+#[cfg(test)]mod tests;
 
 fn field<'a>(x:&'a Json,key:&str)->R<&'a Json> {
     x.get(key).ok_or_else(|| Error::invalid(format!("missing field {key}")))
@@ -32,6 +34,7 @@ fn grow<T:Clone>(v:&mut Vec<T>,i:u32,missing:T)->R<()>{
 struct Reader {
     p: Program,
     meta: bool,
+    level_depth:Vec<u16>,
 }
 
 impl Reader {
@@ -41,7 +44,7 @@ impl Reader {
     p.by_name.push(NONE);
     p.levels.push(Level::Zero);p.level_open.push(false);
     p.lists.intern(&[]);
-    Self{p,meta:false}
+    Self{p,meta:false,level_depth:vec![0]}
  }
  fn name(&self,n:Name)->R<Name>{
     require!(n!=0 && matches!(self.p.names.nodes.get(n as usize),Some((p,_)) if *p!=NONE),"undefined name #{n}");
@@ -110,6 +113,19 @@ impl Reader {
         let a=self.level(num(&args[0])?)?;let b=self.level(num(&args[1])?)?;
         if o.get("max").is_some(){Level::Max(a,b)}else{Level::IMax(a,b)}
       };
+    self.add_level(i,l)
+ }
+ fn add_level(&mut self,i:U,l:Level)->R<()>{
+    let child=|n:U|self.level_depth[n as usize];
+    let depth=match l{
+        Level::Param(_)=>1,
+        Level::Succ(a)=>child(a)+1,
+        Level::Max(a,b)|Level::IMax(a,b)=>child(a).max(child(b))+1,
+        _=>invalid!("unexpected level"),
+    };
+    if depth>4096{return Err(Error::unsupported("universe input depth"))}
+    grow(&mut self.level_depth,i,0)?;
+    self.level_depth[i as usize]=depth;
     grow(&mut self.p.levels,i,Level::Absent)?;
     require!(self.p.levels[i as usize]==Level::Absent,"duplicate level #{i}");
     let open=match l{
@@ -218,13 +234,17 @@ impl Reader {
     Ok(())
  }
  fn slow_line(&mut self,line:&[u8])->R<()>{
-    let o:Json=serde_json::from_slice(line).map_err(|e|Error::invalid(format!("invalid JSON: {e}")))?;
+    let json::Record(o)=serde_json::from_slice(line).map_err(|e|Error::invalid(format!("invalid JSON: {e}")))?;
+    let Some(obj)=o.as_object() else{invalid!("expected an export object")};
+    let node=o.get("ie").is_some()||o.get("in").is_some()||o.get("il").is_some();
+    require!(obj.len()==1+usize::from(node),"ambiguous record");
     if let Some(m)=o.get("meta"){
         require!(!self.meta && self.p.decls.is_empty(),"unexpected header");
         if m["format"]["version"]!="3.1.0"{return Err(Error::unsupported("expected lean4export 3.1.0"))}
         self.meta=true;return Ok(())
     }
     require!(self.meta,"expected export metadata");
+    require!(["in","il","ie"].iter().filter(|&&k|o.get(k).is_some()).count()<=1,"ambiguous index tag");
     if let Some(i)=o.get("ie"){return self.slow_expr(&o,num(i)?)}
     if let Some(i)=o.get("in"){return self.name_record(&o,num(i)?)}
     if let Some(i)=o.get("il"){return self.level_record(&o,num(i)?)}

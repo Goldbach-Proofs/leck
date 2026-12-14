@@ -1,4 +1,4 @@
-use leck_kernel::{Error,Program};
+use leck_kernel::{Error,ErrorKind,Program};
 use std::process::ExitCode;
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -31,6 +31,6 @@ fn run()->Result<(),Error>{
 fn main()->ExitCode{
     match run(){
         Ok(())=>ExitCode::SUCCESS,
-        Err(e)=>{eprintln!("{e}");ExitCode::from(match e{Error::Invalid(_)=>1,Error::Unsupported(_)=>2,Error::Internal(_)=>3})}
+        Err(e)=>{eprintln!("{e}");ExitCode::from(match e.kind(){ErrorKind::Invalid=>1,ErrorKind::Unsupported=>2,ErrorKind::Internal=>3})}
     }
 }
