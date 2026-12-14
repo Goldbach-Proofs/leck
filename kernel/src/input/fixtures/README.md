@@ -1,0 +1,9 @@
+# Small replay fixtures
+
+Each file is a complete lean4export 3.1 stream. Run `cargo test --locked input::tests` in the kernel crate. The tests also transform the streams in memory, so both sides of a boundary can be exercised with the same declarations.
+
+- `box-prop.ndjson` contains a one-field predicate with a proof argument. See `large_elimination_does_not_license_prop_eta` for the Lean source. A theorem exposing the constructor reduces. An opaque witness and an arbitrary premise stay stuck.
+- `imax-prop.ndjson` contains `Bool` and a predicate with a data field in `Sort (imax 1 0)`. This is a positive test. See [lean-0014](https://github.com/sflean/leanbugs/blob/a92a71e9f924a882097054d4437f6de8fe2f3331/bugs/lean-0014.lean).
+- `annotation-elim.ndjson` contains two declarations. A definition named `autoParam` returns its second argument. A predicate that stores data then claims an eliminator into arbitrary universes. The checker must reject that eliminator even if the annotation's first argument says `Prop`. See [lean-0026](https://github.com/sflean/leanbugs/blob/a92a71e9f924a882097054d4437f6de8fe2f3331/bugs/lean-0026.lean).
+
+The two LeanBugs cases were exported from in-memory declarations with Lean 4.36.0, limited to the relevant predicate and its dependencies, with example names changed. LeanBugs copyright 2026 the leanbugs contributors, [Apache-2.0](https://github.com/sflean/leanbugs/blob/a92a71e9f924a882097054d4437f6de8fe2f3331/LICENSE).

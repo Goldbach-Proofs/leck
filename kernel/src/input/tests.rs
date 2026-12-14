@@ -111,3 +111,74 @@ fn large_elimination_does_not_license_prop_eta() {
     p.decls[valid].ty = p.get(p.names.lookup("stuck").unwrap()).unwrap().ty;
     check_rejected(&p);
 }
+
+fn example(bytes: &[u8]) -> Program {
+    Program::decode(bytes, bytes.len() as u64).unwrap()
+}
+
+fn rejects(p: &Program, reason: &str) {
+    for jobs in [1, 4] {
+        let err = p.check(jobs).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[test]
+fn quotient_names_are_reserved_even_when_unused() {
+    // A single axiom must not stand in for any of the four primitives.
+    let declarations = r#"{"in":1,"str":{"pre":0,"str":"Quot"}}
+{"in":2,"str":{"pre":1,"str":"mk"}}
+{"in":3,"str":{"pre":1,"str":"lift"}}
+{"in":4,"str":{"pre":1,"str":"ind"}}
+{"in":5,"str":{"pre":1,"str":"other"}}
+{"ie":0,"sort":0}"#;
+    for id in 1..=5 {
+        let p = read(&format!("{declarations}\n{{\"axiom\":{{\"name\":{id},\"type\":0,\"levelParams\":[],\"isUnsafe\":false}}}}")).unwrap();
+        if id == 5 {
+            p.check(1).unwrap();
+        } else {
+            rejects(&p, "wrong Quot");
+        }
+    }
+}
+
+#[test]
+fn explicit_parameters_and_fresh_elimination_universe() {
+    const BOX: &str = include_str!("fixtures/box-prop.ndjson");
+    example(BOX.as_bytes()).check(1).unwrap();
+    // Changing only the generated universe name keeps every occurrence
+    // consistent, but the recursor is no longer Lean's generated declaration.
+    let renamed = BOX.replace(r#""str":"u""#, r#""str":"v""#);
+    rejects(&example(renamed.as_bytes()), "wrong recursor universe name");
+
+    // Wrap BoxP.mk's complete type in (fun p : Prop => p). This converts
+    // to the original type but hides the one required parameter binder.
+    let wrapped = BOX
+        .replacen(
+            r#"{"inductive":"#,
+            r#"{"ie":200,"lam":{"binderInfo":"default","body":2,"name":9,"type":0}}
+{"app":{"arg":7,"fn":200},"ie":201}
+{"inductive":"#,
+            1,
+        )
+        .replacen(
+            r#""numParams":1,"type":7"#,
+            r#""numParams":1,"type":201"#,
+            1,
+        );
+    rejects(&example(wrapped.as_bytes()), "explicit parameter binder");
+}
+
+#[test]
+fn elimination_depends_on_the_checked_universe() {
+    // sflean/leanbugs lean-0014, lean-0026. See fixtures/README.md.
+    // HasData : Sort (imax 1 0) has a Bool field. Prop is correct here.
+    example(include_bytes!("fixtures/imax-prop.ndjson"))
+        .check(1)
+        .unwrap();
+    // autoParam Prop Type reduces to Type. The data field of P (p : Type)
+    // cannot become a proof just because its annotation says "Prop".
+    let p = example(include_bytes!("fixtures/annotation-elim.ndjson"));
+    rejects(&p, "wrong recursor universe parameters");
+}

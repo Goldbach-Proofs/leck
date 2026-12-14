@@ -153,6 +153,12 @@ impl Names {
     pub fn lookup(&self, s: &str) -> Option<Name> {
         s.split('.').try_fold(0, |n, a| self.get(n, a))
     }
+    pub fn atomic_text(&self, n: Name) -> Option<&str> {
+        match self.nodes[n as usize] {
+            (0, Part::Text(id)) => Some(&self.components[id as usize]),
+            _ => None,
+        }
+    }
     pub fn display(&self, mut n: Name) -> String {
         let mut v = Vec::new();
         while n != 0 && v.len() < 128 {

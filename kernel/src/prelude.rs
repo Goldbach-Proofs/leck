@@ -377,6 +377,21 @@ fn fingerprint(p: &Program, known: &mut Map<Name, (Hash, Set<Name>)>, root: Name
     Ok(format!("{:x}", h.finalize()))
 }
 pub(crate) fn validate(p: &Program, trusted: u32) -> R<()> {
+    // Reserved names must have the matching kernel declaration kind even
+    // when nothing uses the primitive. The type is checked in quotient.rs.
+    for (kind, name) in ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"]
+        .iter()
+        .enumerate()
+    {
+        if let Some(n) = p.names.lookup(name)
+            && let Some(d) = p.get(n)
+        {
+            require!(
+                matches!(d.kind, Kind::Quot(k) if k as usize == kind),
+                "wrong {name} declaration"
+            );
+        }
+    }
     let mut known = Map::default();
     let mut versions = 3;
     for &(name, expected) in PINS {

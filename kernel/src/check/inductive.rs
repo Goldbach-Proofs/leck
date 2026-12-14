@@ -60,9 +60,13 @@ impl Check<'_> {
         }
         Ok(self.local(ty))
     }
+    // The nested-inductive pass consumes the declared parameters before
+    // conversion. A type reducing to a Pi is not an explicit binder.
     fn open_params(&mut self, mut t: V, params: &[V], check: bool) -> R<V> {
         for &x in params {
-            let (ty, s) = self.pi(t)?;
+            let Pi(ty, s) = self.node(t) else {
+                invalid!("expected an explicit parameter binder")
+            };
             if check {
                 require!(
                     self.eq(ty, self.local_type(x))?,
@@ -101,7 +105,9 @@ impl Check<'_> {
         self.sort(t)?;
         if first {
             for _ in 0..info.params {
-                let (ty, s) = self.pi(t)?;
+                let Pi(ty, s) = self.node(t) else {
+                    invalid!("expected an explicit parameter binder")
+                };
                 let x = self.arg_local(ty)?;
                 params.push(x);
                 t = self.inst(s, x)?;
@@ -419,6 +425,22 @@ impl Check<'_> {
             "wrong recursor universe parameters"
         );
         let level = if large {
+            // Lean's init_elim_level chooses u, u_1, u_2, ... . The export
+            // must describe the eliminator constructed for this family.
+            let mut u = String::from("u");
+            for i in 1..=params.len() {
+                if !params
+                    .iter()
+                    .any(|&n| self.p.names.atomic_text(n) == Some(&u))
+                {
+                    break;
+                }
+                u = format!("u_{i}");
+            }
+            require!(
+                self.p.names.atomic_text(rec_params[0]) == Some(&u),
+                "wrong recursor universe name"
+            );
             self.h.levels.param(rec_params[0])
         } else {
             0
