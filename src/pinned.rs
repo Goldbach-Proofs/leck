@@ -223,7 +223,7 @@ impl PinnedImports {
             parts,
             &binding.sha256,
             imports,
-            (self.plan.kernel,&self.plan.baseline),
+            (self.plan.kernel, &self.plan.baseline),
             &nodes,
             &indices,
         )?;
@@ -236,7 +236,7 @@ impl PinnedImports {
         nodes.push(target);
         Ok(Some((
             Plan {
-                kernel:self.plan.kernel,
+                kernel: self.plan.kernel,
                 targets: vec![name.clone()],
                 nodes,
                 sysroot: self.plan.sysroot.clone(),

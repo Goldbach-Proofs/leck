@@ -446,9 +446,9 @@ fn dispatch(
         .collect()
 }
 
-fn run(req: &VerifyRequest,kernel:Kernel) -> Result<Report> {
+fn run(req: &VerifyRequest, kernel: Kernel) -> Result<Report> {
     let start = Instant::now();
-    let plan = Plan::resolve_in(req,None,None,kernel)?;
+    let plan = Plan::resolve_in(req, None, None, kernel)?;
     let store = Store::open(&req.artifact_dir)?;
     let prepared = elapsed(start);
     emit_plan(req, &plan, prepared);
@@ -504,10 +504,10 @@ pub fn verify(request: &VerifyRequest) -> Report {
     Kernel::Official.verify(request)
 }
 
-impl Kernel{
+impl Kernel {
     /// Verify a request using this backend, including all project dependencies.
-    pub fn verify(self,request:&VerifyRequest)->Report{
-        run(request,self).unwrap_or_else(|e| Report::incomplete(format!("{e:#}")))
+    pub fn verify(self, request: &VerifyRequest) -> Report {
+        run(request, self).unwrap_or_else(|e| Report::incomplete(format!("{e:#}")))
     }
 }
 

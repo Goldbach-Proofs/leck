@@ -224,7 +224,7 @@ impl PinnedImports {
         sysroot: &Path,
         program: &Path,
         baseline: &Baseline,
-        kernel:crate::Kernel,
+        kernel: crate::Kernel,
     ) -> Result<Self> {
         let start = Instant::now();
         let directory = directory.canonicalize()?;
@@ -266,7 +266,7 @@ impl PinnedImports {
                 bindings,
                 &hashes,
                 entry.imports,
-                (kernel,baseline),
+                (kernel, baseline),
                 &nodes,
                 &by_name,
             )?;

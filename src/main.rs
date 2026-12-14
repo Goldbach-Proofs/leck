@@ -123,7 +123,8 @@ fn imports(action: ImportAction) -> Result<()> {
             };
             println!(
                 "{}",
-                leck::Session::new_with_kernel(config,leck::Kernel::from_env()?)?.publish_imports(&req, &output)?
+                leck::Session::new_with_kernel(config, leck::Kernel::from_env()?)?
+                    .publish_imports(&req, &output)?
             );
             Ok(())
         }
@@ -261,10 +262,11 @@ fn request(a: &Args, output: Option<PathBuf>) -> Result<VerifyRequest> {
     })
 }
 fn verify(args: VerifyArgs) -> ExitCode {
-    let report = match request(&args.input, args.output).and_then(|r|Ok((r,leck::Kernel::from_env()?))) {
-        Ok((r,kernel)) => kernel.verify(&r),
-        Err(e) => Report::incomplete(format!("{e:#}")),
-    };
+    let report =
+        match request(&args.input, args.output).and_then(|r| Ok((r, leck::Kernel::from_env()?))) {
+            Ok((r, kernel)) => kernel.verify(&r),
+            Err(e) => Report::incomplete(format!("{e:#}")),
+        };
     if args.input.json {
         println!(
             "{}",
@@ -426,10 +428,15 @@ fn query(
                     .ok_or_else(|| anyhow::anyhow!("--context expects +MODULE, for example +Spec"))
             })
             .transpose()?;
-        Ok((request(&args.input, None)?, context, policy,leck::Kernel::from_env()?))
+        Ok((
+            request(&args.input, None)?,
+            context,
+            policy,
+            leck::Kernel::from_env()?,
+        ))
     };
     let report = match setup() {
-        Ok((req, context, policy,kernel)) => {
+        Ok((req, context, policy, kernel)) => {
             if let Some(id) = goal_id.as_deref() {
                 kernel.query_theorem_with_goal_id(&req, &args.theorem, id, policy.as_ref())
             } else {

@@ -2,619 +2,988 @@
 //! declarations. All values, substitutions and equality judgments are local.
 //! A group can use exactly the preceding groups, plus the parts of an inductive
 //! block that have already become available.
-use crate::{Error,R,level::Levels,syntax::*};
-use dashu_int::UBig as BigUint;
+use crate::{Error, R, level::Levels, syntax::*};
 use dashu_base::BitTest;
+use dashu_int::UBig as BigUint;
 use rustc_hash::FxHashMap as Map;
 use smallvec::SmallVec;
-use std::sync::atomic::{AtomicUsize,Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-const WORKER_STACK:usize=192*1024*1024;
+const WORKER_STACK: usize = 192 * 1024 * 1024;
 
 // Multiplication of large values can exceed libtest's small default stack
 // in unoptimized builds. Run direct arithmetic tests like real kernel jobs.
 #[cfg(test)]
-fn on_worker_stack(test:fn()){
-    std::thread::Builder::new().stack_size(WORKER_STACK).spawn(test).unwrap().join().unwrap()
+fn on_worker_stack(test: fn()) {
+    std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap()
 }
 
 mod equality;
 mod index;
-use index::{Index,ValueCache};
-mod inductive;
-mod infer;
-mod reduce;
-mod primitive;
+use index::{Index, ValueCache};
 mod arithmetic;
 mod compute;
+mod inductive;
+mod infer;
+mod primitive;
 mod quotient;
+mod reduce;
 
-pub(super) type V=u32;
-type Env=u32;
-type Args=SmallVec<[V;8]>;
-const ABS:u32=1<<31;
+pub(super) type V = u32;
+type Env = u32;
+type Args = SmallVec<[V; 8]>;
+const ABS: u32 = 1 << 31;
 mod locals;
-use locals::{merge,mark,absent};
+use locals::{absent, mark, merge};
 
 /// A binder is either a delayed source expression with its lexical
 /// environment, or an abstraction of a checked value over a fresh local.
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
-struct Scope(u32,u32);
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Scope(u32, u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Val {
-    Sort(U), Local(u32,V), Const(Name,List),
-    App(V,u32,u32), Pi(V,Scope), Lam(V,Scope),
-    Let(V,V,V), Proj(Name,u32,V),
-    Small(u64), Big(u32), Str(u32),
+    Sort(U),
+    Local(u32, V),
+    Const(Name, List),
+    App(V, u32, u32),
+    Pi(V, Scope),
+    Lam(V, Scope),
+    Let(V, V, V),
+    Proj(Name, u32, V),
+    Small(u64),
+    Big(u32),
+    Str(u32),
 }
 use Val::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Binding {tail: Env, slot: V, sub:u32,jump:u32, pad:Env, top:u32}
+struct Binding {
+    tail: Env,
+    slot: V,
+    sub: u32,
+    jump: u32,
+    pad: Env,
+    top: u32,
+}
 
-#[derive(Clone,Copy,Debug,Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Memo {
-    ty:V,
-    core:V,
-    wh:V,
-    delta:V,
-    top:u32,
+    ty: V,
+    core: V,
+    wh: V,
+    delta: V,
+    top: u32,
 }
 #[derive(Default)]
 struct Heap {
-    val:Vec<Val>,
-    args:Vec<V>,
-    memo:Vec<Memo>,
-    ids:Index,
-    env:Vec<Binding>,
+    val: Vec<Val>,
+    args: Vec<V>,
+    memo: Vec<Memo>,
+    ids: Index,
+    env: Vec<Binding>,
 
-    roots:Vec<Env>,
+    roots: Vec<Env>,
     // The free slot mask is a property of the raw expression alone, so
     // this bounded table can survive a heap clear. Tag 0 means empty.
-    free:Vec<(E,u128)>,
-    free_budget:u32,
-    eids:Index,
-    eval:ValueCache,
-    replaced:Map<(V,V,V),V>,
-    big:Vec<BigUint>,
-    big_bytes:usize,
-    equal:Map<(V,V),bool>,
-    checked_binders:Map<V,V>,
-    levels:Levels,
-    unique:u32,
+    free: Vec<(E, u128)>,
+    free_budget: u32,
+    eids: Index,
+    eval: ValueCache,
+    replaced: Map<(V, V, V), V>,
+    big: Vec<BigUint>,
+    big_bytes: usize,
+    equal: Map<(V, V), bool>,
+    checked_binders: Map<V, V>,
+    levels: Levels,
+    unique: u32,
 }
 impl Heap {
-    fn new()->Self{
-        let mut s=Self{levels:Levels::new(),free:vec![(0,0);1<<15],..Self::default()};
+    fn new() -> Self {
+        let mut s = Self {
+            levels: Levels::new(),
+            free: vec![(0, 0); 1 << 15],
+            ..Self::default()
+        };
         s.init();
         s
     }
-    fn init(&mut self){
-        let s=self;
-        s.val.push(Sort(0));s.memo.push(Memo::default());
+    fn init(&mut self) {
+        let s = self;
+        s.val.push(Sort(0));
+        s.memo.push(Memo::default());
         // Canonical closed placeholder in an unused slot.
-        s.ids.insert(&s.val,Sort(0));
-        s.val.push(Sort(0));s.memo.push(Memo::default());
+        s.ids.insert(&s.val, Sort(0));
+        s.val.push(Sort(0));
+        s.memo.push(Memo::default());
         s.roots.push(0);
 
-        s.env.push(Binding{tail:0, slot:0, jump:0, sub:0,pad:0,top:0});
+        s.env.push(Binding {
+            tail: 0,
+            slot: 0,
+            jump: 0,
+            sub: 0,
+            pad: 0,
+            top: 0,
+        });
     }
-    fn clear(&mut self){
+    fn clear(&mut self) {
         // Reuse ordinary tables, but give back the large buffers after
         // an unusually large declaration. No cached judgments survive.
-        if self.val.len()>700_000 || self.env.len()>1_400_000 {
-            *self=Self::new();
-            return
+        if self.val.len() > 700_000 || self.env.len() > 1_400_000 {
+            *self = Self::new();
+            return;
         }
-         self.env.clear();
-        self.val.clear(); self.memo.clear();
-        self.ids.clear(); self.eids.clear(); self.eval.clear();
-        self.roots.clear(); self.args.clear();  self.replaced.clear();
-        self.big_bytes=0; self.big.clear(); self.equal.clear(); self.checked_binders.clear();
-        self.levels=Levels::new(); self.unique=0;
+        self.env.clear();
+        self.val.clear();
+        self.memo.clear();
+        self.ids.clear();
+        self.eids.clear();
+        self.eval.clear();
+        self.roots.clear();
+        self.args.clear();
+        self.replaced.clear();
+        self.big_bytes = 0;
+        self.big.clear();
+        self.equal.clear();
+        self.checked_binders.clear();
+        self.levels = Levels::new();
+        self.unique = 0;
         self.init();
     }
 }
 
 struct Check<'a> {
-    p:&'a Program,
-    h:Heap,
-    limit:u32,
-    prim:primitive::Primitives,
-    naturals:&'a compute::Naturals,
-    depth:u32,
-    steps:u64,
-    budget:u64,
-    trace:bool,
+    p: &'a Program,
+    h: Heap,
+    limit: u32,
+    prim: primitive::Primitives,
+    naturals: &'a compute::Naturals,
+    depth: u32,
+    steps: u64,
+    budget: u64,
+    trace: bool,
 }
 
 /// Elapsed nanoseconds from the beginning of the replay request. A span
 /// counts only the declarations actually checked by this worker.
-#[derive(Clone,Copy,Debug)]
-pub struct WorkerSpan{
-    pub start_ns:u64,
-    pub stop_ns:u64,
-    pub count:usize,
+#[derive(Clone, Copy, Debug)]
+pub struct WorkerSpan {
+    pub start_ns: u64,
+    pub stop_ns: u64,
+    pub count: usize,
 }
 
 impl Program {
- pub fn check(&self,jobs:usize)->R<()>{
-    self.check_from(jobs,0,std::time::Instant::now()).map(|_|())
- }
- pub(crate) fn check_from(&self,jobs:usize,first:usize,origin:std::time::Instant)->R<Vec<WorkerSpan>>{
-    use std::thread;
-    let count=self.groups.len();
-    if first==count{return Ok(Vec::new())}
-    crate::prelude::validate(self,self.groups[first].first)?;
-    let next=AtomicUsize::new(first);
-    let chunk=if count-first<4096{1}else if count-first<80_000{12}else{256};
-    let workers=jobs.clamp(1,256).min(count-first);
-    let naturals=compute::Naturals::default();
-    thread::scope(|scope| {
-        let mut joins=Vec::new();
-        let prim=primitive::Primitives::new(self);
-        let trace=std::env::var_os("LECK_KERNEL_TRACE").is_some();
-        let debug=std::env::var("LECK_TRACE_EQ").ok();
-        for worker in 0..workers {
-            let next=&next;let debug=debug.clone();
-            let prim=prim.clone();
-            let naturals=&naturals;
-            let t=thread::Builder::new().name(format!("kernel-{worker}")).stack_size(WORKER_STACK)
-              .spawn_scoped(scope,move ||->R<WorkerSpan>{
-                 let mut span=WorkerSpan{start_ns:0,stop_ns:0,count:0};
-                 let mut stats_values=([0usize;7],0u64);
-                 let stats=std::env::var_os("LECK_KERNEL_STATS").is_some();
-                 let mut total=0u64;
-                 let mut check=Check{p:self,h:Heap::new(),naturals,limit:0,prim,depth:0,steps:0,budget:u64::MAX,trace};
-                 loop{
-                     let lo=next.fetch_add(chunk,Ordering::Relaxed);
-                     if lo>=count {break}
-                     for i in lo..(lo+chunk).min(count){
-                         if next.load(Ordering::Relaxed)>count+16384 {return Ok(span)}
-                         let group=self.groups[i];
-                         if span.count==0{span.start_ns=origin.elapsed().as_nanos()as u64;}
-                         span.count+=(group.end-group.first)as usize;
-                         let decl=self.decls[group.first as usize];
-                         if trace{eprintln!("#{i} {}",self.names.display(decl.name))}
-                         check.trace=debug.as_ref().is_some_and(|s|self.names.display(decl.name).contains(s));
-                         check.steps=0;check.depth=0;check.limit=group.first;
-                         let result = match decl.kind {
-                            Kind::Ind(_)=>check.inductive(group),
-                            _=>check.declaration(decl),
-                         };
-                         if let Err(err)=result{
-                             next.store(count+65536,Ordering::Relaxed);
-                             return Err(err.at(self.names.display(decl.name)))
-                         }
-                         total+=check.steps;
-                         if stats && check.steps>=125000 {eprintln!("ST {} {} {}",check.steps,check.h.val.len(),self.names.display(decl.name))}
-                         if check.h.val.len()>350_000 || check.h.eval.len()>700_000 || check.h.big_bytes>24<<20 {
-                            if stats {let h=&check.h;stats_values.1+=1;
-                                for (s,n) in stats_values.0.iter_mut().zip([h.val.len(),h.env.len(),h.eval.len(),h.unique as usize,h.equal.len(),h.args.len(),h.replaced.len()]){*s+=n}
+    pub fn check(&self, jobs: usize) -> R<()> {
+        self.check_from(jobs, 0, std::time::Instant::now())
+            .map(|_| ())
+    }
+    pub(crate) fn check_from(
+        &self,
+        jobs: usize,
+        first: usize,
+        origin: std::time::Instant,
+    ) -> R<Vec<WorkerSpan>> {
+        use std::thread;
+        let count = self.groups.len();
+        if first == count {
+            return Ok(Vec::new());
+        }
+        crate::prelude::validate(self, self.groups[first].first)?;
+        let next = AtomicUsize::new(first);
+        let chunk = if count - first < 4096 {
+            1
+        } else if count - first < 80_000 {
+            12
+        } else {
+            256
+        };
+        let workers = jobs.clamp(1, 256).min(count - first);
+        let naturals = compute::Naturals::default();
+        thread::scope(|scope| {
+            let mut joins = Vec::new();
+            let prim = primitive::Primitives::new(self);
+            let trace = std::env::var_os("LECK_KERNEL_TRACE").is_some();
+            let debug = std::env::var("LECK_TRACE_EQ").ok();
+            for worker in 0..workers {
+                let next = &next;
+                let debug = debug.clone();
+                let prim = prim.clone();
+                let naturals = &naturals;
+                let t = thread::Builder::new()
+                    .name(format!("kernel-{worker}"))
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, move || -> R<WorkerSpan> {
+                        let mut span = WorkerSpan {
+                            start_ns: 0,
+                            stop_ns: 0,
+                            count: 0,
+                        };
+                        let mut stats_values = ([0usize; 7], 0u64);
+                        let stats = std::env::var_os("LECK_KERNEL_STATS").is_some();
+                        let mut total = 0u64;
+                        let mut check = Check {
+                            p: self,
+                            h: Heap::new(),
+                            naturals,
+                            limit: 0,
+                            prim,
+                            depth: 0,
+                            steps: 0,
+                            budget: u64::MAX,
+                            trace,
+                        };
+                        loop {
+                            let lo = next.fetch_add(chunk, Ordering::Relaxed);
+                            if lo >= count {
+                                break;
                             }
-                            check.h.clear()
-                         }
-                     }
-                 }
-                 if stats {eprintln!("TOTAL {worker} {total} {stats_values:?}")}
-                 span.stop_ns=origin.elapsed().as_nanos()as u64;
-                 Ok(span)
-              }).map_err(|e|Error::unsupported(format!("start worker: {e}")))?;
-            joins.push(t)
-        }
-        let mut first=None;
-        let mut spans=Vec::new();
-        for j in joins {
-            let result=j.join().unwrap_or_else(|_|Err(Error::internal("thread panicked".to_string())));
-            match result{
-                Err(e) if first.is_none()=>first=Some(e),
-                Ok(span) if span.count!=0=>spans.push(span),
-                _=>{}
+                            for i in lo..(lo + chunk).min(count) {
+                                if next.load(Ordering::Relaxed) > count + 16384 {
+                                    return Ok(span);
+                                }
+                                let group = self.groups[i];
+                                if span.count == 0 {
+                                    span.start_ns = origin.elapsed().as_nanos() as u64;
+                                }
+                                span.count += (group.end - group.first) as usize;
+                                let decl = self.decls[group.first as usize];
+                                if trace {
+                                    eprintln!("#{i} {}", self.names.display(decl.name))
+                                }
+                                check.trace = debug
+                                    .as_ref()
+                                    .is_some_and(|s| self.names.display(decl.name).contains(s));
+                                check.steps = 0;
+                                check.depth = 0;
+                                check.limit = group.first;
+                                let result = match decl.kind {
+                                    Kind::Ind(_) => check.inductive(group),
+                                    _ => check.declaration(decl),
+                                };
+                                if let Err(err) = result {
+                                    next.store(count + 65536, Ordering::Relaxed);
+                                    return Err(err.at(self.names.display(decl.name)));
+                                }
+                                total += check.steps;
+                                if stats && check.steps >= 125000 {
+                                    eprintln!(
+                                        "ST {} {} {}",
+                                        check.steps,
+                                        check.h.val.len(),
+                                        self.names.display(decl.name)
+                                    )
+                                }
+                                if check.h.val.len() > 350_000
+                                    || check.h.eval.len() > 700_000
+                                    || check.h.big_bytes > 24 << 20
+                                {
+                                    if stats {
+                                        let h = &check.h;
+                                        stats_values.1 += 1;
+                                        for (s, n) in stats_values.0.iter_mut().zip([
+                                            h.val.len(),
+                                            h.env.len(),
+                                            h.eval.len(),
+                                            h.unique as usize,
+                                            h.equal.len(),
+                                            h.args.len(),
+                                            h.replaced.len(),
+                                        ]) {
+                                            *s += n
+                                        }
+                                    }
+                                    check.h.clear()
+                                }
+                            }
+                        }
+                        if stats {
+                            eprintln!("TOTAL {worker} {total} {stats_values:?}")
+                        }
+                        span.stop_ns = origin.elapsed().as_nanos() as u64;
+                        Ok(span)
+                    })
+                    .map_err(|e| Error::unsupported(format!("start worker: {e}")))?;
+                joins.push(t)
             }
-        }
-        first.map_or(Ok(spans),Err)
-    })
- }
-}
-
-impl Check<'_>{
- // Big-index bit 31 selects a read-only numeral in the source arena.
- // Computed numerals live in this worker and cannot cross a heap clear.
- #[inline]fn big(&self,i:u32)->&BigUint{
-    if i&ABS!=0 {&self.p.big[(i&!ABS)as usize]}else{&self.h.big[i as usize]}
- }
- #[inline]fn node(&self,v:V)->Val{self.h.val[v as usize]}
- #[inline]fn v(&mut self,t:Val)->V{
-    if let Some(v)=self.h.ids.insert(&self.h.val,t){return v}
-    let i=self.h.val.len() as V;
-    let top=match t {
-        Local(i,ty)=>merge(self.top(ty),mark(i)),
-        App(..)=>unreachable!(),
-        Proj(_,_,x)=>self.top(x),
-        Pi(d,s)|Lam(d,s)=>merge(self.top(d),self.scope_top(s)),
-        Let(d,x,b)=>merge(merge(self.top(d),self.top(x)),self.top(b)),
-        _=>0
-    };
-    self.h.memo.push(Memo{top,..Default::default()});
-    self.h.val.push(t);
-    i
- }
- #[inline]fn app(&mut self,a:V,b:V)->V{self.apps(a,&[b])}
- #[inline]fn apps(&mut self,f:V,xs:&[V])->V{
-    if xs.is_empty(){return f}
-    if let App(g,..)=self.node(f){
-        let mut args=self.args(f);
-        args.extend_from_slice(xs);
-        return self.spine(g,&args)
-    }
-    self.spine(f,xs)
- }
- // Applications carry their whole spine. Interning one call avoids
- // constructing and then immediately taking apart its partial applications.
- fn spine(&mut self,f:V,xs:&[V])->V{
-    self.reg(f,xs)
- }
- #[inline(always)]
- fn reg(&mut self,f:V,xs:&[V])->V{
-    let mut hash=f;
-    for &x in xs{ hash=index::fold(hash,x); }
-    let n=xs.len()as u32;
-    let vals=&self.h.val;
-    let args=&self.h.args;
-    let id=vals.len();
-    if let Some(v)=self.h.ids.register(id,index::mix(hash,n),|j|{
-        matches!(vals[j],App(g,start,k) if f==g && n==k && *xs==args[start as usize..(start+k)as usize])
-    }){return v}
-    let mut top=self.top(f);
-    for &x in xs{top=merge(top,self.top(x))}
-    let start=self.h.args.len() as u32;
-    self.h.args.extend_from_slice(xs);
-    self.h.val.push(App(f,start,n));
-    self.h.memo.push(Memo{top,..Default::default()});
-    id as V
- }
- fn local(&mut self,t:V)->V{
-    self.h.unique+=1;self.v(Local(ABS|self.h.unique,t))
- }
- #[inline]fn top(&self,v:V)->u32 {self.h.memo[v as usize].top}
- #[inline]fn scope_top(&self,s:Scope)->u32{
-    if s.0&ABS!=0 {merge(self.top(s.1),self.top(s.0&!ABS))} else {self.h.env[s.1 as usize].top}
- }
- // A common fresh local must avoid both operands as well as the domain.
- #[inline]fn eigen(&mut self,domain:V,top:u32)->V{
-    let used=merge(top,self.top(domain));
-    self.v(Local(locals::fresh(used,domain),domain))
- }
- fn abstract_pi(&mut self,x:V,b:V)->V{
-    let Local(_,ty)=self.node(x) else{unreachable!()};
-    self.v(Pi(ty,Scope(ABS|x,b)))
- }
- fn pis(&mut self,xs:&[V],mut t:V)->V{for &x in xs.iter().rev(){t=self.abstract_pi(x,t)} t}
- fn lams(&mut self,xs:&[V],mut t:V)->V{for &x in xs.iter().rev(){t=self.abstract_lam(x,t)} t}
- fn abstract_lam(&mut self,x:V,b:V)->V{
-    let Local(_,ty)=self.node(x) else{unreachable!()};
-    self.v(Lam(ty,Scope(ABS|x,b)))
- }
- #[inline]
- fn binding(&mut self,b:Binding)->Env{
-    let id=self.h.env.len() as Env;
-
-    self.h.env.push(b);id
- }
- fn root(&mut self,params:List,us:List)->Env{
-    if params==0&&us==0 {return 0}
-    let sub=self.h.levels.bind(params,us);
-    if self.h.roots.len()<=sub as usize{
-        let env=self.binding(Binding{tail:0,slot:0,jump:0,sub,pad:0,top:0});
-        self.h.roots.resize(sub as usize+1,0);
-        self.h.roots[sub as usize]=env;
-        return env
-    }
-    self.h.roots[sub as usize]
- }
- fn fresh(&mut self,d:Decl)->(List,Env){
-    let args=self.h.levels.fresh(self.p,d.params);
-    (args,self.root(d.params,args))
- }
- #[inline]fn push(&mut self,env:Env,x:V)->Env{
-    // The placeholder extension is especially common. Keep its exact
-    // child on its parent instead of probing the general environment index.
-    if x==1{
-        let v=self.h.env[env as usize].pad;if v!=0{return v}
-    }else{
-    let key=u64::from(x)|(u64::from(env)<<32);
-    let hash=(key.wrapping_mul(0x9e3779b97f4a7c15)>>32)as u32;
-    let nodes=&self.h.env;
-    if let Some(id)=self.h.eids.register(nodes.len(),hash,|i|nodes[i].tail==env&&nodes[i].slot==x){return id}
-    }
-    // Keep one four-binder skip link. Empty environments link to zero.
-    let rows=&self.h.env;
-    let parent=rows[env as usize];
-    let jump=rows[rows[parent.tail as usize].tail as usize].tail;
-    let b=Binding{tail:env,slot:x,sub:parent.sub,jump,pad:0,top:merge(parent.top,self.top(x))};
-    if x==1{self.h.env[env as usize].pad=self.h.env.len()as u32;}
-    self.binding(b)
- }
- #[inline]fn extend(&mut self,env:Env,x:V,body:E)->Env{
-    match self.p.uses[body as usize]&BVAR_MASK{
-        0=>self.h.roots[self.h.env[env as usize].sub as usize],
-        mask if mask&1==0=>self.push(env,1),
-        _=>self.push(env,x)
-    }
- }
- fn inst(&mut self,s:Scope,arg:V)->R<V>{
-    if s.0&ABS!=0 {return self.replace(s.1,s.0&!ABS,arg)}
-    let env=self.extend(s.1,arg,s.0);
-    self.eval(s.0,env)
- }
- #[inline(always)]fn head(&self,v:V)->V{if let App(f,..)=self.node(v){f}else{v}}
- #[inline]fn slice(&self,v:V)->&[V]{
-    if let App(_,start,n)=self.node(v){&self.h.args[start as usize..(start+n) as usize]}else{&[]}
- }
- #[inline]fn args(&self,v:V)->Args{Args::from_slice(self.slice(v))}
- fn start(&mut self)->R<()>{
-    self.steps+=1;
-    if self.steps>=self.budget {return Err(Error::unsupported("speculation budget"))}
-    if self.steps>800_000_000 || self.depth>=65536 || self.h.val.len()>12_000_000 || self.h.args.len()>100_000_000 {
-        return Err(Error::unsupported(format!("kernel work limit ({} values, {} steps, {} deep)",self.h.val.len(),self.steps,self.depth)))
-    }
-    self.depth+=1;Ok(())
- }
- fn decl(&self,n:Name)->R<Decl>{
-    let ix=self.p.by_name[n as usize];
-    require!(ix<self.limit,"unavailable constant {}",self.p.names.display(n));
-    Ok(self.p.decls[ix as usize])
- }
- #[inline]
- fn slot(&self,mut env:Env,i:u32)->R<V>{
-    if i>=env{invalid!("loose bound variable {i}")}
-    for _ in 0..i/4 {env=self.h.env[env as usize].jump}
-    for _ in 0..i%4 {env=self.h.env[env as usize].tail}
-    let v=self.h.env[env as usize].slot;
-    require!(v!=0,"loose bound variable {i}");
-    Ok(v)
- }
- fn free_mask(&mut self,e:E,depth:u16)->u128{
-    let small=self.p.uses[e as usize]&BVAR_MASK;
-    if small&HIGH==0{return small as u128}
-    if depth==0{return u128::MAX}
-    // Collisions in a small direct-mapped table can turn an otherwise
-    // linear traversal of a DAG into repeated tree walks. Exhaustion just
-    // keeps the complete environment, never drops a necessary binding.
-    if self.h.free_budget==0{return u128::MAX}
-    self.h.free_budget-=1;
-    let bucket=(e&32767)as usize;
-    let (prior,m)=self.h.free[bucket];
-    if prior==e+1{return m}
-    let node=self.p.expr(e);
-    let (a,b)=(node.a(),node.b());
-    let outer=|m|if m==u128::MAX{m}else{m>>1};
-    let mask=match node.tag(){
-        BVAR=>if b<127{1<<b}else{u128::MAX},
-        APP=>self.free_mask(a,depth-1)|self.free_mask(b,depth-1),
-        PI|LAM=>self.free_mask(a,depth-1)|outer(self.free_mask(b,depth-1)),
-        PROJ=>self.free_mask(b,depth-1),
-        LET=>{
-            let (t,x)=self.p.lets[a as usize];
-            self.free_mask(t,depth-1)|self.free_mask(x,depth-1)|outer(self.free_mask(b,depth-1))
-        }
-        _=>0
-    };
-    self.h.free[bucket]=(e+1,mask);
-    mask
- }
- fn capture(&mut self,e:E,env:Env)->R<Scope>{
-    if env==0{return Ok(Scope(e,0))}
-    let needs=self.p.uses[e as usize];
-    let top=self.h.env[env as usize];
-    let sub=if needs>=OPEN_LEVELS{top.sub}else{0};
-    let mut scope=self.h.roots[sub as usize];
-    if top.slot==0||needs&BVAR_MASK<2{return Ok(Scope(e,scope))}
-    let mask=if needs&HIGH!=0{self.h.free_budget=4096;self.free_mask(e,192)}else{(needs&BVAR_MASK)as u128};
-    if mask==u128::MAX{return Ok(Scope(e,env))}
-    let mut fields=mask>>1;
-    let mut old=env;
-    let mut xs=[0u32;127];let mut len=0;
-    let mut last=0;
-    while fields!=0{
-        let row=self.h.env[old as usize];
-        require!(row.slot!=0,"escaping bound variable");
-        let slot=if fields&1==0{1}else{row.slot};
-        xs[len]=slot;len+=1;
-        if slot!=row.slot{last=len;scope=row.tail}
-        old=row.tail;fields>>=1
-    }
-    if old!=self.h.roots[sub as usize]{
-        last=len;
-        scope=self.h.roots[sub as usize]
-    }else if last==0{return Ok(Scope(e,env))}
-    for &x in xs[..last].iter().rev(){scope=self.push(scope,x)}
-    Ok(Scope(e,scope))
- }
- #[inline(always)]
- fn eval(&mut self,e:E,env:Env)->R<V>{
-    let node=self.p.expr(e);
-    if node.tag()==BVAR{return self.slot(env,node.b())}
-    let usage=self.p.uses[e as usize];
-    let key=if usage&BVAR_MASK!=0{env}else if usage==0{0}else{self.h.env[env as usize].sub};
-    let cache=self.h.eval.get(e,key);if cache!=0{return Ok(cache)}
-    self.evaluate(e,env,key,node)
- }
- #[inline(always)]
- fn fixed<const N:usize>(&mut self,f:V,xs:&[V;N])->V{
-    if let App(..)=self.node(f){return self.apps(f,xs)}
-    self.reg(f,xs)
- }
- fn eval_call(&mut self,mut call:Expr,env:Env)->R<V>{
-    let last=self.eval(call.b(),env)?;
-    let mut p=self.p.expr(call.a());
-    if p.tag()!=APP{let f=self.eval(call.a(),env)?;return Ok(self.fixed(f,&[last]))}
-    let b=self.eval(p.b(),env)?;
-    let mut f=p.a();
-    p=self.p.expr(f);
-    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.fixed(head,&[b,last]))}
-    let c=self.eval(p.b(),env)?;
-    f=p.a();p=self.p.expr(f);
-    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.fixed(head,&[c,b,last]))}
-    let mut stack=[0;16];
-    stack[15]=last;stack[14]=b;stack[13]=c;call=p;
-    for at in (0..13).rev(){
-        stack[at]=self.eval(call.b(),env)?;
-        let f=call.a();
-        call=self.p.expr(f);
-        if call.tag()!=APP{
-            let head=self.eval(f,env)?;
-            return Ok(self.apps(head,&stack[at..]))
-        }
-    }
-    let mut tail=Args::from_slice(&stack);
-    tail.reverse();
-    loop{
-        tail.push(self.eval(call.b(),env)?);
-        let f=call.a();
-        call=self.p.expr(f);
-        if call.tag()!=APP{
-            let head=self.eval(f,env)?;
-            tail.reverse();
-            return Ok(self.apps(head,&tail))
-        }
-        if tail.len()>1_000_000{return Err(Error::unsupported("excessive application spine"))}
-    }
- }
- #[inline(never)]
- fn evaluate(&mut self,e:E,env:Env,key:Env,node:Expr)->R<V>{
-    let (a,b)=(node.a(),node.b());
-    self.start()?;
-    let val=match node.tag(){
-        CONST=>{
-            let d=self.decl(a)?;
-            let sub=self.h.env[env as usize].sub;
-            require!(self.p.lists.get(d.params).len()==self.p.lists.get(b).len(),"incorrect universe arity for {}",self.p.names.display(a));
-            let us=self.h.levels.apply(self.p,b,sub)?;
-            Const(a,us)
-        }
-        SORT=>Sort(self.h.levels.instantiate(self.p,b,self.h.env[env as usize].sub)?),
-        APP=>{
-            let v=self.eval_call(node,env)?;
-            self.depth-=1;
-            self.h.eval.put(e,key,v);
-            return Ok(v)
-        }
-        LAM=>Lam(self.eval(a,env)?,self.capture(b,env)?),
-        PI=>Pi(self.eval(a,env)?,self.capture(b,env)?),
-        LET=>{
-            let (ty,x)=self.p.lets[a as usize];
-            let ty=self.eval(ty,env)?;let v=self.eval(x,env)?;
-            let env2=self.push(env,v);
-            Let(ty,v,self.eval(b,env2)?)
-        }
-        NAT if a==0=>Small(b as u64),
-        NAT=>{
-            let n=&self.p.big[b as usize];
-            if let Some(k)=num_traits::ToPrimitive::to_u64(n){Small(k)}else{
-                Big(b|ABS)
-            }
-        }
-        STR=>Str(b),
-        PROJ=>{let (n,i)=self.p.projections[a as usize];Proj(n,i,self.eval(b,env)?)}
-        _=>invalid!("missing expression")
-    };
-    self.depth-=1;
-    let v=self.v(val);
-    self.h.eval.put(e,key,v);Ok(v)
- }
- // A binder in a synthesized type abstracts an already checked local.
- // Free variables are globally fresh within the heap. An older term cannot
- // contain this local and can be shared without a traversal.
- fn replace(&mut self,v:V,local:V,arg:V)->R<V>{
-    if v==local{return Ok(arg)}
-    if v<local||arg==local{return Ok(v)}
-    if let Local(i,_)=self.node(local)&&absent(self.top(v),i){return Ok(v)}
-    if let Some(&r)=self.h.replaced.get(&(v,local,arg)){return Ok(r)}
-    self.start()?;
-    let t=match self.node(v){
-        App(f,..)=>{
-            let mut xs=self.args(v);
-            let g=self.replace(f,local,arg)?;
-            for x in &mut xs{*x=self.replace(*x,local,arg)?}
-            let r=self.apps(g,&xs);
-            self.depth-=1;
-            self.h.replaced.insert((v,local,arg),r);
-            return Ok(r)
-        }
-        Proj(n,i,x)=>Proj(n,i,self.replace(x,local,arg)?),
-        Lam(d,s)=>Lam(self.replace(d,local,arg)?,self.replace_scope(s,local,arg)?),
-        Pi(d,s)=>Pi(self.replace(d,local,arg)?,self.replace_scope(s,local,arg)?),
-        Let(d,x,b)=>Let(self.replace(d,local,arg)?,self.replace(x,local,arg)?,self.replace(b,local,arg)?),
-        t=>t,
-    };
-    self.depth-=1;
-    let r=self.v(t);
-    self.h.replaced.insert((v,local,arg),r);
-    Ok(r)
- }
- // Conservative occurrence query used solely to avoid capture. A delayed
- // source term can only mention a local through its saved environment.
- fn captures(&self,v:V,y:V)->bool{
-    if v<=y{return v==y}
-    let Local(i,_)=self.node(y) else{unreachable!()};
-    if absent(self.top(v),i){return false}
-    let mut todo:Args=smallvec::smallvec![v];
-    let mut seen=rustc_hash::FxHashSet::default();
-    while let Some(t)=todo.pop(){
-        if t==y{return true}
-        if t<y||!seen.insert(t){continue}
-        match self.node(t){
-            App(f,..)=>{todo.push(f);todo.extend_from_slice(self.slice(t))},Proj(_,_,a)=>todo.push(a),
-            Let(d,x,b)=>todo.extend([d,x,b]),
-            Lam(d,s)|Pi(d,s)=>{
-                todo.push(d);
-                if s.0&ABS!=0{if s.0&!ABS!=y{todo.push(s.1)}}
-                else{
-                    let mut env=s.1;
-                    while self.h.env[env as usize].slot!=0{
-                        let e=self.h.env[env as usize];
-                        todo.push(e.slot);env=e.tail
-                    }
+            let mut first = None;
+            let mut spans = Vec::new();
+            for j in joins {
+                let result = j
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::internal("thread panicked".to_string())));
+                match result {
+                    Err(e) if first.is_none() => first = Some(e),
+                    Ok(span) if span.count != 0 => spans.push(span),
+                    _ => {}
                 }
             }
-            _=>{}
+            first.map_or(Ok(spans), Err)
+        })
+    }
+}
+
+impl Check<'_> {
+    // Big-index bit 31 selects a read-only numeral in the source arena.
+    // Computed numerals live in this worker and cannot cross a heap clear.
+    #[inline]
+    fn big(&self, i: u32) -> &BigUint {
+        if i & ABS != 0 {
+            &self.p.big[(i & !ABS) as usize]
+        } else {
+            &self.h.big[i as usize]
         }
     }
-    false
- }
- fn replace_scope(&mut self,s:Scope,x:V,a:V)->R<Scope>{
-    if s.0&ABS!=0{
-        let y=s.0&!ABS;
-        if x==y{return Ok(s)}
-        // A binder token is a placeholder. Its updated domain is on
-        // the Pi/Lam node. Rename only to avoid capturing the argument.
-        if !self.captures(a,y){return Ok(Scope(s.0,self.replace(s.1,x,a)?))}
-        // Alpha-rename dependent binders along with their domain.
-        let Local(_,ty)=self.node(y) else{unreachable!()};
-        let d=self.replace(ty,x,a)?;
-        let z=self.local(d);
-        let t=self.replace(s.1,y,z)?;
-        return Ok(Scope(ABS|z,self.replace(t,x,a)?))
+    #[inline]
+    fn node(&self, v: V) -> Val {
+        self.h.val[v as usize]
     }
-    let mut env=s.1;
-    let mut args=Args::new();
-    while self.h.env[env as usize].slot!=0{
-        let e=self.h.env[env as usize];
-        args.push(self.replace(e.slot,x,a)?);
-        env=e.tail;
+    #[inline]
+    fn v(&mut self, t: Val) -> V {
+        if let Some(v) = self.h.ids.insert(&self.h.val, t) {
+            return v;
+        }
+        let i = self.h.val.len() as V;
+        let top = match t {
+            Local(i, ty) => merge(self.top(ty), mark(i)),
+            App(..) => unreachable!(),
+            Proj(_, _, x) => self.top(x),
+            Pi(d, s) | Lam(d, s) => merge(self.top(d), self.scope_top(s)),
+            Let(d, x, b) => merge(merge(self.top(d), self.top(x)), self.top(b)),
+            _ => 0,
+        };
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.val.push(t);
+        i
     }
-    for &k in args.iter().rev(){env=self.push(env,k)}
-    Ok(Scope(s.0,env))
- }
- fn describe(&self,v:V,depth:u8)->String {
-    if depth==0{return format!("#{v}")}
-    match self.node(v) {
-        Const(n,_)=>self.p.names.display(n),
-        App(f,..)=>format!("({} {})",self.describe(f,depth-1),self.slice(v).iter().take(8).map(|&x|self.describe(x,depth-1)).collect::<Vec<_>>().join(" ")),
-        Local(i,_)=>format!("x{i}"),
-        Proj(n,i,x)=>format!("{}.{} {}",self.p.names.display(n),i,self.describe(x,depth-1)),
-        Let(_,_,b)=>self.describe(b,depth-1),
-        t=>format!("{t:?}")
+    #[inline]
+    fn app(&mut self, a: V, b: V) -> V {
+        self.apps(a, &[b])
     }
- }
+    #[inline]
+    fn apps(&mut self, f: V, xs: &[V]) -> V {
+        if xs.is_empty() {
+            return f;
+        }
+        if let App(g, ..) = self.node(f) {
+            let mut args = self.args(f);
+            args.extend_from_slice(xs);
+            return self.spine(g, &args);
+        }
+        self.spine(f, xs)
+    }
+    // Applications carry their whole spine. Interning one call avoids
+    // constructing and then immediately taking apart its partial applications.
+    fn spine(&mut self, f: V, xs: &[V]) -> V {
+        self.reg(f, xs)
+    }
+    #[inline(always)]
+    fn reg(&mut self, f: V, xs: &[V]) -> V {
+        let mut hash = f;
+        for &x in xs {
+            hash = index::fold(hash, x);
+        }
+        let n = xs.len() as u32;
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(v)=self.h.ids.register(id,index::mix(hash,n),|j|{
+        matches!(vals[j],App(g,start,k) if f==g && n==k && *xs==args[start as usize..(start+k)as usize])
+    }){return v}
+        let mut top = self.top(f);
+        for &x in xs {
+            top = merge(top, self.top(x))
+        }
+        let start = self.h.args.len() as u32;
+        self.h.args.extend_from_slice(xs);
+        self.h.val.push(App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        id as V
+    }
+    fn local(&mut self, t: V) -> V {
+        self.h.unique += 1;
+        self.v(Local(ABS | self.h.unique, t))
+    }
+    #[inline]
+    fn top(&self, v: V) -> u32 {
+        self.h.memo[v as usize].top
+    }
+    #[inline]
+    fn scope_top(&self, s: Scope) -> u32 {
+        if s.0 & ABS != 0 {
+            merge(self.top(s.1), self.top(s.0 & !ABS))
+        } else {
+            self.h.env[s.1 as usize].top
+        }
+    }
+    // A common fresh local must avoid both operands as well as the domain.
+    #[inline]
+    fn eigen(&mut self, domain: V, top: u32) -> V {
+        let used = merge(top, self.top(domain));
+        self.v(Local(locals::fresh(used, domain), domain))
+    }
+    fn abstract_pi(&mut self, x: V, b: V) -> V {
+        let Local(_, ty) = self.node(x) else {
+            unreachable!()
+        };
+        self.v(Pi(ty, Scope(ABS | x, b)))
+    }
+    fn pis(&mut self, xs: &[V], mut t: V) -> V {
+        for &x in xs.iter().rev() {
+            t = self.abstract_pi(x, t)
+        }
+        t
+    }
+    fn lams(&mut self, xs: &[V], mut t: V) -> V {
+        for &x in xs.iter().rev() {
+            t = self.abstract_lam(x, t)
+        }
+        t
+    }
+    fn abstract_lam(&mut self, x: V, b: V) -> V {
+        let Local(_, ty) = self.node(x) else {
+            unreachable!()
+        };
+        self.v(Lam(ty, Scope(ABS | x, b)))
+    }
+    #[inline]
+    fn binding(&mut self, b: Binding) -> Env {
+        let id = self.h.env.len() as Env;
+
+        self.h.env.push(b);
+        id
+    }
+    fn root(&mut self, params: List, us: List) -> Env {
+        if params == 0 && us == 0 {
+            return 0;
+        }
+        let sub = self.h.levels.bind(params, us);
+        if self.h.roots.len() <= sub as usize {
+            let env = self.binding(Binding {
+                tail: 0,
+                slot: 0,
+                jump: 0,
+                sub,
+                pad: 0,
+                top: 0,
+            });
+            self.h.roots.resize(sub as usize + 1, 0);
+            self.h.roots[sub as usize] = env;
+            return env;
+        }
+        self.h.roots[sub as usize]
+    }
+    fn fresh(&mut self, d: Decl) -> (List, Env) {
+        let args = self.h.levels.fresh(self.p, d.params);
+        (args, self.root(d.params, args))
+    }
+    #[inline]
+    fn push(&mut self, env: Env, x: V) -> Env {
+        // The placeholder extension is especially common. Keep its exact
+        // child on its parent instead of probing the general environment index.
+        if x == 1 {
+            let v = self.h.env[env as usize].pad;
+            if v != 0 {
+                return v;
+            }
+        } else {
+            let key = u64::from(x) | (u64::from(env) << 32);
+            let hash = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32;
+            let nodes = &self.h.env;
+            if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
+                nodes[i].tail == env && nodes[i].slot == x
+            }) {
+                return id;
+            }
+        }
+        // Keep one four-binder skip link. Empty environments link to zero.
+        let rows = &self.h.env;
+        let parent = rows[env as usize];
+        let jump = rows[rows[parent.tail as usize].tail as usize].tail;
+        let b = Binding {
+            tail: env,
+            slot: x,
+            sub: parent.sub,
+            jump,
+            pad: 0,
+            top: merge(parent.top, self.top(x)),
+        };
+        if x == 1 {
+            self.h.env[env as usize].pad = self.h.env.len() as u32;
+        }
+        self.binding(b)
+    }
+    #[inline]
+    fn extend(&mut self, env: Env, x: V, body: E) -> Env {
+        match self.p.uses[body as usize] & BVAR_MASK {
+            0 => self.h.roots[self.h.env[env as usize].sub as usize],
+            mask if mask & 1 == 0 => self.push(env, 1),
+            _ => self.push(env, x),
+        }
+    }
+    fn inst(&mut self, s: Scope, arg: V) -> R<V> {
+        if s.0 & ABS != 0 {
+            return self.replace(s.1, s.0 & !ABS, arg);
+        }
+        let env = self.extend(s.1, arg, s.0);
+        self.eval(s.0, env)
+    }
+    #[inline(always)]
+    fn head(&self, v: V) -> V {
+        if let App(f, ..) = self.node(v) { f } else { v }
+    }
+    #[inline]
+    fn slice(&self, v: V) -> &[V] {
+        if let App(_, start, n) = self.node(v) {
+            &self.h.args[start as usize..(start + n) as usize]
+        } else {
+            &[]
+        }
+    }
+    #[inline]
+    fn args(&self, v: V) -> Args {
+        Args::from_slice(self.slice(v))
+    }
+    fn start(&mut self) -> R<()> {
+        self.steps += 1;
+        if self.steps >= self.budget {
+            return Err(Error::unsupported("speculation budget"));
+        }
+        if self.steps > 800_000_000
+            || self.depth >= 65536
+            || self.h.val.len() > 12_000_000
+            || self.h.args.len() > 100_000_000
+        {
+            return Err(Error::unsupported(format!(
+                "kernel work limit ({} values, {} steps, {} deep)",
+                self.h.val.len(),
+                self.steps,
+                self.depth
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+    fn decl(&self, n: Name) -> R<Decl> {
+        let ix = self.p.by_name[n as usize];
+        require!(
+            ix < self.limit,
+            "unavailable constant {}",
+            self.p.names.display(n)
+        );
+        Ok(self.p.decls[ix as usize])
+    }
+    #[inline]
+    fn slot(&self, mut env: Env, i: u32) -> R<V> {
+        if i >= env {
+            invalid!("loose bound variable {i}")
+        }
+        for _ in 0..i / 4 {
+            env = self.h.env[env as usize].jump
+        }
+        for _ in 0..i % 4 {
+            env = self.h.env[env as usize].tail
+        }
+        let v = self.h.env[env as usize].slot;
+        require!(v != 0, "loose bound variable {i}");
+        Ok(v)
+    }
+    fn free_mask(&mut self, e: E, depth: u16) -> u128 {
+        let small = self.p.uses[e as usize] & BVAR_MASK;
+        if small & HIGH == 0 {
+            return small as u128;
+        }
+        if depth == 0 {
+            return u128::MAX;
+        }
+        // Collisions in a small direct-mapped table can turn an otherwise
+        // linear traversal of a DAG into repeated tree walks. Exhaustion just
+        // keeps the complete environment, never drops a necessary binding.
+        if self.h.free_budget == 0 {
+            return u128::MAX;
+        }
+        self.h.free_budget -= 1;
+        let bucket = (e & 32767) as usize;
+        let (prior, m) = self.h.free[bucket];
+        if prior == e + 1 {
+            return m;
+        }
+        let node = self.p.expr(e);
+        let (a, b) = (node.a(), node.b());
+        let outer = |m| if m == u128::MAX { m } else { m >> 1 };
+        let mask = match node.tag() {
+            BVAR => {
+                if b < 127 {
+                    1 << b
+                } else {
+                    u128::MAX
+                }
+            }
+            APP => self.free_mask(a, depth - 1) | self.free_mask(b, depth - 1),
+            PI | LAM => self.free_mask(a, depth - 1) | outer(self.free_mask(b, depth - 1)),
+            PROJ => self.free_mask(b, depth - 1),
+            LET => {
+                let (t, x) = self.p.lets[a as usize];
+                self.free_mask(t, depth - 1)
+                    | self.free_mask(x, depth - 1)
+                    | outer(self.free_mask(b, depth - 1))
+            }
+            _ => 0,
+        };
+        self.h.free[bucket] = (e + 1, mask);
+        mask
+    }
+    fn capture(&mut self, e: E, env: Env) -> R<Scope> {
+        if env == 0 {
+            return Ok(Scope(e, 0));
+        }
+        let needs = self.p.uses[e as usize];
+        let top = self.h.env[env as usize];
+        let sub = if needs >= OPEN_LEVELS { top.sub } else { 0 };
+        let mut scope = self.h.roots[sub as usize];
+        if top.slot == 0 || needs & BVAR_MASK < 2 {
+            return Ok(Scope(e, scope));
+        }
+        let mask = if needs & HIGH != 0 {
+            self.h.free_budget = 4096;
+            self.free_mask(e, 192)
+        } else {
+            (needs & BVAR_MASK) as u128
+        };
+        if mask == u128::MAX {
+            return Ok(Scope(e, env));
+        }
+        let mut fields = mask >> 1;
+        let mut old = env;
+        let mut xs = [0u32; 127];
+        let mut len = 0;
+        let mut last = 0;
+        while fields != 0 {
+            let row = self.h.env[old as usize];
+            require!(row.slot != 0, "escaping bound variable");
+            let slot = if fields & 1 == 0 { 1 } else { row.slot };
+            xs[len] = slot;
+            len += 1;
+            if slot != row.slot {
+                last = len;
+                scope = row.tail
+            }
+            old = row.tail;
+            fields >>= 1
+        }
+        if old != self.h.roots[sub as usize] {
+            last = len;
+            scope = self.h.roots[sub as usize]
+        } else if last == 0 {
+            return Ok(Scope(e, env));
+        }
+        for &x in xs[..last].iter().rev() {
+            scope = self.push(scope, x)
+        }
+        Ok(Scope(e, scope))
+    }
+    #[inline(always)]
+    fn eval(&mut self, e: E, env: Env) -> R<V> {
+        let node = self.p.expr(e);
+        if node.tag() == BVAR {
+            return self.slot(env, node.b());
+        }
+        let usage = self.p.uses[e as usize];
+        let key = if usage & BVAR_MASK != 0 {
+            env
+        } else if usage == 0 {
+            0
+        } else {
+            self.h.env[env as usize].sub
+        };
+        let cache = self.h.eval.get(e, key);
+        if cache != 0 {
+            return Ok(cache);
+        }
+        self.evaluate(e, env, key, node)
+    }
+    #[inline(always)]
+    fn fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
+        if let App(..) = self.node(f) {
+            return self.apps(f, xs);
+        }
+        self.reg(f, xs)
+    }
+    fn eval_call(&mut self, mut call: Expr, env: Env) -> R<V> {
+        let last = self.eval(call.b(), env)?;
+        let mut p = self.p.expr(call.a());
+        if p.tag() != APP {
+            let f = self.eval(call.a(), env)?;
+            return Ok(self.fixed(f, &[last]));
+        }
+        let b = self.eval(p.b(), env)?;
+        let mut f = p.a();
+        p = self.p.expr(f);
+        if p.tag() != APP {
+            let head = self.eval(f, env)?;
+            return Ok(self.fixed(head, &[b, last]));
+        }
+        let c = self.eval(p.b(), env)?;
+        f = p.a();
+        p = self.p.expr(f);
+        if p.tag() != APP {
+            let head = self.eval(f, env)?;
+            return Ok(self.fixed(head, &[c, b, last]));
+        }
+        let mut stack = [0; 16];
+        stack[15] = last;
+        stack[14] = b;
+        stack[13] = c;
+        call = p;
+        for at in (0..13).rev() {
+            stack[at] = self.eval(call.b(), env)?;
+            let f = call.a();
+            call = self.p.expr(f);
+            if call.tag() != APP {
+                let head = self.eval(f, env)?;
+                return Ok(self.apps(head, &stack[at..]));
+            }
+        }
+        let mut tail = Args::from_slice(&stack);
+        tail.reverse();
+        loop {
+            tail.push(self.eval(call.b(), env)?);
+            let f = call.a();
+            call = self.p.expr(f);
+            if call.tag() != APP {
+                let head = self.eval(f, env)?;
+                tail.reverse();
+                return Ok(self.apps(head, &tail));
+            }
+            if tail.len() > 1_000_000 {
+                return Err(Error::unsupported("excessive application spine"));
+            }
+        }
+    }
+    #[inline(never)]
+    fn evaluate(&mut self, e: E, env: Env, key: Env, node: Expr) -> R<V> {
+        let (a, b) = (node.a(), node.b());
+        self.start()?;
+        let val = match node.tag() {
+            CONST => {
+                let d = self.decl(a)?;
+                let sub = self.h.env[env as usize].sub;
+                require!(
+                    self.p.lists.get(d.params).len() == self.p.lists.get(b).len(),
+                    "incorrect universe arity for {}",
+                    self.p.names.display(a)
+                );
+                let us = self.h.levels.apply(self.p, b, sub)?;
+                Const(a, us)
+            }
+            SORT => Sort(
+                self.h
+                    .levels
+                    .instantiate(self.p, b, self.h.env[env as usize].sub)?,
+            ),
+            APP => {
+                let v = self.eval_call(node, env)?;
+                self.depth -= 1;
+                self.h.eval.put(e, key, v);
+                return Ok(v);
+            }
+            LAM => Lam(self.eval(a, env)?, self.capture(b, env)?),
+            PI => Pi(self.eval(a, env)?, self.capture(b, env)?),
+            LET => {
+                let (ty, x) = self.p.lets[a as usize];
+                let ty = self.eval(ty, env)?;
+                let v = self.eval(x, env)?;
+                let env2 = self.push(env, v);
+                Let(ty, v, self.eval(b, env2)?)
+            }
+            NAT if a == 0 => Small(b as u64),
+            NAT => {
+                let n = &self.p.big[b as usize];
+                if let Some(k) = num_traits::ToPrimitive::to_u64(n) {
+                    Small(k)
+                } else {
+                    Big(b | ABS)
+                }
+            }
+            STR => Str(b),
+            PROJ => {
+                let (n, i) = self.p.projections[a as usize];
+                Proj(n, i, self.eval(b, env)?)
+            }
+            _ => invalid!("missing expression"),
+        };
+        self.depth -= 1;
+        let v = self.v(val);
+        self.h.eval.put(e, key, v);
+        Ok(v)
+    }
+    // A binder in a synthesized type abstracts an already checked local.
+    // Free variables are globally fresh within the heap. An older term cannot
+    // contain this local and can be shared without a traversal.
+    fn replace(&mut self, v: V, local: V, arg: V) -> R<V> {
+        if v == local {
+            return Ok(arg);
+        }
+        if v < local || arg == local {
+            return Ok(v);
+        }
+        if let Local(i, _) = self.node(local)
+            && absent(self.top(v), i)
+        {
+            return Ok(v);
+        }
+        if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
+            return Ok(r);
+        }
+        self.start()?;
+        let t = match self.node(v) {
+            App(f, ..) => {
+                let mut xs = self.args(v);
+                let g = self.replace(f, local, arg)?;
+                for x in &mut xs {
+                    *x = self.replace(*x, local, arg)?
+                }
+                let r = self.apps(g, &xs);
+                self.depth -= 1;
+                self.h.replaced.insert((v, local, arg), r);
+                return Ok(r);
+            }
+            Proj(n, i, x) => Proj(n, i, self.replace(x, local, arg)?),
+            Lam(d, s) => Lam(
+                self.replace(d, local, arg)?,
+                self.replace_scope(s, local, arg)?,
+            ),
+            Pi(d, s) => Pi(
+                self.replace(d, local, arg)?,
+                self.replace_scope(s, local, arg)?,
+            ),
+            Let(d, x, b) => Let(
+                self.replace(d, local, arg)?,
+                self.replace(x, local, arg)?,
+                self.replace(b, local, arg)?,
+            ),
+            t => t,
+        };
+        self.depth -= 1;
+        let r = self.v(t);
+        self.h.replaced.insert((v, local, arg), r);
+        Ok(r)
+    }
+    // Conservative occurrence query used solely to avoid capture. A delayed
+    // source term can only mention a local through its saved environment.
+    fn captures(&self, v: V, y: V) -> bool {
+        if v <= y {
+            return v == y;
+        }
+        let Local(i, _) = self.node(y) else {
+            unreachable!()
+        };
+        if absent(self.top(v), i) {
+            return false;
+        }
+        let mut todo: Args = smallvec::smallvec![v];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(t) = todo.pop() {
+            if t == y {
+                return true;
+            }
+            if t < y || !seen.insert(t) {
+                continue;
+            }
+            match self.node(t) {
+                App(f, ..) => {
+                    todo.push(f);
+                    todo.extend_from_slice(self.slice(t))
+                }
+                Proj(_, _, a) => todo.push(a),
+                Let(d, x, b) => todo.extend([d, x, b]),
+                Lam(d, s) | Pi(d, s) => {
+                    todo.push(d);
+                    if s.0 & ABS != 0 {
+                        if s.0 & !ABS != y {
+                            todo.push(s.1)
+                        }
+                    } else {
+                        let mut env = s.1;
+                        while self.h.env[env as usize].slot != 0 {
+                            let e = self.h.env[env as usize];
+                            todo.push(e.slot);
+                            env = e.tail
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    fn replace_scope(&mut self, s: Scope, x: V, a: V) -> R<Scope> {
+        if s.0 & ABS != 0 {
+            let y = s.0 & !ABS;
+            if x == y {
+                return Ok(s);
+            }
+            // A binder token is a placeholder. Its updated domain is on
+            // the Pi/Lam node. Rename only to avoid capturing the argument.
+            if !self.captures(a, y) {
+                return Ok(Scope(s.0, self.replace(s.1, x, a)?));
+            }
+            // Alpha-rename dependent binders along with their domain.
+            let Local(_, ty) = self.node(y) else {
+                unreachable!()
+            };
+            let d = self.replace(ty, x, a)?;
+            let z = self.local(d);
+            let t = self.replace(s.1, y, z)?;
+            return Ok(Scope(ABS | z, self.replace(t, x, a)?));
+        }
+        let mut env = s.1;
+        let mut args = Args::new();
+        while self.h.env[env as usize].slot != 0 {
+            let e = self.h.env[env as usize];
+            args.push(self.replace(e.slot, x, a)?);
+            env = e.tail;
+        }
+        for &k in args.iter().rev() {
+            env = self.push(env, k)
+        }
+        Ok(Scope(s.0, env))
+    }
+    fn describe(&self, v: V, depth: u8) -> String {
+        if depth == 0 {
+            return format!("#{v}");
+        }
+        match self.node(v) {
+            Const(n, _) => self.p.names.display(n),
+            App(f, ..) => format!(
+                "({} {})",
+                self.describe(f, depth - 1),
+                self.slice(v)
+                    .iter()
+                    .take(8)
+                    .map(|&x| self.describe(x, depth - 1))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Local(i, _) => format!("x{i}"),
+            Proj(n, i, x) => format!(
+                "{}.{} {}",
+                self.p.names.display(n),
+                i,
+                self.describe(x, depth - 1)
+            ),
+            Let(_, _, b) => self.describe(b, depth - 1),
+            t => format!("{t:?}"),
+        }
+    }
 }

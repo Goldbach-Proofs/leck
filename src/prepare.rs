@@ -40,7 +40,7 @@ pub(crate) struct Node {
 }
 
 pub(crate) struct Plan {
-    pub kernel:crate::Kernel,
+    pub kernel: crate::Kernel,
     pub targets: Vec<String>,
     pub nodes: Vec<Node>,
     pub sysroot: PathBuf,
@@ -77,7 +77,7 @@ impl Plan {
         req: &VerifyRequest,
         selected: Option<&Path>,
         staging: Option<&Path>,
-        kernel:crate::Kernel,
+        kernel: crate::Kernel,
     ) -> Result<Self> {
         ensure!(
             req.jobs > 0 && req.threads_per_module > 0,
@@ -197,7 +197,7 @@ impl Plan {
             Some(directory) => tempfile::tempdir_in(directory)?,
             None => tempfile::tempdir()?,
         };
-        let nodes = make_nodes(scanned, (kernel,&baseline), &declared, &snapshots)?;
+        let nodes = make_nodes(scanned, (kernel, &baseline), &declared, &snapshots)?;
         ensure!(
             ws.targets
                 .iter()
@@ -223,7 +223,7 @@ impl Plan {
 
 fn make_nodes(
     graph: Vec<Scanned>,
-    authority: (crate::Kernel,&Baseline),
+    authority: (crate::Kernel, &Baseline),
     declared: &BTreeMap<&str, &Binding>,
     scratch: &TempDir,
 ) -> Result<Vec<Node>> {
@@ -291,7 +291,7 @@ pub(crate) fn compose_node(
     parts: Vec<PathBuf>,
     hashes: &[String],
     imports: Vec<Import>,
-    authority: (crate::Kernel,&Baseline),
+    authority: (crate::Kernel, &Baseline),
     nodes: &[Node],
     indices: &BTreeMap<String, usize>,
 ) -> Result<Node> {
@@ -315,7 +315,7 @@ pub(crate) fn compose_node(
             edges.push((imp, None));
         }
     }
-    let (kernel,base)=authority;
+    let (kernel, base) = authority;
     let key = hash(&serde_json::to_vec(&(
         kernel.schema(),
         LEAN_COMMIT,

@@ -1,234 +1,441 @@
 use super::*;
 
-impl Check<'_>{
- /// Alpha comparison for generated types. No unfolding and no proof
- /// irrelevance: projection fields and recursor rules must match exactly.
- pub(super) fn same_syntax(&mut self,a:V,b:V)->R<bool>{
-    if a==b{return Ok(true)}
-    self.start()?;
-    let ok=match (self.node(a),self.node(b)){
-        (Const(l,u),Const(r,v))=>l==r && self.h.levels.same_args(u,v)?,
-        (Sort(l),Sort(r))=>self.h.levels.eq(l,r)?,
-        (App(f,_,n),App(g,_,m))=>{
-            let mut ok=n==m&&self.same_syntax(f,g)?;
-            if ok{for i in 0..n as usize{
-                if !self.same_syntax(self.slice(a)[i],self.slice(b)[i])?{ok=false;break}
-            }}
-            ok
+impl Check<'_> {
+    /// Alpha comparison for generated types. No unfolding and no proof
+    /// irrelevance: projection fields and recursor rules must match exactly.
+    pub(super) fn same_syntax(&mut self, a: V, b: V) -> R<bool> {
+        if a == b {
+            return Ok(true);
         }
-        (Lam(d,s),Lam(e,t))|(Pi(d,s),Pi(e,t))=>{
-            if !self.same_syntax(d,e)?{false}else{
-                let x=if s.0&ABS!=0 {s.0&!ABS} else if t.0&ABS!=0 {t.0&!ABS} else {self.local(d)};
-                let l=self.inst(s,x)?;
-                let r=self.inst(t,x)?;
-                self.same_syntax(l,r)?
+        self.start()?;
+        let ok = match (self.node(a), self.node(b)) {
+            (Const(l, u), Const(r, v)) => l == r && self.h.levels.same_args(u, v)?,
+            (Sort(l), Sort(r)) => self.h.levels.eq(l, r)?,
+            (App(f, _, n), App(g, _, m)) => {
+                let mut ok = n == m && self.same_syntax(f, g)?;
+                if ok {
+                    for i in 0..n as usize {
+                        if !self.same_syntax(self.slice(a)[i], self.slice(b)[i])? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            }
+            (Lam(d, s), Lam(e, t)) | (Pi(d, s), Pi(e, t)) => {
+                if !self.same_syntax(d, e)? {
+                    false
+                } else {
+                    let x = if s.0 & ABS != 0 {
+                        s.0 & !ABS
+                    } else if t.0 & ABS != 0 {
+                        t.0 & !ABS
+                    } else {
+                        self.local(d)
+                    };
+                    let l = self.inst(s, x)?;
+                    let r = self.inst(t, x)?;
+                    self.same_syntax(l, r)?
+                }
+            }
+            (Let(d, x, t), Let(e, y, u)) => {
+                self.same_syntax(d, e)? && self.same_syntax(x, y)? && self.same_syntax(t, u)?
+            }
+            (Proj(n, i, x), Proj(m, j, y)) => n == m && i == j && self.same_syntax(x, y)?,
+            (Str(m), Str(n)) => self.p.strings[m as usize] == self.p.strings[n as usize],
+            (Big(m), Big(n)) => self.big(m) == self.big(n),
+            _ => false,
+        };
+        self.depth -= 1;
+        Ok(ok)
+    }
+    #[inline]
+    pub(super) fn eq(&mut self, a: V, b: V) -> R<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(&v) = self.h.equal.get(&key) {
+            return Ok(v);
+        }
+        self.start()?;
+        let before = self.steps;
+        let compared = self.compare(a, b);
+        if self.trace && self.steps - before > 100000 {
+            eprintln!(
+                "SLOW {} d{} {}:{} ~ {}:{} result {:?} budget {}",
+                self.steps - before,
+                self.depth,
+                self.describe(self.head(a), 1),
+                self.describe(a, 3),
+                self.describe(self.head(b), 1),
+                self.describe(b, 3),
+                compared.as_ref().ok(),
+                self.budget != u64::MAX
+            );
+        }
+        let yes = compared?;
+        self.depth -= 1;
+        if self.trace && !yes && self.steps < 500000 && self.depth < 70 {
+            eprintln!(
+                "NOT d{} {} {}..{} {}..{}",
+                self.depth,
+                self.steps,
+                a,
+                self.describe(a, 4),
+                b,
+                self.describe(b, 4)
+            )
+        }
+        self.h.equal.insert(key, yes);
+        Ok(yes)
+    }
+    fn eq_binders(&mut self, d: V, s: Scope, e: V, t: Scope) -> R<bool> {
+        if !self.eq(d, e)? {
+            return Ok(false);
+        }
+        let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));
+        let l = self.inst(s, x)?;
+        let r = self.inst(t, x)?;
+        self.eq(l, r)
+    }
+    // Try a potentially costly congruence step, then change direction if it
+    // did not settle quickly. Interrupted comparisons are never memoized.
+    fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+        if self.budget != u64::MAX {
+            return if congr {
+                self.eq_args(a, b).map(Some)
+            } else {
+                Ok(None)
+            };
+        }
+        let depth = self.depth;
+        self.budget = self.steps + 3072;
+        let r = if congr {
+            self.eq_args(a, b)
+        } else {
+            self.eq(a, b)
+        };
+        let expired = self.steps >= self.budget;
+        self.budget = u64::MAX;
+        self.depth = depth;
+        if expired { Ok(None) } else { r.map(Some) }
+    }
+    // Both applications have the same head. After conversion succeeds for
+    // the prefix, the next arguments necessarily have convertible types. If
+    // the argument inhabits Prop there is no need to compare proof terms.
+    fn proof_argument(&mut self, x: V) -> R<bool> {
+        match self.node(self.head(x)) {
+            Const(n, _) => match self.p.get(n).map(|d| d.kind) {
+                Some(Kind::Thm(_)) => return Ok(true),
+                Some(Kind::Ind(_)) => return Ok(false),
+                _ => {}
+            },
+            Sort(_) | Small(_) | Big(_) | Str(_) | Pi(..) => return Ok(false),
+            _ => {}
+        }
+        let ty = self.known_type(x)?;
+        if matches!(self.node(ty), Sort(_)) {
+            return Ok(false);
+        }
+        self.prop(ty)
+    }
+    fn eq_args(&mut self, a: V, b: V) -> R<bool> {
+        let f = self.head(a);
+        let g = self.head(b);
+        let n = self.slice(a).len();
+        if n != self.slice(b).len() {
+            return Ok(false);
+        }
+        if f != g {
+            match (self.node(f), self.node(g)) {
+                (Const(k, u), Const(l, v)) if k == l && self.h.levels.same_args(u, v)? => {}
+                (Proj(k, i, x), Proj(l, j, y)) if k == l && i == j && self.eq(x, y)? => {}
+                _ => return Ok(false),
             }
         }
-        (Let(d,x,t),Let(e,y,u))=>self.same_syntax(d,e)?&&self.same_syntax(x,y)?&&self.same_syntax(t,u)?,
-        (Proj(n,i,x),Proj(m,j,y))=>n==m&&i==j&&self.same_syntax(x,y)?,
-        (Str(m),Str(n))=>self.p.strings[m as usize]==self.p.strings[n as usize],
-        (Big(m),Big(n))=>self.big(m)==self.big(n),
-        _=>false,
-    };
-    self.depth-=1;Ok(ok)
- }
- #[inline]pub(super) fn eq(&mut self,a:V,b:V)->R<bool>{
-    if a==b {return Ok(true)}
-    let key=(a.min(b),a.max(b));
-    if let Some(&v)=self.h.equal.get(&key){return Ok(v)}
-    self.start()?;
-    let before=self.steps;
-    let compared=self.compare(a,b);
-    if self.trace && self.steps-before>100000{
-        eprintln!("SLOW {} d{} {}:{} ~ {}:{} result {:?} budget {}",self.steps-before,self.depth,self.describe(self.head(a),1),self.describe(a,3),self.describe(self.head(b),1),self.describe(b,3),compared.as_ref().ok(),self.budget!=u64::MAX);
-    }
-    let yes=compared?;
-    self.depth-=1;
-    if self.trace&&!yes&&self.steps<500000 &&self.depth<70{eprintln!("NOT d{} {} {}..{} {}..{}",self.depth,self.steps,a,self.describe(a,4),b,self.describe(b,4))}
-    self.h.equal.insert(key,yes);
-    Ok(yes)
- }
- fn eq_binders(&mut self,d:V,s:Scope,e:V,t:Scope)->R<bool>{
-    if !self.eq(d,e)?{return Ok(false)}
-    let x=self.eigen(d,merge(self.scope_top(s),self.scope_top(t)));
-    let l=self.inst(s,x)?;
-    let r=self.inst(t,x)?;
-    self.eq(l,r)
- }
- // Try a potentially costly congruence step, then change direction if it
- // did not settle quickly. Interrupted comparisons are never memoized.
- fn speculate(&mut self,a:V,b:V,congr:bool)->R<Option<bool>>{
-    if self.budget!=u64::MAX {return if congr{self.eq_args(a,b).map(Some)}else{Ok(None)}}
-    let depth=self.depth;
-    self.budget=self.steps+3072;
-    let r=if congr{self.eq_args(a,b)}else{self.eq(a,b)};
-    let expired=self.steps>=self.budget;
-    self.budget=u64::MAX;
-    self.depth=depth;
-    if expired{Ok(None)}else{r.map(Some)}
- }
- // Both applications have the same head. After conversion succeeds for
- // the prefix, the next arguments necessarily have convertible types. If
- // the argument inhabits Prop there is no need to compare proof terms.
- fn proof_argument(&mut self,x:V)->R<bool>{
-    match self.node(self.head(x)){
-        Const(n,_)=>match self.p.get(n).map(|d|d.kind){
-            Some(Kind::Thm(_))=>return Ok(true),
-            Some(Kind::Ind(_))=>return Ok(false),
-            _=>{}
-        }
-        Sort(_)|Small(_)|Big(_)|Str(_)|Pi(..)=>return Ok(false),
-        _=>{}
-    }
-    let ty=self.known_type(x)?;
-    if matches!(self.node(ty),Sort(_)){return Ok(false)}
-    self.prop(ty)
- }
- fn eq_args(&mut self,a:V,b:V)->R<bool>{
-    let f=self.head(a);let g=self.head(b);
-    let n=self.slice(a).len();
-    if n!=self.slice(b).len(){return Ok(false)}
-    if f!=g{
-        match (self.node(f),self.node(g)){
-            (Const(k,u),Const(l,v)) if k==l&&self.h.levels.same_args(u,v)?=>{}
-            (Proj(k,i,x),Proj(l,j,y)) if k==l&&i==j&&self.eq(x,y)?=>{}
-            _=>return Ok(false),
-        }
-    }
-    for i in 0..n{
-        let x=self.slice(a)[i];let y=self.slice(b)[i];
-        if x==y||self.proof_argument(x)?{continue}
-        if !self.eq(x,y)?{return Ok(false)}
-    }
-    Ok(true)
- }
- fn compare(&mut self,mut a:V,mut b:V)->R<bool>{
-    if self.steps>=3072 && self.budget==u64::MAX && self.top(a)==0 && self.top(b)==0 &&
-        matches!((self.node(a),self.node(b)),(Const(_,0),App(..))|(App(..),Const(_,0))|(Const(_,0),Const(_,0))) &&
-        self.delta_height(a).is_some() && self.delta_height(b).is_some(){
-        let t=self.known_type(a)?;
-        if let Const(k,_)=self.node(self.head(t)) && self.structure(k).is_some() &&
-            self.known_type(b)?==t && self.separated(a,b) {return Ok(false)}
-    }
-    let mut proof_tested=false;
-    let mut observed=false;
-    let mut path:SmallVec<[(V,V);12]>=SmallVec::new();
-    loop {
-        if a==b{return Ok(true)}
-        match (self.node(a),self.node(b)){
-            (Sort(l),Sort(r))=>return self.h.levels.eq(l,r),
-            (Pi(d,s),Pi(e,t))|(Lam(d,s),Lam(e,t))=>return self.eq_binders(d,s,e,t),
-            (Small(i),Small(j))=>return Ok(i==j),
-            (Big(i),Big(j))=>return Ok(self.big(i)==self.big(j)),
-            (Str(i),Str(j))=>return Ok(self.p.strings[i as usize]==self.p.strings[j as usize]),
-            // There is no competing unfolding for a common inductive
-            // type constructor. A speculative check here would interrupt
-            // closed computations, then repeat them in the general path.
-            (App(f,..),App(g,..)) if f==g && self.budget==u64::MAX &&
-                matches!(self.node(f), Const(k,_) if self.p.ind(k).is_some()) => return self.eq_args(a,b),
-            (App(..),App(..)) if self.head(a)==self.head(b) && !matches!(self.node(self.head(a)),Lam(..)|Let(..)) &&
-                self.speculate(a,b,true)?==Some(true)=>return Ok(true),
-            (Proj(n,i,x),Proj(m,j,y)) if n==m && i==j && self.speculate(x,y,false)?==Some(true)=>return Ok(true),
-            _=>{}
-        }
-        // Unfolding two different wrappers can expose a common application
-        // at different depths. Compare against the other side's frontier
-        // before forcing a large recursor past the common head.
-        if self.budget==u64::MAX {
-            for &(l,r) in path.iter().rev(){
-                if l==b||r==a{return Ok(true)}
-                if l!=a && self.head(l)==self.head(b)&&matches!(self.node(b),App(..))
-                    && self.speculate(l,b,true)?==Some(true){return Ok(true)}
-                if r!=b && self.head(r)==self.head(a)&&matches!(self.node(a),App(..))
-                    && self.speculate(a,r,true)?==Some(true){return Ok(true)}
+        for i in 0..n {
+            let x = self.slice(a)[i];
+            let y = self.slice(b)[i];
+            if x == y || self.proof_argument(x)? {
+                continue;
             }
-            if path.len()<32 {path.push((a,b))}
-        }
-        if !observed && self.budget==u64::MAX {
-            if self.scalar(a)&&matches!(self.node(b),App(..)|Let(..)|Proj(..))&&self.top(b)==0 &&
-                {observed=true;true} && let Some(v)=self.compute(b)? && v!=b {b=v;continue}
-            if self.scalar(b)&&matches!(self.node(a),App(..)|Let(..)|Proj(..))&&self.top(a)==0 &&
-                {observed=true;true} && let Some(v)=self.compute(a)? && v!=a {a=v;continue}
-        }
-        if self.trace && (self.steps<500000 && self.depth<70 || self.depth>=256 && self.depth%2048<4) {eprintln!("{} d{} {}.{}:{} =? {}.{}:{}",self.steps,self.depth,a,self.describe(self.head(a),2),self.describe(a,4),b,self.describe(self.head(b),2),self.describe(b,4));}
-        if !proof_tested && !matches!(self.node(a),Sort(_)|Pi(..)|Small(_)|Big(_)|Str(_)) &&
-                            !matches!(self.node(b),Sort(_)|Pi(..)|Small(_)|Big(_)|Str(_)){
-            proof_tested=true;
-            let t=self.known_type(a)?;
-            if self.prop(t)?{
-                let s=self.known_type(b)?;
-                return self.eq(t,s)
+            if !self.eq(x, y)? {
+                return Ok(false);
             }
         }
-        let left=self.core(a)?;
-        let right=self.core(b)?;
-        if left!=a||right!=b{a=left;b=right;continue}
-        match (self.node(a),self.node(b)){
-            (Lam(d,s),_)=>return self.eta(d,s,b),
-            (_,Lam(d,s))=>return self.eta(d,s,a),
-            _=>{}
-        }
-        let (ha,hb)=(self.delta_height(a),self.delta_height(b));
-        let na=self.numeric(a);
-        let nb=self.numeric(b);
-        if na&&!nb&&hb.is_some(){b=self.delta(b)?;continue}
-        if nb&&!na&&ha.is_some(){a=self.delta(a)?;continue}
-        if na && let Some(v)=self.reduce_nat(a)? && v!=a{a=v;continue}
-        if nb && let Some(v)=self.reduce_nat(b)? && v!=b{b=v;continue}
-        if ha.is_none()&&hb.is_none() && self.eq_args(a,b)? {return Ok(true)}
-        if ha.is_some()||hb.is_some(){
-            if ha>=hb {a=self.delta(a)?}
-            if hb>=ha {b=self.delta(b)?}
-            continue
-        }
-        match (self.node(a),self.node(b)){
-            (Small(_)|Big(_)|Str(_),_)=>{
-                let x=self.expand_literal(a)?;
-                return if x==a {Ok(false)}else{self.eq_args(x,b)}
-            }
-            (_,Small(_)|Big(_)|Str(_))=>{
-                let y=self.expand_literal(b)?;
-                return if y==b {Ok(false)}else{self.eq_args(a,y)}
-            }
-            _=>{}
-        }
-        if self.struct_eta(a,b)? || self.struct_eta(b,a)?{return Ok(true)}
-        // Values of a nonrecursive structure without fields are unique.
-        if !matches!(self.node(a),Sort(_)|Pi(..)){
-            let ty=self.known_type(a)?;
-            let w=self.whnf(ty)?;
-            if let Const(n,_)=self.node(self.head(w)) && let Some((_,0))=self.structure(n){
-                let t=self.known_type(b)?;
-                return self.eq(w,t)
-            }
-        }
-        return Ok(false)
+        Ok(true)
     }
- }
- fn eta(&mut self,domain:V,s:Scope,v:V)->R<bool>{
-    let ty=self.known_type(v)?;
-    let ty=self.whnf(ty)?;
-    let Pi(d,_)=self.node(ty) else{return Ok(false)};
-    if !self.eq(domain,d)?{return Ok(false)}
-    let x=self.eigen(domain,merge(self.scope_top(s),self.top(v)));
-    let a=self.inst(s,x)?;
-    let b=self.app(v,x);
-    self.eq(a,b)
- }
- fn struct_eta(&mut self,v:V,x:V)->R<bool>{
-    let Const(n,_)=self.node(self.head(v))else{return Ok(false)};
-    let Some(c)=self.p.ctor(n) else{return Ok(false)};
-    let owner=c.induct;
-    if self.structure(owner).is_none(){return Ok(false)}
-    let args=self.args(v);
-    if args.len()!=(c.params+c.fields) as usize{return Ok(false)}
-    let t=self.known_type(v)?;
-    let s=self.known_type(x)?;
-    if !self.eq(t,s)?{return Ok(false)}
-    for i in 0..c.fields {
-        let p=self.v(Proj(owner,i,x));
-        if !self.eq(args[(c.params+i)as usize],p)?{return Ok(false)}
+    fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
+        if self.steps >= 3072
+            && self.budget == u64::MAX
+            && self.top(a) == 0
+            && self.top(b) == 0
+            && matches!(
+                (self.node(a), self.node(b)),
+                (Const(_, 0), App(..)) | (App(..), Const(_, 0)) | (Const(_, 0), Const(_, 0))
+            )
+            && self.delta_height(a).is_some()
+            && self.delta_height(b).is_some()
+        {
+            let t = self.known_type(a)?;
+            if let Const(k, _) = self.node(self.head(t))
+                && self.structure(k).is_some()
+                && self.known_type(b)? == t
+                && self.separated(a, b)
+            {
+                return Ok(false);
+            }
+        }
+        let mut proof_tested = false;
+        let mut observed = false;
+        let mut path: SmallVec<[(V, V); 12]> = SmallVec::new();
+        loop {
+            if a == b {
+                return Ok(true);
+            }
+            match (self.node(a), self.node(b)) {
+                (Sort(l), Sort(r)) => return self.h.levels.eq(l, r),
+                (Pi(d, s), Pi(e, t)) | (Lam(d, s), Lam(e, t)) => {
+                    return self.eq_binders(d, s, e, t);
+                }
+                (Small(i), Small(j)) => return Ok(i == j),
+                (Big(i), Big(j)) => return Ok(self.big(i) == self.big(j)),
+                (Str(i), Str(j)) => {
+                    return Ok(self.p.strings[i as usize] == self.p.strings[j as usize]);
+                }
+                // There is no competing unfolding for a common inductive
+                // type constructor. A speculative check here would interrupt
+                // closed computations, then repeat them in the general path.
+                (App(f, ..), App(g, ..))
+                    if f == g
+                        && self.budget == u64::MAX
+                        && matches!(self.node(f), Const(k,_) if self.p.ind(k).is_some()) =>
+                {
+                    return self.eq_args(a, b);
+                }
+                (App(..), App(..))
+                    if self.head(a) == self.head(b)
+                        && !matches!(self.node(self.head(a)), Lam(..) | Let(..))
+                        && self.speculate(a, b, true)? == Some(true) =>
+                {
+                    return Ok(true);
+                }
+                (Proj(n, i, x), Proj(m, j, y))
+                    if n == m && i == j && self.speculate(x, y, false)? == Some(true) =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+            // Unfolding two different wrappers can expose a common application
+            // at different depths. Compare against the other side's frontier
+            // before forcing a large recursor past the common head.
+            if self.budget == u64::MAX {
+                for &(l, r) in path.iter().rev() {
+                    if l == b || r == a {
+                        return Ok(true);
+                    }
+                    if l != a
+                        && self.head(l) == self.head(b)
+                        && matches!(self.node(b), App(..))
+                        && self.speculate(l, b, true)? == Some(true)
+                    {
+                        return Ok(true);
+                    }
+                    if r != b
+                        && self.head(r) == self.head(a)
+                        && matches!(self.node(a), App(..))
+                        && self.speculate(a, r, true)? == Some(true)
+                    {
+                        return Ok(true);
+                    }
+                }
+                if path.len() < 32 {
+                    path.push((a, b))
+                }
+            }
+            if !observed && self.budget == u64::MAX {
+                if self.scalar(a)
+                    && matches!(self.node(b), App(..) | Let(..) | Proj(..))
+                    && self.top(b) == 0
+                    && {
+                        observed = true;
+                        true
+                    }
+                    && let Some(v) = self.compute(b)?
+                    && v != b
+                {
+                    b = v;
+                    continue;
+                }
+                if self.scalar(b)
+                    && matches!(self.node(a), App(..) | Let(..) | Proj(..))
+                    && self.top(a) == 0
+                    && {
+                        observed = true;
+                        true
+                    }
+                    && let Some(v) = self.compute(a)?
+                    && v != a
+                {
+                    a = v;
+                    continue;
+                }
+            }
+            if self.trace
+                && (self.steps < 500000 && self.depth < 70
+                    || self.depth >= 256 && self.depth % 2048 < 4)
+            {
+                eprintln!(
+                    "{} d{} {}.{}:{} =? {}.{}:{}",
+                    self.steps,
+                    self.depth,
+                    a,
+                    self.describe(self.head(a), 2),
+                    self.describe(a, 4),
+                    b,
+                    self.describe(self.head(b), 2),
+                    self.describe(b, 4)
+                );
+            }
+            if !proof_tested
+                && !matches!(self.node(a), Sort(_) | Pi(..) | Small(_) | Big(_) | Str(_))
+                && !matches!(self.node(b), Sort(_) | Pi(..) | Small(_) | Big(_) | Str(_))
+            {
+                proof_tested = true;
+                let t = self.known_type(a)?;
+                if self.prop(t)? {
+                    let s = self.known_type(b)?;
+                    return self.eq(t, s);
+                }
+            }
+            let left = self.core(a)?;
+            let right = self.core(b)?;
+            if left != a || right != b {
+                a = left;
+                b = right;
+                continue;
+            }
+            match (self.node(a), self.node(b)) {
+                (Lam(d, s), _) => return self.eta(d, s, b),
+                (_, Lam(d, s)) => return self.eta(d, s, a),
+                _ => {}
+            }
+            let (ha, hb) = (self.delta_height(a), self.delta_height(b));
+            let na = self.numeric(a);
+            let nb = self.numeric(b);
+            if na && !nb && hb.is_some() {
+                b = self.delta(b)?;
+                continue;
+            }
+            if nb && !na && ha.is_some() {
+                a = self.delta(a)?;
+                continue;
+            }
+            if na
+                && let Some(v) = self.reduce_nat(a)?
+                && v != a
+            {
+                a = v;
+                continue;
+            }
+            if nb
+                && let Some(v) = self.reduce_nat(b)?
+                && v != b
+            {
+                b = v;
+                continue;
+            }
+            if ha.is_none() && hb.is_none() && self.eq_args(a, b)? {
+                return Ok(true);
+            }
+            if ha.is_some() || hb.is_some() {
+                if ha >= hb {
+                    a = self.delta(a)?
+                }
+                if hb >= ha {
+                    b = self.delta(b)?
+                }
+                continue;
+            }
+            match (self.node(a), self.node(b)) {
+                (Small(_) | Big(_) | Str(_), _) => {
+                    let x = self.expand_literal(a)?;
+                    return if x == a {
+                        Ok(false)
+                    } else {
+                        self.eq_args(x, b)
+                    };
+                }
+                (_, Small(_) | Big(_) | Str(_)) => {
+                    let y = self.expand_literal(b)?;
+                    return if y == b {
+                        Ok(false)
+                    } else {
+                        self.eq_args(a, y)
+                    };
+                }
+                _ => {}
+            }
+            if self.struct_eta(a, b)? || self.struct_eta(b, a)? {
+                return Ok(true);
+            }
+            // Values of a nonrecursive structure without fields are unique.
+            if !matches!(self.node(a), Sort(_) | Pi(..)) {
+                let ty = self.known_type(a)?;
+                let w = self.whnf(ty)?;
+                if let Const(n, _) = self.node(self.head(w))
+                    && let Some((_, 0)) = self.structure(n)
+                {
+                    let t = self.known_type(b)?;
+                    return self.eq(w, t);
+                }
+            }
+            return Ok(false);
+        }
     }
-    Ok(true)
- }
+    fn eta(&mut self, domain: V, s: Scope, v: V) -> R<bool> {
+        let ty = self.known_type(v)?;
+        let ty = self.whnf(ty)?;
+        let Pi(d, _) = self.node(ty) else {
+            return Ok(false);
+        };
+        if !self.eq(domain, d)? {
+            return Ok(false);
+        }
+        let x = self.eigen(domain, merge(self.scope_top(s), self.top(v)));
+        let a = self.inst(s, x)?;
+        let b = self.app(v, x);
+        self.eq(a, b)
+    }
+    fn struct_eta(&mut self, v: V, x: V) -> R<bool> {
+        let Const(n, _) = self.node(self.head(v)) else {
+            return Ok(false);
+        };
+        let Some(c) = self.p.ctor(n) else {
+            return Ok(false);
+        };
+        let owner = c.induct;
+        if self.structure(owner).is_none() {
+            return Ok(false);
+        }
+        let args = self.args(v);
+        if args.len() != (c.params + c.fields) as usize {
+            return Ok(false);
+        }
+        let t = self.known_type(v)?;
+        let s = self.known_type(x)?;
+        if !self.eq(t, s)? {
+            return Ok(false);
+        }
+        for i in 0..c.fields {
+            let p = self.v(Proj(owner, i, x));
+            if !self.eq(args[(c.params + i) as usize], p)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }

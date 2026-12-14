@@ -3,201 +3,281 @@
 //! directly by AND so a long suffix needs no intermediate allocation.
 //! Other arithmetic can always use dashu's canonical natural numbers.
 use super::*;
-use dashu_int::{Word,DoubleWord};
-const W:u32=Word::BITS;
+use dashu_int::{DoubleWord, Word};
+const W: u32 = Word::BITS;
 
 pub(super) enum Wide {
     Natural(BigUint),
     Digits(Vec<Word>),
 }
 
-#[derive(Copy,Clone)]
-pub(super) enum View<'a>{
+#[derive(Copy, Clone)]
+pub(super) enum View<'a> {
     Natural(&'a BigUint),
     Digits(&'a [Word]),
 }
-impl Wide{
-    pub fn view(&self)->View<'_>{
-        match self {Self::Natural(n)=>View::Natural(n),Self::Digits(n)=>View::Digits(n)}
+impl Wide {
+    pub fn view(&self) -> View<'_> {
+        match self {
+            Self::Natural(n) => View::Natural(n),
+            Self::Digits(n) => View::Digits(n),
+        }
     }
-    pub fn bytes(&self)->usize{
-        match self{
-            Self::Natural(n)=>n.bit_len().div_ceil(8),
-            Self::Digits(words)=>words.capacity()*std::mem::size_of::<Word>()
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Natural(n) => n.bit_len().div_ceil(8),
+            Self::Digits(words) => words.capacity() * std::mem::size_of::<Word>(),
         }
     }
 }
-impl<'a> View<'a>{
-    pub fn as_words(self)->&'a [Word]{match self{Self::Natural(x)=>x.as_words(), Self::Digits(x)=>x}}
-    pub fn bit_len(self)->usize{
-        let w=self.as_words();
-        w.len()*W as usize - w.last().map_or(0,|n|n.leading_zeros() as usize)
+impl<'a> View<'a> {
+    pub fn as_words(self) -> &'a [Word] {
+        match self {
+            Self::Natural(x) => x.as_words(),
+            Self::Digits(x) => x,
+        }
     }
-    pub fn number(self)->Cow<'a,BigUint>{
-        match self{Self::Natural(x)=>Cow::Borrowed(x),Self::Digits(x)=>Cow::Owned(BigUint::from_words(x))}
+    pub fn bit_len(self) -> usize {
+        let w = self.as_words();
+        w.len() * W as usize - w.last().map_or(0, |n| n.leading_zeros() as usize)
+    }
+    pub fn number(self) -> Cow<'a, BigUint> {
+        match self {
+            Self::Natural(x) => Cow::Borrowed(x),
+            Self::Digits(x) => Cow::Owned(BigUint::from_words(x)),
+        }
     }
 }
 
 // Given a, b, compute a & ((b >> s) ^ f) with an infinite sign extension
 // of f. For a bounded complement, the caller has checked a's bit length.
-pub(super) fn band<const INVERT:bool>(a:&[Word], b:&[Word], s:u32)->Vec<Word>{
-    let b=b.get((s/W)as usize..).unwrap_or_default();
-    let n=a.len().min(b.len());
-    let mut result=Vec::with_capacity(if INVERT{a.len()}else{n});
-    let k=s%W;
-    let flip=if INVERT {Word::MAX} else {0};
-    if k==0{
-        result.extend(a[..n].iter().zip(b).map(|(&x,&y)|x&(y^flip)));
-    }else if n>0{
-        result.extend(a[..n-1].iter().zip(&b[..n-1]).zip(&b[1..])
-            .map(|((&x,&y),&z)|x&(((y>>k)|(z<<(W-k)))^flip)));
-        let last=(b[n-1]>>k)|(b.get(n).copied().unwrap_or(0)<<(W-k));
-        result.push(a[n-1]&(last^flip))
+pub(super) fn band<const INVERT: bool>(a: &[Word], b: &[Word], s: u32) -> Vec<Word> {
+    let b = b.get((s / W) as usize..).unwrap_or_default();
+    let n = a.len().min(b.len());
+    let mut result = Vec::with_capacity(if INVERT { a.len() } else { n });
+    let k = s % W;
+    let flip = if INVERT { Word::MAX } else { 0 };
+    if k == 0 {
+        result.extend(a[..n].iter().zip(b).map(|(&x, &y)| x & (y ^ flip)));
+    } else if n > 0 {
+        result.extend(
+            a[..n - 1]
+                .iter()
+                .zip(&b[..n - 1])
+                .zip(&b[1..])
+                .map(|((&x, &y), &z)| x & (((y >> k) | (z << (W - k))) ^ flip)),
+        );
+        let last = (b[n - 1] >> k) | (b.get(n).copied().unwrap_or(0) << (W - k));
+        result.push(a[n - 1] & (last ^ flip))
     }
-    if INVERT{result.extend_from_slice(&a[n..])}
+    if INVERT {
+        result.extend_from_slice(&a[n..])
+    }
     result
 }
 
-fn combine(op:Op,x:&[Word],y:&[Word])->Option<Vec<Word>>{
+fn combine(op: Op, x: &[Word], y: &[Word]) -> Option<Vec<Word>> {
     use Op::*;
-    if matches!(op,Sub)&&x.len()<y.len(){return Some(vec![])}
-    let (a,b)=if x.len()>=y.len(){(x,y)}else{(y,x)};
-    let mut out=Vec::with_capacity(a.len()+1);
-    let (low,high)=a.split_at(b.len());
-    let pairs=low.iter().zip(b);
-    match op{
-        Add=>{
-            let mut carry=0;
-            out.extend(pairs.map(|(&x,&y)|{
-                let z=DoubleWord::from(x)+DoubleWord::from(y)+carry;
-                carry=z>>W;
+    if matches!(op, Sub) && x.len() < y.len() {
+        return Some(vec![]);
+    }
+    let (a, b) = if x.len() >= y.len() { (x, y) } else { (y, x) };
+    let mut out = Vec::with_capacity(a.len() + 1);
+    let (low, high) = a.split_at(b.len());
+    let pairs = low.iter().zip(b);
+    match op {
+        Add => {
+            let mut carry = 0;
+            out.extend(pairs.map(|(&x, &y)| {
+                let z = DoubleWord::from(x) + DoubleWord::from(y) + carry;
+                carry = z >> W;
                 z as Word
             }));
-            for &x in high{
-                let z=DoubleWord::from(x)+carry;carry=z>>W;
+            for &x in high {
+                let z = DoubleWord::from(x) + carry;
+                carry = z >> W;
                 out.push(z as Word)
             }
-            if carry!=0{out.push(carry as Word)}
+            if carry != 0 {
+                out.push(carry as Word)
+            }
         }
-        Sub=>{
+        Sub => {
             // a = x because the opposite length case was handled above.
-            let mut borrow=0;
-            out.extend(pairs.map(|(&x,&y)|{
-                let z=DoubleWord::from(x).wrapping_sub(DoubleWord::from(y)+borrow);
-                borrow=(z>>W)&1;
+            let mut borrow = 0;
+            out.extend(pairs.map(|(&x, &y)| {
+                let z = DoubleWord::from(x).wrapping_sub(DoubleWord::from(y) + borrow);
+                borrow = (z >> W) & 1;
                 z as Word
             }));
-            for &x in high{
-                let z=DoubleWord::from(x).wrapping_sub(borrow);
-                borrow=(z>>W)&1;out.push(z as Word)
+            for &x in high {
+                let z = DoubleWord::from(x).wrapping_sub(borrow);
+                borrow = (z >> W) & 1;
+                out.push(z as Word)
             }
-            if borrow!=0{out.clear()}
+            if borrow != 0 {
+                out.clear()
+            }
         }
-        Or|Xor=>{
-            if matches!(op,Or){out.extend(pairs.map(|(x,y)|x|y))}
-            else{out.extend(pairs.map(|(x,y)|x^y))}
+        Or | Xor => {
+            if matches!(op, Or) {
+                out.extend(pairs.map(|(x, y)| x | y))
+            } else {
+                out.extend(pairs.map(|(x, y)| x ^ y))
+            }
             out.extend_from_slice(high);
         }
-        _=>return None,
+        _ => return None,
     }
     Some(out)
 }
-fn shift(x:&[Word],s:u32)->Vec<Word>{
-    let mut out=Vec::with_capacity(x.len()+(s/W) as usize+1);
-    out.resize((s/W) as usize,0);
-    let k=s%W;
-    if k==0{out.extend_from_slice(x)}
-    else{
-        out.push(x[0]<<k);
-        out.extend(x.iter().zip(&x[1..]).map(|(a,b)|(a>>(W-k))|(b<<k)));
-        out.push(x[x.len()-1]>>(W-k))
+fn shift(x: &[Word], s: u32) -> Vec<Word> {
+    let mut out = Vec::with_capacity(x.len() + (s / W) as usize + 1);
+    out.resize((s / W) as usize, 0);
+    let k = s % W;
+    if k == 0 {
+        out.extend_from_slice(x)
+    } else {
+        out.push(x[0] << k);
+        out.extend(
+            x.iter()
+                .zip(&x[1..])
+                .map(|(a, b)| (a >> (W - k)) | (b << k)),
+        );
+        out.push(x[x.len() - 1] >> (W - k))
     }
     out
 }
-fn times_word(x:&[Word],y:Word)->Vec<Word>{
-    let mut out=Vec::with_capacity(x.len()+1);
-    let mut carry=0;
-    out.extend(x.iter().map(|&a|{
-        let z=DoubleWord::from(a)*DoubleWord::from(y)+carry;
-        carry=z>>W;z as Word
+fn times_word(x: &[Word], y: Word) -> Vec<Word> {
+    let mut out = Vec::with_capacity(x.len() + 1);
+    let mut carry = 0;
+    out.extend(x.iter().map(|&a| {
+        let z = DoubleWord::from(a) * DoubleWord::from(y) + carry;
+        carry = z >> W;
+        z as Word
     }));
-    if carry!=0{out.push(carry as Word)}
+    if carry != 0 {
+        out.push(carry as Word)
+    }
     out
 }
-impl Machine<'_>{
-    #[allow(clippy::unnecessary_cast, reason = "dashu Word can be narrower than u64")]
-    pub(super) fn digits(&mut self,mut ws:Vec<Word>)->Option<T>{
-        while ws.last()==Some(&0){ws.pop();}
-        if ws.len()*W as usize<=64{
-            let n=ws.iter().enumerate().fold(0u64,|acc,(i,&w)|acc|((w as u64)<<(i*W as usize)));
-            return Some(self.num(n))
+impl Machine<'_> {
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "dashu Word can be narrower than u64"
+    )]
+    pub(super) fn digits(&mut self, mut ws: Vec<Word>) -> Option<T> {
+        while ws.last() == Some(&0) {
+            ws.pop();
         }
-        if ws.len()*W as usize>1<<31{return None}
+        if ws.len() * W as usize <= 64 {
+            let n = ws
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, &w)| acc | ((w as u64) << (i * W as usize)));
+            return Some(self.num(n));
+        }
+        if ws.len() * W as usize > 1 << 31 {
+            return None;
+        }
         self.adopt(Wide::Digits(ws))
     }
-    pub(super) fn word_op(&mut self,op:Op,a:T,b:T)->Option<T>{
+    pub(super) fn word_op(&mut self, op: Op, a: T, b: T) -> Option<T> {
         use Op::*;
-        if !matches!(op,Add|Sub|Mul|And|Or|Xor|Shl){return None}
-        if let Some((x,0))=self.wide_ref(a)&&let Some(y)=self.small(b){
-            if x.bit_len()<2048{return None}
-            if matches!(op,Shl)&&y<=1<<31{
-                return self.digits(shift(x.as_words(),y as u32))
-            }
-            if matches!(op,Mul)&&y>1{
-                return self.digits(times_word(x.as_words(),Word::try_from(y).ok()?))
-            }
-            return None
+        if !matches!(op, Add | Sub | Mul | And | Or | Xor | Shl) {
+            return None;
         }
-        if matches!(op,Mul)&&let Some((y,0))=self.wide_ref(b)&&let Some(x)=self.small(a)
-            &&y.bit_len()>=2048&&x>1{
-            return self.digits(times_word(y.as_words(),Word::try_from(x).ok()?))
+        if let Some((x, 0)) = self.wide_ref(a)
+            && let Some(y) = self.small(b)
+        {
+            if x.bit_len() < 2048 {
+                return None;
+            }
+            if matches!(op, Shl) && y <= 1 << 31 {
+                return self.digits(shift(x.as_words(), y as u32));
+            }
+            if matches!(op, Mul) && y > 1 {
+                return self.digits(times_word(x.as_words(), Word::try_from(y).ok()?));
+            }
+            return None;
         }
-        let (x,s)=self.wide_ref(a)?;
-        let (y,t)=self.wide_ref(b)?;
-        if x.bit_len().max(y.bit_len())<2048{return None}
-        let (x,y)=(x.as_words(),y.as_words());
-        let words=match (op,s,t){
-            (And,0,_)=>band::<false>(x,y,t),
-            (And,_,0)=>band::<false>(y,x,s),
-            (Add|Sub|Or|Xor,0,0)=>combine(op,x,y)?,
-            _=>return None
+        if matches!(op, Mul)
+            && let Some((y, 0)) = self.wide_ref(b)
+            && let Some(x) = self.small(a)
+            && y.bit_len() >= 2048
+            && x > 1
+        {
+            return self.digits(times_word(y.as_words(), Word::try_from(x).ok()?));
+        }
+        let (x, s) = self.wide_ref(a)?;
+        let (y, t) = self.wide_ref(b)?;
+        if x.bit_len().max(y.bit_len()) < 2048 {
+            return None;
+        }
+        let (x, y) = (x.as_words(), y.as_words());
+        let words = match (op, s, t) {
+            (And, 0, _) => band::<false>(x, y, t),
+            (And, _, 0) => band::<false>(y, x, s),
+            (Add | Sub | Or | Xor, 0, 0) => combine(op, x, y)?,
+            _ => return None,
         };
         self.digits(words)
     }
 }
 
 #[cfg(test)]
-mod test{
+mod test {
     use super::*;
     #[test]
-    fn wide_arithmetic_against_naturals(){
-        let mut rnd=0x9d1a_c0b3_e51a_f623u64;
-        let mut sample=||{rnd^=rnd<<13;rnd^=rnd>>7;rnd^=rnd<<17;rnd as Word};
-        for n in [1usize,2,3,15,16,17,31,64,129,1024]{
-            for k in 0..27{
-                let m=match k%3{0=>n,1=>n*2,_=>n.div_ceil(3)};
-                let mut x:Vec<_>=(0..n).map(|_|sample()).collect();
-                let mut y:Vec<_>=(0..m).map(|_|sample()).collect();
-                if k<3{x.fill(Word::MAX);y.fill(Word::MAX)}
-                if k==3{x.fill(0);x[n-1]=1;y.fill(Word::MAX)}
-                if k==6{y.clone_from(&x)}
-                *x.last_mut().unwrap()|=1;
-                *y.last_mut().unwrap()|=1;
-                let a=BigUint::from_words(&x);
-                let b=BigUint::from_words(&y);
-                let got=|op|BigUint::from_words(&combine(op,&x,&y).unwrap());
-                assert_eq!(got(Op::Add),&a+&b);
-                assert_eq!(got(Op::Sub),if a<b {BigUint::ZERO}else{&a-&b});
-                assert_eq!(got(Op::Xor),&a^&b);
-                assert_eq!(got(Op::Or),&a|&b);
-                for s in [0,1,W-1,W,W+1,129,197,512,2049]{
-                    assert_eq!(BigUint::from_words(&shift(&x,s)),&a<<(s as usize));
-                    let r=&b>>(s as usize);
-                    assert_eq!(BigUint::from_words(&band::<false>(&x,&y,s)),&a & &r);
-                    assert_eq!(BigUint::from_words(&band::<true>(&x,&y,s)),&a^(&a & &r));
+    fn wide_arithmetic_against_naturals() {
+        let mut rnd = 0x9d1a_c0b3_e51a_f623u64;
+        let mut sample = || {
+            rnd ^= rnd << 13;
+            rnd ^= rnd >> 7;
+            rnd ^= rnd << 17;
+            rnd as Word
+        };
+        for n in [1usize, 2, 3, 15, 16, 17, 31, 64, 129, 1024] {
+            for k in 0..27 {
+                let m = match k % 3 {
+                    0 => n,
+                    1 => n * 2,
+                    _ => n.div_ceil(3),
+                };
+                let mut x: Vec<_> = (0..n).map(|_| sample()).collect();
+                let mut y: Vec<_> = (0..m).map(|_| sample()).collect();
+                if k < 3 {
+                    x.fill(Word::MAX);
+                    y.fill(Word::MAX)
                 }
-                for w in [0,1,2,sample(),Word::MAX]{
-                    assert_eq!(BigUint::from_words(&times_word(&x,w)),&a*w)
+                if k == 3 {
+                    x.fill(0);
+                    x[n - 1] = 1;
+                    y.fill(Word::MAX)
+                }
+                if k == 6 {
+                    y.clone_from(&x)
+                }
+                *x.last_mut().unwrap() |= 1;
+                *y.last_mut().unwrap() |= 1;
+                let a = BigUint::from_words(&x);
+                let b = BigUint::from_words(&y);
+                let got = |op| BigUint::from_words(&combine(op, &x, &y).unwrap());
+                assert_eq!(got(Op::Add), &a + &b);
+                assert_eq!(got(Op::Sub), if a < b { BigUint::ZERO } else { &a - &b });
+                assert_eq!(got(Op::Xor), &a ^ &b);
+                assert_eq!(got(Op::Or), &a | &b);
+                for s in [0, 1, W - 1, W, W + 1, 129, 197, 512, 2049] {
+                    assert_eq!(BigUint::from_words(&shift(&x, s)), &a << (s as usize));
+                    let r = &b >> (s as usize);
+                    assert_eq!(BigUint::from_words(&band::<false>(&x, &y, s)), &a & &r);
+                    assert_eq!(
+                        BigUint::from_words(&band::<true>(&x, &y, s)),
+                        &a ^ (&a & &r)
+                    );
+                }
+                for w in [0, 1, 2, sample(), Word::MAX] {
+                    assert_eq!(BigUint::from_words(&times_word(&x, w)), &a * w)
                 }
             }
         }
