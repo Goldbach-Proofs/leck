@@ -4,15 +4,7 @@
 
 The **`leck` CLI and [Rust SDK](docs/integration.md)** reuse verified dependencies, match proofs against independently supplied statements and report their axioms.
 
-| Benchmark | Result |
-| --- | --- |
-| [Mathlib · 739,167 declarations](https://github.com/Goldbach-Proofs/leck/actions/runs/49367293258) | **52.70 Arena seconds** · **1.58 GiB peak RSS** |
-| [Lean Kernel Arena self-test](docs/benchmarks.md#lean-kernel-arena) | **278/278** · 150 positive, 98 negative, 30 with either verdict allowed |
-| [Erdős 811 · 128 precompiled modules](docs/benchmarks.md#a-128-module-submission) | **145.22 s** with an empty store · **3.47 s** on repeat |
-
-Arena time uses six billion instructions per second. Project times are wall time.
-
-[Benchmarks](docs/benchmarks.md) · [Arena CI](https://github.com/Goldbach-Proofs/leck/actions/workflows/arena.yml) · [Installation](docs/install.md)
+[Installation](docs/install.md) · [Kernel design](docs/independent-kernel.md#how-the-rust-kernel-checks-an-export) · [Rust API](docs/independent-kernel.md#rust-api) · [Project benchmarks](docs/benchmarks.md#project-replay)
 
 ## Check a Lean export
 
@@ -24,11 +16,11 @@ leanexport Init.Prelude > prelude.ndjson
 kernel/target/release/leck-kernel -j 4 --stats prelude.ndjson
 ```
 
-[How it works](docs/independent-kernel.md#how-the-rust-kernel-checks-an-export) · [Rust API](docs/independent-kernel.md#rust-api)
-
 ## Check a submission
 
-In the [example project](examples/specification), `Lab.Proof` proves `Lab.IsZero ⟨0⟩`. The judge supplies `expected.txt`. Run from the repository root with [Elan](https://github.com/leanprover/elan) installed.
+In the [example project](examples/specification), `Lab.Proof` proves `Lab.IsZero ⟨0⟩`. The judge supplies the expected proposition in `expected.txt`.
+
+On Linux or macOS, run from the repository root with Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan). See [installation](docs/install.md#project-verifier-from-source) for Windows.
 
 ```sh
 ./scripts/install.sh "$HOME/.local"
@@ -39,16 +31,16 @@ LECK_KERNEL=independent leck match +Lab.Proof --theorem Lab.answer \
   --expect expected.txt --context +Lab.Spec --json
 ```
 
-| Expected proposition | Module replay | Verdict |
-| --- | --- | --- |
-| `Lab.IsZero ⟨0⟩` | `verified` | `matched` |
-| `Lab.IsZero ⟨1⟩` | `verified` | `goal_mismatch` |
+| `expected.txt` | `module_outcome` | `code` | `outcome` |
+| --- | --- | --- | --- |
+| `Lab.IsZero ⟨0⟩` | `verified` | `matched` | `verified` |
+| `Lab.IsZero ⟨1⟩` | `verified` | `goal_mismatch` | `rejected` |
 
 Project verification defaults to Lean's official kernel. The experimental Rust backend has separate cache keys. Lean still elaborates goals and checks the final witness. The host decides [which axioms to allow](docs/integration.md#attach-a-host-policy).
 
 ## Incremental and parallel replay
 
-Leck grew out of the [Goldbach proof platform](https://github.com/CGandGameEngineLearner/goldbach-proofs), where hundreds of submissions shared 803 modules. A judge can reuse verified imports across jobs, checkouts and machines while checking each new proof.
+On the [Goldbach proof platform](https://github.com/CGandGameEngineLearner/goldbach-proofs), one `import Main` brings in 803 modules. Leck lets judges share verified imports across jobs, checkouts and machines.
 
 ```sh
 # From the repository root
@@ -56,9 +48,18 @@ cd tests/fixtures/diamond
 leck verify +Diamond.Main --jobs 2 --threads-per-module 4 --artifact-dir ./store
 ```
 
-`--jobs` schedules modules. `--threads-per-module` parallelizes replay within one module. `--fresh` rechecks the target while reusing verified imports.
+`--jobs` schedules modules. `--threads-per-module` parallelizes replay within one module on either kernel. `--fresh` rechecks the target while reusing verified imports.
 
 ![Two parallel modules reuse a verified import. Four threads check declarations inside Main.](docs/architecture.svg)
+
+## Project benchmarks
+
+We ran the Rust kernel on precompiled Goldbach proofs with `--jobs 4 --threads-per-module 1`. Each run started a new process. The first run used an empty store.
+
+| Workload | First run | Repeat | First-run peak PSS |
+| --- | ---: | ---: | ---: |
+| [Erdős 811](docs/benchmarks.md#a-128-module-submission) · `match` · 128 modules | 145.22 s | 3.47 s | 6.77 GiB |
+| [320 submissions](docs/benchmarks.md#a-batch-of-320-submissions) · `verify` · 3,653 modules | 357.80 s | 12.01 s | 15.17 GiB |
 
 ## Usage
 
@@ -70,6 +71,6 @@ leck verify +Diamond.Main --jobs 2 --threads-per-module 4 --artifact-dir ./store
 | `leck match` | Check a theorem against [`--expect FILE` or `--goal-id ID`](docs/theorems-and-goals.md). |
 | `leck imports publish` / `validate` | [Share verified imports](docs/pinned-imports.md) through read-only snapshots. |
 
-[Cache keys](docs/artifact-cache.md) · [Parallelism](docs/parallel-replay.md) · [Batch judging](docs/batch.md) · [Run the Arena suite](docs/independent-kernel.md#lean-kernel-arena)
+[Cache keys](docs/artifact-cache.md) · [Parallelism](docs/parallel-replay.md) · [Batch judging](docs/batch.md)
 
-[Apache-2.0](LICENSE). Cargo uses Dashu by default. Arena CI enables [Malachite](docs/redistribution.md) with `--features malachite`.
+[Apache-2.0](LICENSE). Cargo uses Dashu by default. Enable [Malachite](docs/redistribution.md) with `--features malachite`.

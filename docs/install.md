@@ -17,9 +17,10 @@ large-integer arithmetic as the Arena workflow. See [relinking and licenses](red
 ## Project verifier from source
 
 To try the independent backend, use a checkout that contains `kernel/`. Install
-[Elan](https://github.com/leanprover/elan) and select the repository's
+Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan). Select the repository's
 [Lean toolchain](../lean-toolchain) in the project you plan to check.
-Build the CLI and worker from the same revision.
+Build the CLI and worker from the same revision. On Linux and macOS, run
+the installer from the repository root.
 
 ```sh
 ./scripts/install.sh "$HOME/.local"
@@ -27,11 +28,17 @@ export PATH="$HOME/.local/bin:$PATH"
 leck --version
 ```
 
-For a local build without installing, run `lake build leck-worker` and
-`cargo build --release --locked`. The CLI is `target/release/leck` and the
-worker is `.lake/build/bin/leck-worker`. Set `LECK_WORKER` to the worker's
-absolute path if the executables are in separate directories. On Windows,
-include the `.exe` suffix.
+On Windows, build from the repository root in PowerShell. The CLI looks for
+the worker beside its own executable. Set `LECK_WORKER` when they are in
+separate directories.
+
+```powershell
+lake build leck-worker
+cargo build --release --locked
+$env:LECK_WORKER = (Resolve-Path -LiteralPath .\.lake\build\bin\leck-worker.exe).Path
+$env:PATH = "$((Resolve-Path -LiteralPath .\target\release).Path);$env:PATH"
+leck --version
+```
 
 The [v0.4.2 release](https://github.com/Goldbach-Proofs/leck/releases/tag/v0.4.2)
 predates the independent kernel. The release archive installs the project CLI
