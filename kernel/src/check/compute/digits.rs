@@ -41,6 +41,13 @@ impl<'a> View<'a> {
         let w = self.as_words();
         w.len() * W as usize - w.last().map_or(0, |n| n.leading_zeros() as usize)
     }
+    pub fn shift_right(self, bits: u32) -> BigUint {
+        let src = self
+            .as_words()
+            .get((bits / W) as usize..)
+            .unwrap_or_default();
+        BigUint::from_words(src) >> ((bits % W) as usize)
+    }
     pub fn number(self) -> Cow<'a, BigUint> {
         match self {
             Self::Natural(x) => Cow::Borrowed(x),
@@ -74,6 +81,34 @@ pub(super) fn band<const INVERT: bool>(a: &[Word], b: &[Word], s: u32) -> Vec<Wo
         result.extend_from_slice(&a[n..])
     }
     result
+}
+
+// Little-endian digits of (x >> start) mod 2^width. Do not materialize
+// the discarded prefix, the high suffix, or a width-bit mask.
+pub(super) fn window(x: &[Word], start: u32, width: usize) -> Vec<Word> {
+    let x = x.get((start / W) as usize..).unwrap_or_default();
+    let count = width.div_ceil(W as usize);
+    let n = x.len().min(count);
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = start % W;
+    let mut out = Vec::with_capacity(n);
+    if k == 0 {
+        out.extend_from_slice(&x[..n]);
+    } else {
+        out.extend(
+            x[..n - 1]
+                .iter()
+                .zip(&x[1..])
+                .map(|(a, b)| (a >> k) | (b << (W - k))),
+        );
+        out.push((x[n - 1] >> k) | (x.get(n).copied().unwrap_or_default() << (W - k)));
+    }
+    if n == count && !width.is_multiple_of(W as usize) {
+        out[n - 1] &= Word::MAX >> (W - (width % W as usize) as u32);
+    }
+    out
 }
 
 fn combine(op: Op, x: &[Word], y: &[Word]) -> Option<Vec<Word>> {
@@ -216,10 +251,13 @@ impl Machine<'_> {
         if x.bit_len().max(y.bit_len()) < 2048 {
             return None;
         }
-        let (x, y) = (x.as_words(), y.as_words());
-        let words = match (op, s, t) {
-            (And, 0, _) => band::<false>(x, y, t),
-            (And, _, 0) => band::<false>(y, x, s),
+        // Whole-word shifts change only the start of a slice. In
+        // particular x ^ (x >> k) needs just one output allocation.
+        let x = x.as_words().get((s / W) as usize..)?;
+        let y = y.as_words().get((t / W) as usize..)?;
+        let words = match (op, s % W, t % W) {
+            (And, 0, _) => band::<false>(x, y, t % W),
+            (And, _, 0) => band::<false>(y, x, s % W),
             (Add | Sub | Or | Xor, 0, 0) => combine(op, x, y)?,
             _ => return None,
         };
@@ -230,6 +268,38 @@ impl Machine<'_> {
 #[cfg(test)]
 mod test {
     use super::*;
+    #[test]
+    fn shifted_words_and_masks_preserve_only_requested_bits() {
+        let p = Program::default();
+        let ns = Naturals::default();
+        let c = Check::for_test(&p, &ns);
+        let mut m = Machine::new(&c);
+        let x = (BigUint::ONE << 11019usize) + (BigUint::ONE << 5055usize) + 99u32;
+        let y = (BigUint::ONE << 10013usize) - 1u32;
+        let a = m.bigint(x.clone()).unwrap();
+        let b = m.bigint(y.clone()).unwrap();
+        let ones = m.alloc(Cell::Ones(4097));
+        let mask = (BigUint::ONE << 4097usize) - 1u32;
+        for s in [0, 64, 128, 164, 2145, 6090, 11018] {
+            let u = m.op(Op::Shr, a, NUM | s).unwrap();
+            let v = m.op(Op::Shr, b, NUM | 128).unwrap();
+            let l = &x >> (s as usize);
+            let r = &y >> 128usize;
+            let mut check = |op, i, j, expected: BigUint| {
+                let out = m.op(op, i, j).unwrap();
+                assert_eq!(m.large(out).unwrap(), expected);
+            };
+            check(Op::Xor, u, v, &l ^ &r);
+            check(Op::Add, u, v, &l + &r);
+            check(Op::Or, u, v, &l | &r);
+            check(Op::Sub, u, v, if l < r { BigUint::ZERO } else { &l - &r });
+            check(Op::And, u, v, &l & &r);
+            check(Op::And, v, u, &l & &r);
+            check(Op::And, u, ones, &l & &mask);
+            check(Op::And, ones, u, &l & &mask);
+        }
+    }
+
     #[test]
     fn wide_arithmetic_against_naturals() {
         let mut rnd = 0x9d1a_c0b3_e51a_f623u64;
@@ -272,6 +342,11 @@ mod test {
                 for s in [0, 1, W - 1, W, W + 1, 129, 197, 512, 2049] {
                     assert_eq!(BigUint::from_words(&shift(&x, s)), &a << (s as usize));
                     let r = &b >> (s as usize);
+                    assert_eq!(View::Digits(&y).shift_right(s), r);
+                    for width in [0, 1, W as usize - 1, W as usize, W as usize + 1, 251, 4200] {
+                        let want = &r & ((BigUint::ONE << width) - 1u32);
+                        assert_eq!(BigUint::from_words(&window(&y, s, width)), want);
+                    }
                     assert_eq!(BigUint::from_words(&band::<false>(&x, &y, s)), &a & &r);
                     assert_eq!(
                         BigUint::from_words(&band::<true>(&x, &y, s)),

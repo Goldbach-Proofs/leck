@@ -34,6 +34,21 @@ impl Machine<'_> {
                 return Some(self.alloc(Cell::Power(k)));
             }
         }
+        if matches!(op, Op::And) && a & KIND == 0 && b & KIND == 0 {
+            let pair = match (self.cells[a as usize], self.cells[b as usize]) {
+                (_, Cell::Ones(n)) => Some((a, n)),
+                (Cell::Ones(n), _) => Some((b, n)),
+                _ => None,
+            };
+            if let Some((operand, width)) = pair
+                && let Some((x, start)) = self.wide_ref(operand)
+            {
+                if x.bit_len() <= (start as usize).saturating_add(width as usize) {
+                    return Some(operand);
+                }
+                return self.digits(digits::window(x.as_words(), start, width as usize));
+            }
+        }
         if a & KIND != 0 {
             return None;
         }

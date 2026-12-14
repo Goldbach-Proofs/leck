@@ -536,7 +536,7 @@ impl<'a> Machine<'a> {
         Some(if shift == 0 {
             x.number()
         } else {
-            Cow::Owned(x.number().into_owned() >> (shift as usize))
+            Cow::Owned(x.shift_right(shift))
         })
     }
     fn large(&self, t: T) -> Option<BigUint> {
