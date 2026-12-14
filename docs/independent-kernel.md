@@ -17,6 +17,12 @@ The Rust SDK makes the choice explicit with `Kernel::Independent.verify(request)
 or `Session::new_with_kernel(config, Kernel::Independent)`. Ordinary SDK calls
 keep the official checker even when the environment variable is set.
 
+The diagram follows one module with `LECK_KERNEL=independent`. A cache hit
+skips replay of that module. A `match` request also checks the named theorem
+against the judge's goal, including when verification reused a record.
+
+![A store hit reuses the verified module. A miss takes the declarations through the Lean worker to the Rust kernel. Matching joins the verified theorem with a separate goal.](replay.svg)
+
 The pinned Lean worker reads the compiled module and sends its local declarations
 and the required portion of its verified imports to Rust. Rust must successfully
 replay the declarations before the worker can use them. A rejection, an
@@ -32,13 +38,21 @@ with changes to the verifier.
 
 ## Check a Lean export
 
-The standalone checker reads an NDJSON export and does not start Lake or a
-Lean worker. Its process includes decoding and checking.
+The standalone checker takes an NDJSON export. For a small example, use
+Lean 4.36.0 to compile a theorem and export its dependencies. From the
+repository root, run the following commands in a POSIX shell.
 
 ```sh
 cargo build --release --locked --manifest-path kernel/Cargo.toml
-kernel/target/release/leck-kernel --jobs 4 --stats example.ndjson
+work=$(mktemp -d)
+printf '%s\n' 'theorem three : [2, 3, 5].length = 3 := by decide +kernel' > "$work/Three.lean"
+lean -R "$work" -o "$work/Three.olean" "$work/Three.lean"
+LEAN_PATH="$work" leanexport Three -- three > "$work/three.ndjson"
+kernel/target/release/leck-kernel -j 4 --stats "$work/three.ndjson"
 ```
+
+Only the last command checks the export. It includes decoding and runs
+without starting Lake or a Lean worker.
 
 Only exit code 0 means success. Code 1 indicates invalid input, 2 an
 unsupported input or invocation, and 3 an internal error. An interrupted
@@ -47,6 +61,13 @@ problem the author intended to solve. Use `leck match` with an independent
 specification when that matters.
 
 ## How the Rust kernel checks an export
+
+The small theorem [`three`](#check-a-lean-export) exports 96 declarations
+in 72 groups. The top row shows those counts with four checker threads.
+Below, the list example illustrates demand-driven evaluation. The memory
+diagram illustrates what happens during longer reductions.
+
+![Threads share one decoded program and check all 72 groups. The length computation follows list constructors. During a long reduction, the collector copies reachable values into a compact working set.](rust-kernel.svg)
 
 1. **Decode once.** The reader resolves references between names, universe
    levels, expressions and declarations. Worker threads share this immutable
@@ -59,7 +80,9 @@ specification when that matters.
    type under definitional equality. For example, `n + 0` reduces to `n`.
    A specialized evaluator handles computations over natural numbers and
    Booleans, including many proofs by `decide +kernel`. It evaluates only
-   the operands needed for a result. Other terms use general conversion.
+   the operands needed for a result. For example, computing `List.length`
+   follows the list's constructors without evaluating each element.
+   Other terms use general conversion.
 4. **Reclaim temporary values.** Each thread keeps its own working state.
    During long computations the evaluator follows live values from pending
    operations and reclaims unreachable intermediate terms.
