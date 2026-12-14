@@ -377,6 +377,46 @@ fn fingerprint(p: &Program, known: &mut Map<Name, (Hash, Set<Name>)>, root: Name
     Ok(format!("{:x}", h.finalize()))
 }
 
+pub(crate) fn library_operations(p: &Program) -> [Name; 6] {
+    let mut known = Map::default();
+    [
+        (
+            "ite",
+            "e7e55cf198368f65fc04913c03e89e481a5c73b4a965c258933249b4404e8c13",
+        ),
+        (
+            "dite",
+            "2ff52fd586f41cd15b6288695403ff275674412f2f30aca3e346885e85aa7e1b",
+        ),
+        (
+            "List.length",
+            "1f736fc37bd741be6b44043940b2dd9c6e8eadda542ded92e01b9352e00d536b",
+        ),
+        (
+            "List.get?Internal",
+            "e686f3f68f434502488afc891be550960634dabaf06ab0695978f84a915af142",
+        ),
+        (
+            "List.getLast?",
+            "df19325c0b9a49a0852ae3a57ba8166d7eb0d7f5feb8bd90b9a633a8477de4a4",
+        ),
+        (
+            "List.get",
+            "9d4259d804721c457a969f4c57b988c88e8a46e34bf85f9d4ffec6dc7b49539d",
+        ),
+    ]
+    .map(|(s, h)| {
+        if let Some(n) = p.names.lookup(s)
+            && p.get(n).is_some()
+            && fingerprint(p, &mut known, n).is_ok_and(|d| d == h)
+        {
+            n
+        } else {
+            NONE
+        }
+    })
+}
+
 pub(crate) fn validate(p: &Program, trusted: u32) -> R<()> {
     // Reserved names must have the matching kernel declaration kind even
     // when nothing uses the primitive. The type is checked in quotient.rs.
@@ -423,4 +463,11 @@ fn audit_pins() {
         versions &= compatible(key, expected, &digest);
     }
     assert_ne!(versions, 0);
+    let [ite, dite, length, lookup, last, get] = library_operations(&p);
+    assert_eq!(Some(lookup), p.names.lookup("List.get?Internal"));
+    assert_eq!(Some(last), p.names.lookup("List.getLast?"));
+    assert_eq!(Some(ite), p.names.lookup("ite"));
+    assert_eq!(Some(dite), p.names.lookup("dite"));
+    assert_eq!(Some(length), p.names.lookup("List.length"));
+    assert_eq!(Some(get), p.names.lookup("List.get"));
 }

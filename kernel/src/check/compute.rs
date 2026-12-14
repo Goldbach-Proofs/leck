@@ -122,6 +122,12 @@ enum Need {
     KLeft,
     KRight(T),
     FieldLeft(T),
+    Length(T, u32),
+    GetFin,
+    GetVal { optional: bool },
+    Index { remaining: u32, optional: bool },
+    Last,
+    Branch(bool),
 }
 struct Frame {
     need: Need,
@@ -173,6 +179,7 @@ pub(super) struct Machine<'a> {
     // Larger heaps revert to generation-local sharing.
     captured: Map<(E, T), T>,
     symbol: Name,
+    lengths: Map<T, u32>,
     operations: Map<E, Option<Op>>,
     found: Option<Op>,
     // Results contain no cell IDs and survive collections. Both misses
@@ -222,6 +229,7 @@ impl<'a> Machine<'a> {
             weak: Map::default(),
             captured: Map::default(),
             symbol: 0,
+            lengths: Map::default(),
             operations: Map::default(),
             found: None,
             selectors: Map::default(),
@@ -759,6 +767,17 @@ impl<'a> Machine<'a> {
         self.base = self.args.len();
         self.update = 0;
     }
+    fn option(&mut self, value: Option<T>) -> Option<T> {
+        let ctor = if value.is_some() {
+            self.prim.some
+        } else {
+            self.prim.none
+        };
+        if ctor == 0 || *self.p.by_name.get(ctor as usize)? >= self.limit {
+            return None;
+        }
+        Some(self.data(ctor, value.as_slice()))
+    }
     fn data(&mut self, n: Name, reversed: &[T]) -> T {
         let fields = Fields::append(&mut self.packed, reversed);
         self.alloc(Cell::Data(n, fields))
@@ -1174,7 +1193,50 @@ impl<'a> Machine<'a> {
                     }
                     let d = self.p.decls[id as usize];
                     let arity = self.args.len().checked_sub(self.base)?;
-                    if n == self.prim.zero {
+                    if !SYMBOLIC && arity >= 5 && (n == self.prim.ite || n == self.prim.dite) {
+                        self.args.truncate(self.args.len() - 2);
+                        let h = self.args.pop()?;
+                        // The pinned conditional scrutinizes only Decidable.decide.
+                        // Keep the other field lazy and pass it to the selected
+                        // branch of dite, exactly as in its defining equation.
+                        if n == self.prim.dite {
+                            let proof = self.alloc(Cell::Proj(1, h));
+                            self.args.push(proof);
+                        }
+                        self.need(Need::Branch(n == self.prim.dite));
+                        self.need(Need::Project(0));
+                        next = Atom(h);
+                        continue;
+                    } else if !SYMBOLIC && n == self.prim.length && arity == 2 {
+                        self.args.pop()?;
+                        let l = self.args.pop()?;
+                        self.need(Need::Length(0, 0));
+                        next = Atom(l);
+                        continue;
+                    } else if !SYMBOLIC && n == self.prim.lookup && arity == 3 {
+                        self.args.pop()?;
+                        let list = self.args.pop()?;
+                        let index = self.args.pop()?;
+                        self.args.push(list);
+                        self.need(Need::GetVal { optional: true });
+                        next = Atom(index);
+                        continue;
+                    } else if !SYMBOLIC && n == self.prim.last && arity == 2 {
+                        self.args.pop()?;
+                        let list = self.args.pop()?;
+                        self.args.push(0);
+                        self.need(Need::Last);
+                        next = Atom(list);
+                        continue;
+                    } else if !SYMBOLIC && n == self.prim.get && arity >= 3 {
+                        self.args.pop()?;
+                        let l = self.args.pop()?;
+                        let i = self.args.pop()?;
+                        self.args.push(l);
+                        self.need(Need::GetFin);
+                        next = Atom(i);
+                        continue;
+                    } else if n == self.prim.zero {
                         NUM
                     } else if n == self.prim.succ && arity == 1 {
                         if SYMBOLIC {
@@ -1421,6 +1483,27 @@ impl<'a> Machine<'a> {
                 self.update = frame.update;
                 self.base = frame.base;
                 match frame.need {
+                    Need::Branch(dependent) => {
+                        let proof = if dependent {
+                            Some(self.args.pop()?)
+                        } else {
+                            None
+                        };
+                        let yes = self.args.pop()?;
+                        let no = self.args.pop()?;
+                        let branch = if value == (SYM | self.prim.yes) {
+                            yes
+                        } else if value == (SYM | self.prim.no) {
+                            no
+                        } else {
+                            return None;
+                        };
+                        if let Some(p) = proof {
+                            self.args.push(p);
+                        }
+                        next = Atom(branch);
+                        continue 'run;
+                    }
                     Need::Memo => {}
                     Need::Observe(k, x, y) => {
                         self.observing = false;
@@ -1466,6 +1549,92 @@ impl<'a> Machine<'a> {
                     Need::Project(i) => {
                         next = Atom(self.project(value, i)?);
                         continue 'run;
+                    }
+                    Need::Length(first, n) => {
+                        let (h, x) = self.fields(value)?;
+                        let mut total = n;
+                        if h == self.prim.list_cons {
+                            if let Some(&m) = self.lengths.get(&value) {
+                                total = n.checked_add(m)?
+                            } else {
+                                self.need(Need::Length(
+                                    if n == 0 { value } else { first },
+                                    n.checked_add(1)?,
+                                ));
+                                next = Atom(self.element(x, 0)?);
+                                continue 'run;
+                            }
+                        } else if h != self.prim.list_nil {
+                            return None;
+                        }
+                        if n != 0 && self.lengths.len() < 131072 {
+                            self.lengths.insert(first, total);
+                        }
+                        value = self.num(u64::from(total))
+                    }
+                    Need::GetFin => {
+                        let (h, x) = self.fields(value)?;
+                        if h != self.prim.fin_mk {
+                            return None;
+                        }
+                        self.need(Need::GetVal { optional: false });
+                        next = Atom(self.element(x, 1)?);
+                        continue 'run;
+                    }
+                    Need::GetVal { optional } => {
+                        let remaining = self.small(value)?.try_into().ok()?;
+                        let list = self.args.pop()?;
+                        self.need(Need::Index {
+                            remaining,
+                            optional,
+                        });
+                        next = Atom(list);
+                        continue 'run;
+                    }
+                    Need::Index {
+                        remaining,
+                        optional,
+                    } => {
+                        let (h, x) = self.fields(value)?;
+                        if optional && h == self.prim.list_nil {
+                            value = self.option(None)?
+                        } else if h != self.prim.list_cons {
+                            return None;
+                        } else if remaining == 0 {
+                            let item = self.element(x, 1)?;
+                            if optional {
+                                value = self.option(Some(item))?
+                            } else {
+                                next = Atom(item);
+                                continue 'run;
+                            }
+                        } else {
+                            self.need(Need::Index {
+                                remaining: remaining - 1,
+                                optional,
+                            });
+                            next = Atom(self.element(x, 0)?);
+                            continue 'run;
+                        }
+                    }
+                    Need::Last => {
+                        let (h, x) = self.fields(value)?;
+                        let previous = self.args.pop()?;
+                        if h == self.prim.list_nil {
+                            let item = if previous == 0 {
+                                None
+                            } else {
+                                Some(self.project(previous, 0)?)
+                            };
+                            value = self.option(item)?;
+                        } else if h == self.prim.list_cons {
+                            self.args.push(value);
+                            self.need(Need::Last);
+                            next = Atom(self.element(x, 0)?);
+                            continue 'run;
+                        } else {
+                            return None;
+                        }
                     }
                     Need::Succ => value = self.op(Op::Add, value, NUM | 1)?,
                     Need::Rec(r) => {
@@ -1576,7 +1745,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn library_names_do_not_grant_primitive_behavior() {
+    fn primitive_lookup_requires_the_qualified_name_and_definition() {
         let src = br#"{"meta":{"format":{"version":"3.1.0"}}}
 {"in":1,"str":{"pre":0,"str":"sub"}}
 {"in":2,"str":{"pre":0,"str":"List"}}
@@ -1595,14 +1764,10 @@ mod tests {
         p.check(1).unwrap();
         let prim = primitive::Primitives::new(&p);
         assert!(prim.ops.is_empty());
-        let naturals = Naturals::default();
-        let mut c = Check::for_test(&p, &naturals);
-        c.limit = p.decls.len() as u32;
-        for n in [1, 3, 4, 5, 6] {
-            let mut m = Machine::new(&c);
-            m.args.extend([NUM; 5]);
-            assert!(m.run(SYM | n, &mut Args::new(), false).is_none());
-        }
+        assert_eq!(prim.get, NONE);
+        assert_eq!(prim.length, NONE);
+        assert_eq!(prim.ite, NONE);
+        assert_eq!(prim.dite, NONE);
     }
 
     // Mock only the dispatch table. These tests isolate machine operations
@@ -1703,6 +1868,141 @@ mod tests {
             m.run(NUM | 42, &mut Args::new(), false),
             Some(Scalar::Number(42))
         ));
+    }
+
+    #[test]
+    fn dependent_branch_forwards_its_evidence_without_forcing_the_other_branch() {
+        let mut p = two_symbols();
+        for (name, fields) in [(3, 2), (4, 0), (5, 0)] {
+            p.by_name.push(p.decls.len() as u32);
+            p.decls.push(Decl {
+                name,
+                params: 0,
+                ty: 0,
+                kind: Kind::Ctor(p.ctors.len() as u32),
+                group: 0,
+            });
+            p.ctors.push(Ctor {
+                induct: 0,
+                idx: 0,
+                params: 0,
+                fields,
+            });
+        }
+        p.exprs
+            .extend([Expr::new(BVAR, 0, 0), Expr::new(LAM, 0, 0)]);
+        p.uses.extend([1, 0]);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 5;
+        c.prim.ite = 1;
+        c.prim.dite = 2;
+        c.prim.yes = 4;
+        c.prim.no = 5;
+        for op in [1, 2] {
+            for tag in [4, 5] {
+                let mut m = Machine::new(&c);
+                let h = m.data(3, &[NUM | 8, SYM | tag]);
+                let good = if op == 1 { NUM | 7 } else { RAW | 1 };
+                let (yes, no) = if tag == 4 { (good, 0) } else { (0, good) };
+                m.args.extend([no, yes, h, 0, 0]);
+                assert!(
+                    m.run(SYM | op, &mut Args::new(), false)
+                        == Some(Scalar::Number(6 + u64::from(op)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_observations_follow_the_spine_and_stop_on_unknown_data() {
+        let p = two_symbols();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.length = 1;
+        c.prim.get = 2;
+        c.prim.list_nil = 3;
+        c.prim.list_cons = 4;
+        c.prim.fin_mk = 5;
+        for (op, index, want) in [
+            (1, 0, Some(3)),
+            (2, 0, Some(7)),
+            (2, 2, Some(9)),
+            (2, 3, None),
+            (2, 4, None),
+        ] {
+            let mut m = Machine::new(&c);
+            let mut xs = m.data(3, &[]);
+            for n in [9, 8, 7] {
+                xs = m.data(4, &[xs, NUM | n]);
+            }
+            if op == 2 {
+                let fin = m.data(if index == 4 { 6 } else { 5 }, &[0, NUM | index]);
+                m.args.push(fin);
+            }
+            m.args.extend([xs, 0]);
+            assert!(m.run(SYM | op, &mut Args::new(), false) == want.map(Scalar::Number));
+        }
+    }
+
+    #[test]
+    fn optional_lookup_distinguishes_absence_from_stuck_data() {
+        let mut p = two_symbols();
+        for (name, fields) in [(3, 0), (4, 2), (5, 0), (6, 1)] {
+            p.by_name.push(p.decls.len() as u32);
+            p.decls.push(Decl {
+                name,
+                params: 0,
+                ty: 0,
+                kind: Kind::Ctor(p.ctors.len() as u32),
+                group: 0,
+            });
+            p.ctors.push(Ctor {
+                induct: 0,
+                idx: 0,
+                params: 0,
+                fields,
+            });
+        }
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 6;
+        c.prim.lookup = 1;
+        c.prim.last = 2;
+        c.prim.list_nil = 3;
+        c.prim.list_cons = 4;
+        c.prim.none = 5;
+        c.prim.some = 6;
+        // None at the outer level means the machine itself declined.
+        let run = |op, index, len, closed| -> Option<Option<u64>> {
+            let mut m = Machine::new(&c);
+            let mut list = if closed { m.data(3, &[]) } else { 0 };
+            for i in (0..len).rev() {
+                list = m.data(4, &[list, NUM | (10 + i)]);
+            }
+            if op == 1 {
+                m.args.push(NUM | index);
+            }
+            m.args.extend([list, 0]);
+            let root = m.alloc(Cell::Busy);
+            m.update = root;
+            m.run(SYM | op, &mut Args::new(), false);
+            let answer = m.deref(root);
+            match m.fields(answer)?.0 {
+                5 => Some(None),
+                6 => Some(Some(m.small(m.project(answer, 0)?)?)),
+                _ => panic!("unexpected option constructor"),
+            }
+        };
+        assert_eq!(run(1, 0, 0, true), Some(None));
+        assert_eq!(run(1, 1, 3, true), Some(Some(11)));
+        assert_eq!(run(1, 3, 3, true), Some(None));
+        assert_eq!(run(1, 1, 3, false), Some(Some(11)));
+        assert_eq!(run(1, 3, 3, false), None);
+        assert_eq!(run(2, 0, 0, true), Some(None));
+        assert_eq!(run(2, 0, 3, true), Some(Some(12)));
+        assert_eq!(run(2, 0, 3, false), None);
     }
 
     #[test]

@@ -134,6 +134,7 @@ impl Machine<'_> {
             }
         }
         self.weak.clear();
+        self.lengths.clear();
         if self.big_bytes > 1 << 20 || self.threshold > 1 << 20 {
             self.captured.clear();
         }
@@ -160,6 +161,7 @@ impl Machine<'_> {
             }
             if let Need::Right(_, ref mut t)
             | Need::KRight(ref mut t)
+            | Need::Length(ref mut t, _)
             | Need::FieldLeft(ref mut t) = f.need
             {
                 forward(old, &mut live, t)
