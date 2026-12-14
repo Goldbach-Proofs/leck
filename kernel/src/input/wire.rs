@@ -81,9 +81,9 @@ impl<I: Read> Wire<I> {
         r.name(self.number()?)
     }
     fn names(&mut self, r: &Reader) -> R<Vec<Name>> {
-        let ns = self.vector()?;
-        for &n in &ns {
-            r.name(n)?;
+        let mut ns = self.vector()?;
+        for n in &mut ns {
+            *n = r.name(*n)?;
         }
         Ok(ns)
     }

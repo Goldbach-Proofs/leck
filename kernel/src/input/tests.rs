@@ -182,3 +182,32 @@ fn elimination_depends_on_the_checked_universe() {
     let p = example(include_bytes!("fixtures/annotation-elim.ndjson"));
     rejects(&p, "wrong recursor universe parameters");
 }
+#[test]
+fn structural_names_and_metadata_cannot_hide_duplicates() {
+    let prefix = r#"{"in":1,"str":{"pre":0,"str":"Top"}}
+{"in":2,"str":{"pre":0,"str":"Top"}}
+{"in":3,"str":{"pre":1,"str":"P"}}
+{"in":4,"str":{"pre":2,"str":"P"}}
+{"in":5,"str":{"pre":1,"str":"t"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":3,"type":0,"levelParams":[],"isUnsafe":false}}
+{"const":{"name":4,"us":[]},"ie":1}
+{"ie":2,"mdata":{"data":{},"expr":1}}"#;
+    let end = r#"{"axiom":{"name":5,"type":2,"levelParams":[],"isUnsafe":false}}"#;
+    let accepted = format!("{prefix}\n{end}");
+    read(&accepted).unwrap().check(1).unwrap();
+    // Both the compact and fallback decoders canonicalize name references.
+    read(&accepted.replace(':', ": "))
+        .unwrap()
+        .check(1)
+        .unwrap();
+    for bad in [
+        end.replace("\"name\":5", "\"name\":4"),
+        end.replace("[]", "[1,2]"),
+        r#"{"in":4,"str":{"pre":0,"str":"Y"}}"#.to_owned(),
+        r#"{"ie":3,"mdata":{"expr":1}}"#.to_owned(),
+        r#"{"ie":3,"mdata":{"data":{},"expr":3}}"#.to_owned(),
+    ] {
+        assert!(read(&format!("{prefix}\n{bad}")).is_err(), "{bad}");
+    }
+}

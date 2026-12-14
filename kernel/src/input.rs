@@ -57,6 +57,9 @@ fn grow<T: Clone>(v: &mut Vec<T>, i: u32, missing: T) -> R<()> {
 struct Reader {
     p: Program,
     meta: bool,
+    // Different record IDs can denote one structural Lean name. Keep the
+    // first ID as representative, including for prefixes of later names.
+    aliases: rustc_hash::FxHashMap<Name, Name>,
     level_depth: Vec<u16>,
 }
 
@@ -71,6 +74,7 @@ impl Reader {
         Self {
             p,
             meta: false,
+            aliases: Default::default(),
             level_depth: vec![0],
         }
     }
@@ -79,7 +83,15 @@ impl Reader {
             n != 0 && matches!(self.p.names.nodes.get(n as usize),Some((p,_)) if *p!=NONE),
             "undefined name #{n}"
         );
-        Ok(n)
+        Ok(if self.aliases.is_empty() {
+            n
+        } else {
+            *self.aliases.get(&n).unwrap_or(&n)
+        })
+    }
+
+    fn names(&self, x: &Json, k: &str) -> R<Vec<Name>> {
+        items(x, k)?.iter().map(|v| self.name(num(v)?)).collect()
     }
     fn level(&self, n: U) -> R<U> {
         require!(
@@ -168,19 +180,17 @@ impl Reader {
         self.add_name(i, pre, part)
     }
     fn add_name(&mut self, i: u32, pre: Name, part: Part) -> R<()> {
-        if pre != 0 {
-            self.name(pre)?;
-        }
+        let pre = if pre == 0 { 0 } else { self.name(pre)? };
         let names = &mut self.p.names;
         grow(&mut names.nodes, i, (NONE, Part::Num(0)))?;
         require!(
             names.nodes[i as usize].0 == NONE,
             "duplicate name index {i}"
         );
-        require!(
-            names.ids.insert((pre, part), i).is_none(),
-            "duplicate interned name at {i}"
-        );
+        let canonical = *names.ids.entry((pre, part)).or_insert(i);
+        if canonical != i {
+            self.aliases.insert(i, canonical);
+        }
         names.nodes[i as usize] = (pre, part);
         if self.p.by_name.len() <= i as usize {
             self.p.by_name.resize(i as usize + 1, NONE)
@@ -284,6 +294,12 @@ impl Reader {
                     .into(),
             );
             Expr::new(STR, 0, j)
+        } else if let Some(m) = o.get("mdata") {
+            // lean4export --export-mdata. The data has no effect on
+            // conversion but its operand is still an ordinary expression.
+            require!(field(m, "data")?.is_object(), "invalid metadata");
+            let source = self.expr(get(m, "expr")?)?;
+            self.p.exprs[source as usize]
         } else if let Some(q) = o.get("proj") {
             let n = self.name(get(q, "typeName")?)?;
             let j = self.p.projections.len() as u32;
@@ -313,13 +329,13 @@ impl Reader {
         self.add_expr(i, x)
     }
     fn head(&mut self, x: &Json, kind: Kind) -> R<()> {
-        let params = numbers(x, "levelParams")?;
+        let params = self.names(x, "levelParams")?;
         self.declare(get(x, "name")?, &params, get(x, "type")?, kind)
     }
     fn declare(&mut self, name: Name, params: &[Name], ty: E, kind: Kind) -> R<()> {
         let name = self.name(name)?;
         for (i, &n) in params.iter().enumerate() {
-            self.name(n)?;
+            require!(self.name(n)? == n, "noncanonical universe parameter");
             require!(!params[..i].contains(&n), "duplicate universe parameter");
         }
         let ty = self.expr(ty)?;
@@ -343,12 +359,12 @@ impl Reader {
         let types = items(x, "types")?;
         let names = types
             .iter()
-            .map(|t| get(t, "name"))
+            .map(|t| self.name(get(t, "name")?))
             .collect::<R<Vec<_>>>()?;
         require!(!types.is_empty(), "empty inductive group");
         for t in types {
             require!(
-                numbers(t, "all")? == names,
+                self.names(t, "all")? == names,
                 "inductive group members disagree"
             );
             require!(!flag(t, "isUnsafe")?, "unsafe inductive");
@@ -358,14 +374,11 @@ impl Reader {
             let info = Ind {
                 params: count(t, "numParams")?,
                 indices: count(t, "numIndices")?,
-                ctors: numbers(t, "ctors")?,
+                ctors: self.names(t, "ctors")?,
                 nested: count(t, "numNested")?,
                 rec: flag(t, "isRec")?,
                 reflexive: flag(t, "isReflexive")?,
             };
-            for &k in &info.ctors {
-                self.name(k)?;
-            }
             self.head(t, Kind::Ind(self.p.inds.len() as u32))?;
             self.p.inds.push(info);
         }
@@ -382,7 +395,7 @@ impl Reader {
         }
         for r in items(x, "recs")? {
             require!(
-                numbers(r, "all")? == names,
+                self.names(r, "all")? == names,
                 "recursor group members disagree"
             );
             require!(!flag(r, "isUnsafe")?, "unsafe recursor");
@@ -513,7 +526,7 @@ impl Reader {
         let mut params = smallvec::SmallVec::<[Name; 6]>::new();
         if p.first() != Some(&b']') {
             loop {
-                params.push(dec(&mut p)?);
+                params.push(self.name(dec(&mut p)?).ok()?);
                 if p.first() != Some(&b',') {
                     break;
                 }
@@ -571,7 +584,7 @@ impl Reader {
                 return None;
             }
             return Some((|| {
-                self.name(name)?;
+                let name = self.name(name)?;
                 for &l in &us {
                     self.level(l)?;
                 }
@@ -634,7 +647,7 @@ impl Reader {
                 }
                 return Some((|| {
                     self.expr(x)?;
-                    self.name(ty)?;
+                    let ty = self.name(ty)?;
                     let j = self.p.projections.len() as u32;
                     self.p.projections.push((ty, idx));
                     self.add_expr(id, Expr::new(PROJ, j, x))
