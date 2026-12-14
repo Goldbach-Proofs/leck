@@ -224,7 +224,71 @@ impl Check<'_> {
         found.ok_or_else(|| Error::invalid("missing nested inductive"))
     }
 
-    fn recursive_field(&mut self, b: &mut Block, t: V, x: V) -> R<Option<Child>> {
+    // Lean eliminates nested families in the *syntax* of constructor types
+    // before checking positivity. In a second view of the field replace the
+    // literal prefix by a fresh variable. Only this marker may survive as
+    // the head of a nested recursive argument. Merely finding the same
+    // prefix somewhere (for instance in a discarded argument) is not enough.
+    fn mark_nested(
+        &mut self,
+        e: E,
+        env: Env,
+        prefix: V,
+        marker: V,
+        seen: &mut Map<(E, Env), V>,
+    ) -> R<V> {
+        if let Some(&v) = seen.get(&(e, env)) {
+            return Ok(v);
+        }
+        self.start()?;
+        let term = self.eval(e, env)?;
+        let expr = self.p.expr(e);
+        let (a, b) = (expr.a(), expr.b());
+        let result = if self.same_syntax(term, prefix)? {
+            marker
+        } else {
+            match expr.tag() {
+                APP => {
+                    let f = self.mark_nested(a, env, prefix, marker, seen)?;
+                    let x = self.mark_nested(b, env, prefix, marker, seen)?;
+                    self.app(f, x)
+                }
+                PI | LAM => {
+                    let d = self.mark_nested(a, env, prefix, marker, seen)?;
+                    let x = self.local(d);
+                    let next = self.push(env, x);
+                    let body = self.mark_nested(b, next, prefix, marker, seen)?;
+                    if expr.tag() == PI {
+                        self.abstract_pi(x, body)
+                    } else {
+                        self.abstract_lam(x, body)
+                    }
+                }
+                LET => {
+                    // Mark *before* zeta. Even a let-bound alias of the
+                    // inductive must remain a variable during this walk.
+                    let (ty, rhs) = self.p.lets[a as usize];
+                    let d = self.mark_nested(ty, env, prefix, marker, seen)?;
+                    let value = self.mark_nested(rhs, env, prefix, marker, seen)?;
+                    let x = self.local(d);
+                    let next = self.push(env, x);
+                    let body = self.mark_nested(b, next, prefix, marker, seen)?;
+                    self.replace(body, x, value)?
+                }
+                PROJ => {
+                    let (n, i) = self.p.projections[a as usize];
+                    let v = self.mark_nested(b, env, prefix, marker, seen)?;
+                    self.v(Proj(n, i, v))
+                }
+                _ => term,
+            }
+        };
+        self.depth -= 1;
+        seen.insert((e, env), result);
+        Ok(result)
+    }
+
+    fn recursive_field(&mut self, b: &mut Block, t: V, x: V, source: (E, Env)) -> R<Option<Child>> {
         if !self.occurs(b, t, false)? {
             return Ok(None);
         }
@@ -269,6 +333,17 @@ impl Check<'_> {
             for &p in params {
                 self.occurs(b, p, true)?;
             }
+            let head = self.head(target);
+            let prefix = self.apps(head, params);
+            let ty = self.known_type(prefix)?;
+            let marker = self.local(ty);
+            let marked =
+                self.mark_nested(source.0, source.1, prefix, marker, &mut Map::default())?;
+            let (_, reduced) = self.telescope(marked)?;
+            require!(
+                self.head(reduced) == marker,
+                "nested family introduced by reduction"
+            );
             self.nested_family(b, n, us, params)?
         };
         Ok(Some(Child {
@@ -309,6 +384,14 @@ impl Check<'_> {
             let mut ty = self.eval(d.ty, env)?;
             self.sort(ty)?;
             ty = self.open_params(ty, &params, direct)?;
+            // Keep the source cursor for the pre-reduction nested pass.
+            let (mut raw, mut scope) = (d.ty, env);
+            for &p in &params {
+                let pi = self.p.expr(raw);
+                require!(pi.tag() == PI, "missing constructor parameter");
+                raw = pi.b();
+                scope = self.push(scope, p);
+            }
             let mut fields = Args::new();
             let mut children = Vec::new();
             while let Pi(domain, s) = self.node(ty) {
@@ -318,9 +401,13 @@ impl Check<'_> {
                     "constructor field in too high a universe"
                 );
                 let x = self.arg_local(domain)?;
-                if let Some(child) = self.recursive_field(b, domain, x)? {
+                let pi = self.p.expr(raw);
+                require!(pi.tag() == PI, "missing constructor field");
+                if let Some(child) = self.recursive_field(b, domain, x, (pi.a(), scope))? {
                     children.push(child)
                 }
+                raw = pi.b();
+                scope = self.push(scope, x);
                 fields.push(x);
                 ty = self.inst(s, x)?;
             }

@@ -211,3 +211,44 @@ fn structural_names_and_metadata_cannot_hide_duplicates() {
         assert!(read(&format!("{prefix}\n{bad}")).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn nested_inductives_are_introduced_before_reduction() {
+    // 2 = Layer, 3 = #0, 4 = Layer #0, 39 = fun X => Layer X,
+    // 40 = Tree. The single shared node 41 occurs in both the constructor
+    // and the accompanying eliminators. All variants reduce to Layer Tree.
+    const SOURCE: &str = include_str!("fixtures/nested.ndjson");
+    const SLOT: &str = r#"{"app":{"arg":40,"fn":2},"ie":41}"#;
+    let with = |new: &str| {
+        // Maintain a separate literal occurrence for the auxiliary family's
+        // motive and major premise. Only the constructor field is rewritten.
+        let data = SOURCE
+            .replace(SLOT, &format!("{new}\n{}", SLOT.replace(":41", ":204")))
+            .replace(r#""name":13,"type":41"#, r#""name":13,"type":204"#);
+        example(data.as_bytes())
+    };
+    with(SLOT).check(1).unwrap();
+    // (fun X => X) (Layer Tree)
+    let beta = r#"{"app":{"arg":40,"fn":2},"ie":200}
+{"ie":201,"lam":{"binderInfo":"default","body":3,"name":2,"type":0}}
+{"app":{"arg":200,"fn":201},"ie":41}"#;
+    with(beta).check(1).unwrap();
+    for redex in [
+        // wrap Tree
+        r#"{"const":{"name":16,"us":[]},"ie":200}
+{"app":{"arg":40,"fn":200},"ie":41}"#,
+        // (fun X => Layer X) Tree
+        r#"{"app":{"arg":40,"fn":39},"ie":41}"#,
+        // let X := Tree; Layer X
+        r#"{"ie":41,"letE":{"body":4,"name":2,"nondep":false,"type":0,"value":40}}"#,
+        // (fun _ => wrap Tree) (Layer Tree). A discarded literal occurrence
+        // must not be used to legitimize the result of unfolding wrap.
+        r#"{"const":{"name":16,"us":[]},"ie":200}
+{"app":{"arg":40,"fn":200},"ie":201}
+{"app":{"arg":40,"fn":2},"ie":202}
+{"ie":203,"lam":{"binderInfo":"default","body":201,"name":2,"type":0}}
+{"app":{"arg":202,"fn":203},"ie":41}"#,
+    ] {
+        rejects(&with(redex), "nested family introduced by reduction");
+    }
+}
