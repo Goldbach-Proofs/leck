@@ -80,14 +80,85 @@ def write_zip(tree: Path, archive: Path):
             zf.writestr(zi, p.read_bytes())
 
 
+# This feature is a property of our binary distribution. Cargo's default
+# features stay empty for library users and ordinary local builds.
+RELEASE_FEATURES = "malachite"
+MALACHITE = {"malachite-base", "malachite-nz"}
+
+
+def archive_sources(tree: Path, crates: dict[str, str]):
+    """Ship the exact Rust application and an offline, editable dependency tree."""
+    if crates.keys() != MALACHITE:
+        raise RuntimeError(f"unexpected Malachite dependency set: {crates}")
+    source = tree.parent / "source"
+    source.mkdir()
+    for name in ("Cargo.lock", "Cargo.toml", "kernel/Cargo.lock", "kernel/Cargo.toml",
+                 "LICENSE", "README.md", "lean-toolchain", "lakefile.toml", "lake-manifest.json",
+                 "scripts/dist.py", "scripts/test-dist.py", "docs/redistribution.md"):
+        dst = source / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, dst)
+    for folder, pattern in (("src", "*.rs"), ("kernel/src", "*.rs"), ("lean", "*.lean")):
+        for src in (ROOT / folder).rglob(pattern):
+            dst = source / src.relative_to(ROOT)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    shutil.copytree(ROOT / "licenses", source / "licenses")
+    subprocess.run(["cargo", "vendor", "--locked", "--versioned-dirs", "--respect-source-config",
+                    str(source / "vendor")], cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
+    config = source / ".cargo"
+    config.mkdir()
+    (config / "config.toml").write_text(
+        '[source.crates-io]\nreplace-with = "bundled"\n[source.bundled]\ndirectory = "vendor"\n',
+        encoding="utf-8",
+    )
+    # Treat just the two libraries as editable path dependencies on request.
+    # This leaves Cargo's normal checksum verification in place for other crates.
+    lines = ["[patch.crates-io]"]
+    for crate, version in sorted(crates.items()):
+        folder = f"vendor/{crate}-{version}"
+        if not (source / folder / "src/lib.rs").is_file():
+            raise RuntimeError(f"missing library source: {folder}")
+        lines.append(f'{crate} = {{ path = "{folder}" }}')
+    (config / "relink.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_tar_gz(source, tree / "source.tar.gz")
+
+
+def crate_notices(notices: Path, packages: list[dict]) -> dict[str, str]:
+    crates = {}
+    for pkg in packages:
+        if not pkg["source"]:
+            continue
+        name, version = pkg["name"], pkg["version"]
+        directory = Path(pkg["manifest_path"]).parent
+        files = [p for p in directory.iterdir() if p.is_file() and
+                 p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE", "UNLICENSE"))]
+        # These registry archives omit license texts. Check the SPDX expression
+        # before adding them and retain all upstream notices (including ibig).
+        if name in MALACHITE:
+            if pkg["license"] != "LGPL-3.0-only" or name in crates:
+                raise RuntimeError(f"review the license and version of {name}")
+            crates[name] = version
+            files.extend([ROOT / "licenses/LGPL-3.0.txt", ROOT / "licenses/GPL-3.0.txt"])
+        elif name in {"dashu-base", "dashu-int"} and pkg["license"] == "MIT OR Apache-2.0":
+            files.append(ROOT / "LICENSE")
+        if not files:
+            raise RuntimeError(f"missing redistribution notice for {name}")
+        location = notices / "crates" / f"{name}-{version}"
+        location.mkdir(parents=True)
+        for file in files:
+            shutil.copy2(file, location / file.name)
+    return crates
+
+
 def package(dest):
     triple, exe, fmt = detect_target()
     metadata = json.loads(output("cargo", "metadata", "--locked", "--format-version", "1",
-                                 "--filter-platform", triple))
+                                 "--features", RELEASE_FEATURES, "--filter-platform", triple))
     project = next(p for p in metadata["packages"] if Path(p["manifest_path"]).resolve() == (ROOT / "Cargo.toml").resolve())
     version = project["version"]
     archive_stem = f"leck-v{version}-{triple}"
-    subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--release", "--locked", "--features", RELEASE_FEATURES], cwd=ROOT, check=True)
     subprocess.run(["lake", "build", "leck-worker"], cwd=ROOT, check=True)
     w_env = worker_env()
     with tempfile.TemporaryDirectory() as work:
@@ -104,7 +175,7 @@ def package(dest):
         if output(str(worker_bin), "version", env=w_env) != output("lean", "--githash"):
             raise RuntimeError("worker toolchain differs from project")
         capabilities = json.loads(output(str(worker_bin), "capabilities", env=w_env))
-        required = {"protocol": 1, "theoremQueries": 2, "policy": False, "goalPolicy": False,
+        required = {"protocol": 1, "independentKernel": 1, "theoremQueries": 2, "policy": False, "goalPolicy": False,
                     "goalApplications": 1, "goalLimits": 1, "goalCommand": 1, "goalEnvSnapshot": 1}
         for key, expected in required.items():
             actual = capabilities.get(key)
@@ -148,18 +219,9 @@ def package(dest):
             src_r = rust / name
             if src_r.is_file():
                 shutil.copy2(src_r, notices / "rust" / name)
-        for pkg in metadata["packages"]:
-            if not pkg["source"]:
-                continue
-            directory = Path(pkg["manifest_path"]).parent
-            files = [p for p in directory.iterdir() if p.is_file() and
-                     p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE", "UNLICENSE"))]
-            if not files:
-                raise RuntimeError("missing redistribution notice for " + pkg["name"])
-            location = notices / "crates" / (pkg["name"] + "-" + pkg["version"])
-            location.mkdir(parents=True)
-            for file in files:
-                shutil.copy2(file, location / file.name)
+        crates = crate_notices(notices, metadata["packages"])
+        shutil.copy2(ROOT / "docs/redistribution.md", tree / "THIRD-PARTY.md")
+        archive_sources(tree, crates)
         dest.mkdir(parents=True, exist_ok=True)
         archive = dest / f"{tree.name}.{fmt}"
         if fmt == "zip":

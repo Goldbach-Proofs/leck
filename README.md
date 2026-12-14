@@ -35,6 +35,8 @@ leck --version
 
 To build from source on Linux, install Rust 1.89+ and Elan, check out the release, then run `./scripts/install.sh "$HOME/.local"`. Cross-platform release archives are built and verified automatically by `.github/workflows/release.yml` via `python3 scripts/dist.py` and `python3 scripts/test-dist.py`.
 
+Official CLI packages include Malachite (LGPL-3.0-only) for large integers in the experimental Rust kernel, plus the licenses and offline rebuild sources. Ordinary Cargo builds use Dashu. Choose `cargo build --release --locked --features malachite` to match the packaged arithmetic backend. [Components and relinking](docs/redistribution.md)
+
 ## Usage
 
 | Command | Operation | Input |

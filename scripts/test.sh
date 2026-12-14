@@ -5,6 +5,10 @@ cd "$root"
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo fmt --manifest-path kernel/Cargo.toml -- --check
+cargo clippy --locked --manifest-path kernel/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --locked --manifest-path kernel/Cargo.toml --features worker
+cargo test --locked --manifest-path kernel/Cargo.toml --features worker,malachite
 cargo build --locked --bins --example judge
 lake build leck-worker Leck:shared
 export LECK_BIN="$root/target/debug/leck" LECK_WORKER="$root/.lake/build/bin/leck-worker"
@@ -15,4 +19,4 @@ python3 tests/goal.py
 python3 tests/public_api.py
 python3 tests/concurrency.py
 python3 scripts/benchmark.py --binary "$LECK_BIN" --runs 1 --depth 8 --require-overlap
-bash "$root/scripts/test-dist.sh"
+python3 "$root/scripts/test-dist.py"

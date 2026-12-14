@@ -96,5 +96,6 @@ jobs:
           else
             gh release create "$tag" release-assets/* \
               --title "$tag" \
+              --notes "The CLI links Malachite (LGPL-3.0-only). Each archive includes THIRD-PARTY.md, license texts and source.tar.gz for offline relinking. Plain Cargo builds use Dashu." \
               --generate-notes
           fi
