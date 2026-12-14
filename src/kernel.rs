@@ -26,11 +26,12 @@ impl Kernel {
     pub(crate) fn schema(self) -> &'static str {
         match self {
             Self::Official => "leck.kernel.v1",
-            // v1 could have used dashu-int before its NTT carry fix.
+            // v1 predates the NTT carry fix. v2 allowed structure eta for
+            // Prop recursors and treated stuck non-sorts as data.
             Self::Independent if cfg!(feature = "malachite") => {
-                "leck.kernel.independent.malachite.v2"
+                "leck.kernel.independent.malachite.v3"
             }
-            Self::Independent => "leck.kernel.independent.v2",
+            Self::Independent => "leck.kernel.independent.v3",
         }
     }
     pub(crate) fn require(self, supported: u32) -> Result<()> {

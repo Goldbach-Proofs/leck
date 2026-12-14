@@ -71,3 +71,43 @@ fn no_out_of_scope_reference_even_in_a_later_worker() {
         assert!(p.check(jobs).is_err())
     }
 }
+
+#[test]
+fn large_elimination_does_not_license_prop_eta() {
+    // Lean 4.36, leanexport Eta -- stuck reduced valid
+    // inductive BoxP (a : Prop) : Prop where | mk (p : a)
+    // axiom P : Prop
+    // axiom h : BoxP P
+    // axiom F : Prop → Prop
+    // axiom x : F P
+    // axiom stuck : F (BoxP.rec (motive := fun _ => Prop) (fun _ => P) h)
+    // axiom p : P
+    // theorem witness : BoxP P := ⟨p⟩
+    // axiom reduced : F (BoxP.rec (motive := fun _ => Prop) (fun _ => P) witness)
+    // theorem valid : F P := x
+    let bytes = include_bytes!("fixtures/box-prop.ndjson");
+    let mut p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+    p.check(1).unwrap();
+    let valid = p.names.lookup("valid").unwrap();
+    let valid = p.by_name[valid as usize] as usize;
+    let witness = p.names.lookup("witness").unwrap();
+    let witness = p.by_name[witness as usize] as usize;
+    let Kind::Thm(body) = p.decls[witness].kind else {
+        panic!("expected theorem")
+    };
+    let check_rejected = |p: &Program| {
+        for jobs in [1, 4] {
+            let err = p.check(jobs).unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+            assert!(err.to_string().contains("valid: type mismatch"), "{err}");
+        }
+    };
+    // Reuse proof x. Unfolding a theorem exposes the constructor. A free
+    // premise or an opaque declaration with the same type must stay stuck.
+    p.decls[valid].ty = p.get(p.names.lookup("reduced").unwrap()).unwrap().ty;
+    p.check(1).unwrap();
+    p.decls[witness].kind = Kind::Opaque(body);
+    check_rejected(&p);
+    p.decls[valid].ty = p.get(p.names.lookup("stuck").unwrap()).unwrap().ty;
+    check_rejected(&p);
+}

@@ -96,9 +96,9 @@ impl Check<'_> {
         Ok(l)
     }
     pub(super) fn prop(&mut self, t: V) -> R<bool> {
-        let ty = self.known_type(t)?;
-        let w = self.whnf(ty)?;
-        Ok(matches!(self.node(w), Sort(0)))
+        // A stuck non-sort is not evidence for a data type (lean-0008).
+        // Levels::max/imax fold every level normalizing to zero to ID 0.
+        Ok(self.known_sort(t)? == 0)
     }
     pub(super) fn check(&mut self, v: V, t: V) -> R<()> {
         let known = self.h.memo[v as usize].ty;
@@ -339,4 +339,18 @@ impl Check<'_> {
         }
         unreachable!()
     }
+}
+
+#[test]
+fn proposition_test_requires_a_sort() {
+    let p = Program::default();
+    let naturals = compute::Naturals::default();
+    let mut c = Check::for_test(&p, &naturals);
+    let u = c.h.levels.imax(1, 0);
+    let prop = c.v(Sort(u));
+    let a = c.local(prop);
+    let proof = c.local(a);
+    assert!(c.prop(a).unwrap());
+    assert!(!c.prop(prop).unwrap());
+    assert_eq!(c.prop(proof), Err(Error::invalid("expected a sort")));
 }

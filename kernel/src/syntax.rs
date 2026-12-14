@@ -253,6 +253,15 @@ pub struct Program {
     pub(crate) recs: Vec<Rec>,
 }
 impl Program {
+    // Sufficient, deliberately incomplete test. A sort variable may be
+    // instantiated at zero, so it must never authorize a data-only shortcut.
+    pub(crate) fn returns_type(&self, ty: E) -> bool {
+        let mut ty = self.expr(ty);
+        while ty.tag() == PI {
+            ty = self.expr(ty.b());
+        }
+        ty.tag() == SORT && matches!(self.levels[ty.b() as usize], Level::Succ(_))
+    }
     pub fn declarations(&self) -> usize {
         self.decls.len()
     }

@@ -222,6 +222,9 @@ impl Check<'_> {
         if !self.occurs(b, t, false)? {
             return Ok(None);
         }
+        // Lean records these flags from the syntactic constructor domains.
+        // WHNF below is for positivity and recursive arguments only. An alias
+        // can expose a Pi, or erase the occurrence, without changing the flags.
         b.rec = true;
         b.reflexive |= matches!(self.node(t), Pi(..));
         let (binders, target) = self.telescope(t)?;

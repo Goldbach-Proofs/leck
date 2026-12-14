@@ -140,14 +140,16 @@ impl Check<'_> {
         let item = xs[pos];
         // Eta for nonrecursive, unindexed structures permits reducing an
         // eliminator to projections, even when its major does not normalize.
-        // Large elimination ensures that projections out of Prop are legal.
+        // Large elimination alone is insufficient. For example, And.rec
+        // on a variable cannot reduce. Only shortcut a visible Type here,
+        // leaving polymorphic families to the ordinary is-prop check.
         if let [rule] = r.rules.as_slice()
             && !r.k
             && !matches!(self.node(self.head(item)), Const(k,_) if k==rule.ctor)
             && let Some(c) = self.p.ctor(rule.ctor)
             && self.structure(c.induct).is_some()
             && let Some(fam) = self.p.get(c.induct)
-            && self.p.lists.get(d.params).len() > self.p.lists.get(fam.params).len()
+            && self.p.returns_type(fam.ty)
             && d.group == fam.group
         {
             let mut fields = Args::new();
@@ -220,6 +222,9 @@ impl Check<'_> {
         };
         match self.p.get(n)?.kind {
             Kind::Def { height, .. } => Some(height),
+            // Lean's kernel can unfold a theorem, even though the
+            // elaborator normally treats it as opaque. Unfold it last.
+            Kind::Thm(_) => Some(0),
             _ => None,
         }
     }
@@ -232,7 +237,7 @@ impl Check<'_> {
             return Ok(t);
         };
         let d = self.decl(n)?;
-        if let Kind::Def { rhs, .. } = d.kind {
+        if let Kind::Def { rhs, .. } | Kind::Thm(rhs) = d.kind {
             let root = self.root(d.params, us);
             let args = self.args(t);
             let r = self.apply_source(rhs, root, &args)?;
@@ -250,6 +255,11 @@ impl Check<'_> {
         self.start()?;
         let begin = self.steps;
         let mut v = self.core(t)?;
+        // Even a well-typed proof can loop under reduction. Detect exact
+        // cycles with Brent's algorithm on interned terms. A repeated head
+        // stays stuck, it never supplies a constructor or an equality.
+        let mut anchor = v;
+        let mut steps = 0u64;
         loop {
             let prev = self.h.memo[v as usize].wh;
             if prev != 0 {
@@ -265,6 +275,13 @@ impl Check<'_> {
                 break;
             }
             v = self.core(next)?;
+            if v == anchor {
+                break;
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                anchor = v;
+            }
         }
         self.depth -= 1;
         if self.trace && self.steps - begin > 100000 {

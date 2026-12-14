@@ -297,8 +297,9 @@ impl Definition<'_> {
         }
         h.update(self.expr(d.ty, 0)?);
         match d.kind {
-            // The kernel cannot unfold these. Their evidence, if present, is
-            // still checked separately by replay.
+            // Primitive reductions depend only on these signatures. Replay
+            // checks the evidence separately and the scalar machine declines
+            // any shortcut that would need to inspect a theorem body.
             Kind::Axiom | Kind::Thm(_) | Kind::Opaque(_) => h.update([0]),
             Kind::Def { rhs, .. } => {
                 h.update([1]);

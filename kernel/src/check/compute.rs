@@ -780,9 +780,9 @@ impl<'a> Machine<'a> {
     #[inline(always)]
     fn suspend(&mut self, e: E, env: T) -> Option<T> {
         let term = self.p.expr(e);
-        // An opaque function cannot expose a constructor, even if applied.
-        // Use the neutral sentinel rather than retaining all of its arguments
-        // (often a chain of proofs). Demanding the sentinel always gets stuck.
+        // Avoid retaining chains of proofs. The scalar machine deliberately
+        // declines to unfold theorems. Demanding one forces a fallback to
+        // ordinary conversion, which can expose its proof constructor.
         if term.tag() == APP {
             let mut h = self.p.expr(term.a());
             while h.tag() == APP {
@@ -1338,12 +1338,7 @@ impl<'a> Machine<'a> {
                     }
                     let (ctor, _) = self.fields(value)?;
                     let family = self.p.ctor(ctor)?.induct;
-                    let mut ty = self.p.expr(self.p.get(family)?.ty);
-                    while ty.tag() == PI {
-                        ty = self.p.expr(ty.b())
-                    }
-                    if ty.tag() != SORT || !matches!(self.p.levels[ty.b() as usize], Level::Succ(_))
-                    {
+                    if !self.p.returns_type(self.p.get(family)?.ty) {
                         return None;
                     }
                     path.push(ctor);
@@ -1515,17 +1510,7 @@ mod tests {
         super::super::on_worker_stack(|| {
             let p = Program::default();
             let naturals = Naturals::default();
-            let mut c = Check {
-                p: &p,
-                prim: primitive::Primitives::new(&p),
-                naturals: &naturals,
-                h: Heap::new(),
-                depth: 0,
-                limit: 0,
-                steps: 0,
-                budget: u64::MAX,
-                trace: false,
-            };
+            let mut c = Check::for_test(&p, &naturals);
             let lo = (BigUint::from((1u64 << 63) + 1) << 64usize) + (u64::MAX - 1);
             for shift in [3999usize * 64, 4000 * 64, 4096 * 64] {
                 let x = (BigUint::ONE << shift) + &lo;

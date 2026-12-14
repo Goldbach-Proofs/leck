@@ -168,6 +168,23 @@ struct Check<'a> {
     trace: bool,
 }
 
+#[cfg(test)]
+impl<'a> Check<'a> {
+    fn for_test(p: &'a Program, naturals: &'a compute::Naturals) -> Self {
+        Self {
+            p,
+            prim: primitive::Primitives::new(p),
+            naturals,
+            h: Heap::new(),
+            depth: 0,
+            limit: 0,
+            steps: 0,
+            budget: u64::MAX,
+            trace: false,
+        }
+    }
+}
+
 /// Elapsed nanoseconds from the beginning of the replay request. A span
 /// counts only the declarations actually checked by this worker.
 #[derive(Clone, Copy, Debug)]
