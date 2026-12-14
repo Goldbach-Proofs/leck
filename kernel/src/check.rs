@@ -16,6 +16,7 @@ mod inductive;
 mod infer;
 mod reduce;
 mod primitive;
+mod arithmetic;
 mod compute;
 mod quotient;
 

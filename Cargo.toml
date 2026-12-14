@@ -7,6 +7,9 @@ description = "Incremental kernel verification for Lean 4"
 license = "Apache-2.0"
 repository = "https://github.com/Goldbach-Proofs/leck"
 
+[features]
+system-gmp = ["leck-kernel/system-gmp"]
+
 [dependencies]
 leck-kernel = { path = "kernel", features = ["worker"] }
 anyhow = "1"

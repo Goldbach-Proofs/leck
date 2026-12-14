@@ -81,14 +81,14 @@ impl Check<'_>{
     let x=self.as_big(a);
     let y=self.as_big(b);
     let n=match op{
-        Add=>x+y,Sub=>if x>y{x-y}else{BigUint::zero()},Mul=>x*y,
+        Add=>x+y,Sub=>if x>y{x-y}else{BigUint::zero()},Mul=>arithmetic::multiply(&x,&y),
         Div=>if y.is_zero(){BigUint::zero()}else{x/y},Mod=>if y.is_zero(){x}else{x%y},
         Pow if x.is_zero()=>BigUint::from(u8::from(y.is_zero())),
         Pow if (x.bit_len() as u64)==1=>x,
         Pow=>{
             let exp=y.to_u32().ok_or_else(||Error::unsupported("large exponent"))?;
             if (x.bit_len() as u64).saturating_mul(exp as u64)>8*1024*1024*1024{return Err(Error::unsupported("power size"))}
-            x.pow(exp as usize)
+            arithmetic::power(&x,exp)
         }
         Gcd=>{let(mut x,mut y)=(x,y);while !y.is_zero(){let r=&x%&y;x=y;y=r}x}
         And=>x&y,Or=>x|y,Xor=>x^y,

@@ -362,12 +362,12 @@ impl<'a> Machine<'a>{
     let left=self.operand(a)?;let right=self.operand(b)?;
     let (x,y)=(&*left,&*right);
     let z=match op {
-        Add=>x+y, Sub=>if x<y{BigUint::zero()}else{x-y},Mul=>x*y,
+        Add=>x+y, Sub=>if x<y{BigUint::zero()}else{x-y},Mul=>arithmetic::multiply(x,y),
         Div=>if y.is_zero(){BigUint::zero()}else{x/y},
         Mod=>if y.is_zero(){return Some(a)}else{x%y},
         Pow if x.is_zero()=>BigUint::from(u8::from(y.is_zero())),
         Pow if x.bit_len()==1=>return Some(a),
-        Pow=>{let k=y.to_u32()?;if (x.bit_len() as u64).saturating_mul(k as u64)>1<<31{return None}x.pow(k as usize)}
+        Pow=>{let k=y.to_u32()?;if (x.bit_len() as u64).saturating_mul(k as u64)>1<<31{return None}arithmetic::power(x,k)}
         Gcd=>{let(mut x,mut y)=(left.into_owned(),right.into_owned());while !y.is_zero(){let r=&x%&y;x=y;y=r}x}
         And=>x&y,Or=>x|y,Xor=>x^y,
         Shl if x.is_zero()=>return Some(NUM),
