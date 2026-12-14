@@ -9,6 +9,15 @@ use rustc_hash::FxHashMap as Map;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicUsize,Ordering};
 
+const WORKER_STACK:usize=192*1024*1024;
+
+// Multiplication of large values can exceed libtest's small default stack
+// in unoptimized builds. Run direct arithmetic tests like real kernel jobs.
+#[cfg(test)]
+fn on_worker_stack(test:fn()){
+    std::thread::Builder::new().stack_size(WORKER_STACK).spawn(test).unwrap().join().unwrap()
+}
+
 mod equality;
 mod index;
 use index::{Index,ValueCache};
@@ -149,7 +158,7 @@ impl Program {
             let next=&next;let debug=debug.clone();
             let prim=prim.clone();
             let naturals=&naturals;
-            let t=thread::Builder::new().name(format!("kernel-{worker}")).stack_size(192*1024*1024)
+            let t=thread::Builder::new().name(format!("kernel-{worker}")).stack_size(WORKER_STACK)
               .spawn_scoped(scope,move ||->R<WorkerSpan>{
                  let mut span=WorkerSpan{start_ns:0,stop_ns:0,count:0};
                  let mut stats_values=([0usize;7],0u64);

@@ -133,11 +133,7 @@ impl Machine<'_>{
             return Some(self.num(n))
         }
         if ws.len()*W as usize>1<<31{return None}
-        let id=self.wide.len()as u32;
-        let x=Wide::Digits(ws);
-        self.big_bytes+=x.bytes();
-        self.wide.push(Some(x));
-        Some(self.alloc(Cell::Big(id)))
+        self.adopt(Wide::Digits(ws))
     }
     pub(super) fn word_op(&mut self,op:Op,a:T,b:T)->Option<T>{
         use Op::*;

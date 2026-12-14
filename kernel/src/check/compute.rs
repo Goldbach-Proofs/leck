@@ -49,7 +49,7 @@ const RAW:u32=3<<30;
 
 #[derive(Clone,Copy,Debug)]
 enum Cell{
-    Thunk(E,T), Lam(E,T), App(T,T), Proj(u32,T), Data(Name,T), Slot(T,T),
+    Thunk(E,T), Lam(E,T), App(T,T), Proj(u32,T), Data(Name,T), Family(Name,T), Slot(T,T),
     Wide(u64), Big(u32), Saved(u32), Shifted(T,u32), Power(u32), Ones(u32), Inverted(T,u32), Alias(T), Moved(T), Busy, Empty,
 }
 #[derive(Debug,Clone,Copy)]
@@ -59,7 +59,7 @@ use Control::{Atom,Code};
 #[derive(Debug,Clone,Copy)]
 enum Need {
     // Operators strict in a single argument.
-    Memo, Observe(Name,T,T), Succ, Left(Op), Right(Op,T), Project(u32), Rec(u32), Quot, KLeft, KRight(T),
+    Memo, Observe(Name,T,T), Succ, Left(Op), Right(Op,T), Project(u32), Rec(u32), Quot, KLeft, KRight(T), FieldLeft(T),
 }
 struct Frame {
     need:Need,
@@ -75,6 +75,7 @@ struct Machine<'a>{
     prim:&'a primitive::Primitives,
     limit:u32,
     cells:Vec<Cell>,
+    intern:Map<u64,T>,
     wide:Vec<Option<Wide>>,
     origins:Map<T,E>,
     saved:Vec<Arc<BigUint>>,
@@ -112,7 +113,7 @@ fn forward(src:&mut [Cell],dest:&mut Vec<Cell>,t:&mut T) {
 impl<'a> Machine<'a>{
  fn new(c:&'a Check<'_>)->Self{
     Self{p:c.p,prim:&c.prim,limit:c.limit,cells:vec![Cell::Empty],
-        wide:Vec::new(),origins:Map::default(),saved:Vec::new(),naturals:c.naturals,big_bytes:0,byte_target:80<<20,threshold:1<<20,args:Vec::new(),
+        intern:Map::default(),wide:Vec::new(),origins:Map::default(),saved:Vec::new(),naturals:c.naturals,big_bytes:0,byte_target:80<<20,threshold:1<<20,args:Vec::new(),
         frames:Vec::new(),base:0,update:0,fuel:0,gc_count:0,calls:Map::default(),retained:0,worth_sharing:Map::default(),observing:false,closed:Map::default(),mask_cache:Map::default(),last:Atom(0),weak:Map::default(),symbol:0}
  }
 
@@ -148,7 +149,7 @@ impl<'a> Machine<'a>{
     for f in &self.frames{
         todo.push((f.update,ALL));
         if let Need::Observe(_,x,y)=f.need{todo.push((x,ALL));todo.push((y,ALL))}
-        if let Need::Right(_,t)|Need::KRight(t)=f.need{todo.push((t,ALL))}
+        if let Need::Right(_,t)|Need::KRight(t)|Need::FieldLeft(t)=f.need{todo.push((t,ALL))}
     }
     todo.push((self.update,ALL));
     for &t in self.closed.values(){todo.push((t,ALL))}
@@ -168,7 +169,7 @@ impl<'a> Machine<'a>{
                 let m=self.mask(e,128);
                 todo.push((env,if m==ALL{m}else{m>>1}))
             }
-            Cell::Data(_,env)|Cell::Proj(_,env)|Cell::Alias(env)|Cell::Shifted(env,_)|Cell::Inverted(env,_)=>todo.push((env,ALL)),
+            Cell::Family(_,env)|Cell::Data(_,env)|Cell::Proj(_,env)|Cell::Alias(env)|Cell::Shifted(env,_)|Cell::Inverted(env,_)=>todo.push((env,ALL)),
             Cell::App(f,a)=>{todo.push((f,ALL));todo.push((a,ALL))}
             _=>{}
         }
@@ -183,7 +184,8 @@ impl<'a> Machine<'a>{
  #[cold]
  fn collect(&mut self,control:&mut Control)->Option<()>{
     self.weak.clear();
-    if self.threshold>=1<<21 || self.gc_count%8==3{self.trim(*control)}
+    self.intern.clear();
+    if self.big_bytes>=32<<20 || self.threshold>=1<<21 || self.gc_count%8==3{self.trim(*control)}
     let mut live=Vec::with_capacity(self.threshold/2);
     let mut big=Vec::new();
     let mut bytes=0;
@@ -194,7 +196,7 @@ impl<'a> Machine<'a>{
     for f in &mut self.frames{
         forward(old,&mut live,&mut f.update);
         if let Need::Observe(_,ref mut x,ref mut y)=f.need{forward(old,&mut live,x);forward(old,&mut live,y)}
-        if let Need::Right(_,ref mut t)|Need::KRight(ref mut t)=f.need{forward(old,&mut live,t)}
+        if let Need::Right(_,ref mut t)|Need::KRight(ref mut t)|Need::FieldLeft(ref mut t)=f.need{forward(old,&mut live,t)}
     }
     forward(old,&mut live,&mut self.update);
     self.origins.clear();
@@ -212,11 +214,12 @@ impl<'a> Machine<'a>{
         let mut node=live[i];
         match &mut node{
             Cell::Slot(x,y)|Cell::App(x,y)=>{forward(old,&mut live,x);forward(old,&mut live,y)}
-            Cell::Thunk(_,x)|Cell::Lam(_,x)|Cell::Proj(_,x)|Cell::Data(_,x)|Cell::Alias(x)=>forward(old,&mut live,x),
+            Cell::Thunk(_,x)|Cell::Lam(_,x)|Cell::Proj(_,x)|Cell::Family(_,x)|Cell::Data(_,x)|Cell::Alias(x)=>forward(old,&mut live,x),
             Cell::Big(k) if *k&ABS!=0=>{}
             Cell::Shifted(x,_)|Cell::Inverted(x,_)=>forward(old,&mut live,x),
             Cell::Big(k)=>{
                 let x=self.wide[*k as usize].take()?;
+                if let Some(h)=Self::fingerprint(&x){self.intern.insert(h,i as T);}
                 bytes+=x.bytes();
                 *k=big.len()as u32;big.push(Some(x));
             }
@@ -225,7 +228,7 @@ impl<'a> Machine<'a>{
         }
         live[i]=node;i+=1
     }
-    if live.len()>8_000_000 || bytes>256<<20{
+    if live.len()>8_000_000 || bytes>384<<20{
         if std::env::var_os("LECK_MACHINE_PROFILE").is_some(){
             let mut freq=Map::default();
             for c in &live{
@@ -255,10 +258,26 @@ impl<'a> Machine<'a>{
  fn bigint(&mut self,n:BigUint)->Option<T>{
     if let Some(k)=n.to_u64(){return Some(self.num(k))}
     if (n.bit_len() as u64)>1<<31{return None}
-    let i=self.wide.len()as u32;
-    self.big_bytes+=(n.bit_len() as u64).div_ceil(8)as usize;
-    self.wide.push(Some(Wide::Natural(n)));
-    Some(self.alloc(Cell::Big(i)))
+    self.adopt(Wide::Natural(n))
+ }
+ fn fingerprint(x:&Wide)->Option<u64>{
+    use std::hash::Hasher;
+    let ws=x.view().as_words();
+    let len=ws.len();
+    if len<128{return None}
+    let mut h=rustc_hash::FxHasher::default();
+    h.write_usize(len);
+    for i in [0,1,2,3,len>>3,len>>2,len>>1,len-4,len-3,len-2,len-1]{h.write_u64(ws[i] as u64)}
+    Some(h.finish())
+ }
+ fn adopt(&mut self,x:Wide)->Option<T>{
+    if let Some(h)=Self::fingerprint(&x){
+        if let Some(&t)=self.intern.get(&h) && let Some((y,0))=self.wide_ref(t) && x.view().as_words()==y.as_words(){return Some(t)}
+        self.intern.insert(h,self.cells.len() as T);
+    }
+    let id=self.wide.len() as u32;
+    self.big_bytes+=x.bytes();self.wide.push(Some(x));
+    Some(self.alloc(Cell::Big(id)))
  }
  #[inline(always)]fn small(&self,t:T)->Option<u64>{
     if t&KIND==NUM{return Some((t&ID)as u64)}
@@ -539,6 +558,49 @@ impl<'a> Machine<'a>{
     if let (Some(a),Some(b))=(self.operand(x),self.operand(y)){return a==b}
     false
  }
+ // Only a fully applied constant with a syntactic Prop codomain
+ // is recognized here. Reading the tag of an erased argument would
+ // give no evidence that its type is a proposition.
+ fn proof_field(&self,mut ty:E)->bool{
+    let mut args=0;
+    while self.p.expr(ty).tag()==APP{ty=self.p.expr(ty).a();args+=1}
+    let head=self.p.expr(ty);
+    if head.tag()!=CONST{return false}
+    let Some(d)=self.p.get(head.a())else{return false};
+    if self.p.by_name[head.a() as usize]>=self.limit{return false}
+    let mut t=self.p.expr(d.ty);
+    for _ in 0..args{
+        if t.tag()!=PI{return false}
+        t=self.p.expr(t.b())
+    }
+    t.tag()==SORT&&t.b()==0
+ }
+ // Eq.rec compares endpoints at a common type. Constructor
+ // parameters are determined by that type. For wrappers such as
+ // Fin, only the Nat field has to be compared. Other fields are
+ // proofs at equal types after the earlier fields have been compared.
+ fn nat_wrapper(&self,x:T,y:T)->Option<(T,T)>{
+    if x&KIND==0 && y&KIND==0 && let (Cell::Family(n,a),Cell::Family(m,b))=(self.cells[x as usize],self.cells[y as usize]){
+        return (n==m).then_some((a,b))
+    }
+    let (n,a)=self.fields(x)?;
+    let (m,b)=self.fields(y)?;
+    if n!=m{return None}
+    let c=self.p.ctor(n)?;
+    let mut t=self.p.expr(self.p.get(n)?.ty);
+    for _ in 0..c.params{if t.tag()!=PI{return None}t=self.p.expr(t.b())}
+    let mut data=None;
+    for i in 0..c.fields{
+        if t.tag()!=PI{return None}
+        let d=self.p.expr(t.a());
+        if data.is_none()&&d.tag()==CONST&&d.a()==self.prim.nat{
+            data=Some(c.fields-1-i);
+        }else if !self.proof_field(t.a()){return None}
+        t=self.p.expr(t.b());
+    }
+    let i=data?;
+    Some((self.slot(a,i)?,self.slot(b,i)?))
+ }
  fn string(&mut self,id:u32)->Option<T>{
     let sym=|s:&str|{
         let n=self.p.names.lookup(s)?;
@@ -600,7 +662,7 @@ impl<'a> Machine<'a>{
     let mut next=Atom(start);
     'run:loop{
         self.fuel+=1;self.last=next;
-        if (probe && self.fuel>120_000_000)||self.fuel>4_000_000_000 || self.frames.len()>8_000_000 || self.args.len()>12_000_000{return None}
+        if (probe && self.fuel>120_000_000)||self.fuel>16_000_000_000 || self.frames.len()>8_000_000 || self.args.len()>12_000_000{return None}
         if self.cells.len()>self.threshold||self.big_bytes>self.byte_target {self.collect(&mut next)?;}
         let mut value=match next {
             Code(e,env)=>{
@@ -671,6 +733,16 @@ impl<'a> Machine<'a>{
                             next=if arity==0 && self.p.uses[rhs as usize]==0{Atom(self.shared(rhs))}else{Code(rhs,0)};
                             continue
                         }
+                        // A monomorphic type family in a cast, e.g. Fin n.
+                        // Keep the argument until K can compare both endpoints.
+                        Kind::Ind(_) if d.params==0 && arity==1=>{
+                            let ty=self.p.expr(d.ty);
+                            if ty.tag()!=PI{return None}
+                            let dom=self.p.expr(ty.a());
+                            if dom.tag()!=CONST||dom.a()!=self.prim.nat||self.p.expr(ty.b()).tag()!=SORT{return None}
+                            let arg=self.args.pop()?;
+                            self.alloc(Cell::Family(n,arg))
+                        }
                         Kind::Ctor(i)=>{
                             let c=&self.p.ctors[i as usize];
                             if arity!=(c.params+c.fields)as usize{return None}
@@ -738,7 +810,7 @@ impl<'a> Machine<'a>{
                     continue
                 }
                 Cell::Alias(v)=>{next=Atom(v);continue}
-                Cell::Data(..)|Cell::Big(_)|Cell::Saved(_)|Cell::Wide(_)|Cell::Shifted(..)|Cell::Power(_)|Cell::Ones(_)|Cell::Inverted(..)=>t,
+                Cell::Family(..)|Cell::Data(..)|Cell::Big(_)|Cell::Saved(_)|Cell::Wide(_)|Cell::Shifted(..)|Cell::Power(_)|Cell::Ones(_)|Cell::Inverted(..)=>t,
                 _=>return None,
             }
         };
@@ -781,8 +853,16 @@ impl<'a> Machine<'a>{
                     self.need(Need::KRight(value));
                     next=Atom(y);continue 'run
                 }
+                Need::FieldLeft(y)=>{
+                    self.need(Need::KRight(value));
+                    next=Atom(y);continue 'run
+                }
                 Need::KRight(x)=>{
-                    if !self.same_endpoint(x,value){return None}
+                    if !self.same_endpoint(x,value){
+                        let(a,b)=self.nat_wrapper(x,value)?;
+                        self.need(Need::FieldLeft(b));
+                        next=Atom(a);continue 'run
+                    }
                     let minor=self.args[self.args.len()-4];
                     self.args.truncate(self.args.len()-6);
                     next=Atom(minor);continue 'run
@@ -857,6 +937,7 @@ mod tests {
     // The reference only needs a two-limb product and shifts.
     #[test]
     fn sparse_products_keep_the_top_carry() {
+        super::super::on_worker_stack(|| {
         let p=Program::default();
         let naturals=Naturals::default();
         let mut c=Check{p:&p,prim:primitive::Primitives::new(&p),naturals:&naturals,
@@ -883,5 +964,6 @@ mod tests {
                 assert!(n!=wrong);
             }
         }
+        });
     }
 }
