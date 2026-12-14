@@ -31,8 +31,14 @@ impl Check<'_>{
     let key=(a.min(b),a.max(b));
     if let Some(&v)=self.h.equal.get(&key){return Ok(v)}
     self.start()?;
-    let yes=self.compare(a,b)?;
+    let before=self.steps;
+    let compared=self.compare(a,b);
+    if self.trace && self.steps-before>100000{
+        eprintln!("SLOW {} d{} {}:{} ~ {}:{} result {:?} budget {}",self.steps-before,self.depth,self.describe(self.head(a),1),self.describe(a,3),self.describe(self.head(b),1),self.describe(b,3),compared.as_ref().ok(),self.budget!=u64::MAX);
+    }
+    let yes=compared?;
     self.depth-=1;
+    if self.trace&&!yes&&self.steps<500000 &&self.depth<70{eprintln!("NOT d{} {} {}..{} {}..{}",self.depth,self.steps,a,self.describe(a,4),b,self.describe(b,4))}
     self.h.equal.insert(key,yes);
     Ok(yes)
  }
@@ -55,6 +61,23 @@ impl Check<'_>{
     self.depth=depth;
     if expired{Ok(None)}else{r.map(Some)}
  }
+ // Both applications have the same head. After conversion succeeds for
+ // the prefix, the next arguments necessarily have convertible types. If
+ // the argument inhabits Prop there is no need to compare proof terms.
+ fn proof_argument(&mut self,x:V)->R<bool>{
+    match self.node(self.head(x)){
+        Const(n,_)=>match self.p.get(n).map(|d|d.kind){
+            Some(Kind::Thm(_))=>return Ok(true),
+            Some(Kind::Ind(_))=>return Ok(false),
+            _=>{}
+        }
+        Sort(_)|Small(_)|Big(_)|Str(_)|Pi(..)=>return Ok(false),
+        _=>{}
+    }
+    let ty=self.known_type(x)?;
+    if matches!(self.node(ty),Sort(_)){return Ok(false)}
+    self.prop(ty)
+ }
  fn eq_args(&mut self,mut a:V,mut b:V)->R<bool>{
     let mut args:SmallVec<[(V,V);8]>=SmallVec::new();
     while a!=b {
@@ -71,16 +94,29 @@ impl Check<'_>{
             _=>return Ok(false),
         }
     }
-    if args.len()>1 && self.budget==u64::MAX{
+    if args.len()>1 && self.budget==u64::MAX {
         for &(x,y) in &args{
-            if self.speculate(x,y,false)?==Some(false){return Ok(false)}
+            if let (Const(n,_),Const(m,_))=(self.node(x),self.node(y))
+                && n!=m && self.p.ctor(n).is_some() && self.p.ctor(m).is_some()
+                && !self.proof_argument(x)? && !self.eq(x,y)?{return Ok(false)}
         }
     }
-    for &(x,y) in &args{if !self.eq(x,y)?{return Ok(false)}}
+    for &(x,y) in args.iter().rev(){
+        if self.proof_argument(x)?{continue}
+        if !self.eq(x,y)?{return Ok(false)}
+    }
     Ok(true)
  }
  fn compare(&mut self,mut a:V,mut b:V)->R<bool>{
+    if self.steps>=3072 && self.budget==u64::MAX && self.top(a)==0 && self.top(b)==0 &&
+        matches!((self.node(a),self.node(b)),(Const(_,0),App(..))|(App(..),Const(_,0))|(Const(_,0),Const(_,0))) &&
+        self.delta_height(a).is_some() && self.delta_height(b).is_some(){
+        let t=self.known_type(a)?;
+        if let Const(k,_)=self.node(self.head(t)) && self.structure(k).is_some() &&
+            self.known_type(b)?==t && self.separated(a,b) {return Ok(false)}
+    }
     let mut proof_tested=false;
+    let mut observed=false;
     let mut path:SmallVec<[(V,V);12]>=SmallVec::new();
     loop {
         if a==b{return Ok(true)}
@@ -108,7 +144,13 @@ impl Check<'_>{
             }
             if path.len()<32 {path.push((a,b))}
         }
-        if self.trace && self.steps<500000 && self.depth<70 {eprintln!("{} d{} {}.{}:{} =? {}.{}:{}",self.steps,self.depth,a,self.describe(self.head(a),2),self.describe(a,4),b,self.describe(self.head(b),2),self.describe(b,4));}
+        if !observed && self.budget==u64::MAX {
+            if self.scalar(a)&&matches!(self.node(b),App(..)|Let(..)|Proj(..))&&self.top(b)==0 &&
+                {observed=true;true} && let Some(v)=self.compute(b)? && v!=b {b=v;continue}
+            if self.scalar(b)&&matches!(self.node(a),App(..)|Let(..)|Proj(..))&&self.top(a)==0 &&
+                {observed=true;true} && let Some(v)=self.compute(a)? && v!=a {a=v;continue}
+        }
+        if self.trace && (self.steps<500000 && self.depth<70 || self.depth>=256 && self.depth%2048<4) {eprintln!("{} d{} {}.{}:{} =? {}.{}:{}",self.steps,self.depth,a,self.describe(self.head(a),2),self.describe(a,4),b,self.describe(self.head(b),2),self.describe(b,4));}
         if !proof_tested && !matches!(self.node(a),Sort(_)|Pi(..)|Small(_)|Big(_)|Str(_)) &&
                             !matches!(self.node(b),Sort(_)|Pi(..)|Small(_)|Big(_)|Str(_)){
             proof_tested=true;
@@ -121,6 +163,11 @@ impl Check<'_>{
         let left=self.core(a)?;
         let right=self.core(b)?;
         if left!=a||right!=b{a=left;b=right;continue}
+        match (self.node(a),self.node(b)){
+            (Lam(d,s),_)=>return self.eta(d,s,b),
+            (_,Lam(d,s))=>return self.eta(d,s,a),
+            _=>{}
+        }
         let (ha,hb)=(self.delta_height(a),self.delta_height(b));
         let na=self.numeric(a);
         let nb=self.numeric(b);
@@ -135,8 +182,6 @@ impl Check<'_>{
             continue
         }
         match (self.node(a),self.node(b)){
-            (Lam(d,s),_)=>return self.eta(d,s,b),
-            (_,Lam(d,s))=>return self.eta(d,s,a),
             (Small(_)|Big(_)|Str(_),_)=>{
                 let x=self.expand_literal(a)?;
                 return if x==a {Ok(false)}else{self.eq_args(x,b)}

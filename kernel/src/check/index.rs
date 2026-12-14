@@ -1,0 +1,100 @@
+//! Small hash tables for one bounded-lived checker heap. Hashes and cache
+//! tags are lookup hints only. A hit always compares the full key.
+use super::{Binding,Val,V};
+use super::Val::*;
+
+pub(super) trait Fingerprint: Eq{
+    fn fingerprint(self)->u32;
+}
+
+#[inline(always)]
+fn fold(x:u32,y:u32)->u32{
+    x.wrapping_mul(0x9e37_79b1).rotate_left(11)^y
+}
+
+#[inline(always)]
+fn mix(x:u32,y:u32)->u32{
+    fold(x,y).wrapping_mul(0x85eb_ca6b)
+}
+
+impl Fingerprint for Binding{
+    #[inline(always)]fn fingerprint(self)->u32{
+        mix(self.tail,self.slot.wrapping_add(self.sub.wrapping_mul(0xdaba_0b6b)))
+    }
+}
+impl Fingerprint for Val{
+    #[inline(always)]fn fingerprint(self)->u32{
+        let (x,y)=match self{
+            App(f,a)=>(f,a),
+            Pi(d,s)=>(fold(d,s.0)^0x172d_7111,s.1),
+            Lam(d,s)=>(fold(d,s.0)^0x537a_dc47,s.1),
+            Let(d,x,b)=>(fold(d,x)^0xed4e_7789,b),
+            Proj(n,i,x)=>(fold(n,i)^0xfb77_836d,x),
+            Const(n,l)=>(n^0x615b_e7ab,l),
+            Local(i,t)=>(i^0x3972_5e09,t),
+            Small(n)=>((n>>32)as u32^0x1423_3e5d,n as u32),
+            Big(i)=>(2,i), Str(i)=>(3,i), Sort(i)=>(4,i)
+        };
+        mix(x,y)
+    }
+}
+
+/// A key lives once in its backing vector. Each bucket holds a hash and
+/// an index, so resizing needs no key visits. Index zero is reserved.
+#[derive(Default)]
+pub(super) struct Index{entries:Vec<u64>,shift:u32}
+impl Index{
+    #[cold]fn grow(&mut self){
+        let n=(self.entries.len()*2).max(16384);
+        let mut dest=vec![0;n];
+        let shift=n.leading_zeros()+1-(usize::BITS-32);
+        for &slot in &self.entries{
+            if slot==0{continue}
+            let mut j=((slot as u32)>>shift)as usize;
+            while dest[j]!=0{j=(j+1)&(n-1)}
+            dest[j]=slot
+        }
+        self.entries=dest;
+        self.shift=shift
+    }
+
+    // Insert a reference to the next element, or return an existing one.
+    #[inline]
+    pub(super) fn insert<T:Fingerprint+Copy>(&mut self,keys:&[T],k:T)->Option<u32>{
+        if keys.len()*4>=self.entries.len()*3{self.grow()}
+        let hash=k.fingerprint();
+        let mut pos=(hash>>self.shift)as usize;
+        loop{
+            let slot=self.entries[pos];
+            if slot==0{
+                self.entries[pos]=u64::from(hash)|((keys.len()as u64)<<32);
+                return None
+            }
+            if slot as u32==hash&&keys[(slot>>32)as usize]==k{return Some((slot>>32)as u32)}
+            pos=(pos+1)&(self.entries.len()-1)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ValueCache{
+    slots:Vec<(u32,u32,V)>,
+    writes:usize,
+}
+impl ValueCache{
+    const BITS:u32=18;
+    #[inline(always)]fn pos(a:u32,b:u32)->usize{(mix(a,b)>>(32-Self::BITS))as usize}
+    #[inline(always)]
+    pub(super) fn get(&self,a:u32,b:u32)->V{
+        if self.slots.is_empty(){return 0}
+        let (x,y,v)=self.slots[Self::pos(a,b)];
+        if x==a&&b==y{v}else{0}
+    }
+    #[inline(always)]
+    pub(super) fn put(&mut self,a:u32,b:u32,v:V){
+        if self.slots.is_empty(){self.slots.resize(1<<Self::BITS,(0,0,0))}
+        self.writes+=1;
+        self.slots[Self::pos(a,b)]=(a,b,v)
+    }
+    pub(super) fn len(&self)->usize{self.writes}
+}

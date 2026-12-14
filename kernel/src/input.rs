@@ -57,8 +57,8 @@ impl Reader {
  }
  #[inline(always)]
  fn add_expr(&mut self,i:u32,x:Expr)->R<()> {
-    let join=|a:u8,b:u8| (a|b)&128 | (a&127).max(b&127);
-    let bind=|v:u8|if v&127==127{v}else{v-u8::from(v&127!=0)};
+    let join=|a:u8,b:u8|a|b;
+    let bind=|v:u8|if v&127==127{v}else{(v&128)|((v&127)>>1)};
     let usage=|v:E|self.p.uses[v as usize];
     let (a,b)=(x.a(),x.b());
     let usage=match x.tag(){
@@ -66,7 +66,7 @@ impl Reader {
         PI|LAM=>join(usage(a),bind(usage(b))),
         LET=>{let (ty,arg)=self.p.lets[a as usize];join(join(usage(ty),usage(arg)),bind(usage(b)))}
         PROJ=>usage(b),
-        BVAR=>b.min(126)as u8+1,
+        BVAR=>if b<6{1<<b}else{127},
         CONST=>u8::from(self.p.lists.get(b).iter().any(|&l|self.p.level_open[l as usize]))<<7,
         SORT=>u8::from(self.p.level_open[b as usize])<<7,
         _=>0
@@ -87,8 +87,11 @@ impl Reader {
         (get(s,"pre")?,self.p.names.text(field(s,"str")?.as_str().ok_or_else(||Error::invalid("bad name component"))?))
     }else{
         let s=field(o,"num")?;
-        (get(s,"pre")?,Part::Num(field(s,"i")?.as_u64().ok_or_else(||Error::invalid("bad numerical name"))?))
+        (get(s,"pre")?,self.p.names.num(field(s,"i")?.as_u64().ok_or_else(||Error::invalid("bad numerical name"))?))
     };
+    self.add_name(i,pre,part)
+ }
+ fn add_name(&mut self,i:u32,pre:Name,part:Part)->R<()>{
     if pre!=0 { self.name(pre)?; }
     let names=&mut self.p.names;
     grow(&mut names.nodes,i,(NONE,Part::Num(0)))?;
@@ -246,18 +249,120 @@ impl Reader {
     self.p.groups.push(Group{first,end:self.p.decls.len()as u32});
     Ok(())
  }
+ // The exporter emits keys in a fixed order. These cases replace JSON
+ // allocation only. They use the same checked indices and constructors.
+ fn compact(&mut self,s:&[u8])->Option<R<()>>{
+    if let Some(mut p)=s.strip_prefix(br#"{"const":{"name":"#){
+        let name=dec(&mut p)?;
+        let mut p=p.strip_prefix(br#","us":["#)?;
+        let mut us=smallvec::SmallVec::<[u32;4]>::new();
+        if p.first()!=Some(&b']'){
+            loop{
+                us.push(dec(&mut p)?);
+                if p.first()!=Some(&b','){break}
+                p=&p[1..];
+            }
+        }
+        let mut p=p.strip_prefix(br#"]},"ie":"#)?;
+        let id=dec(&mut p)?;
+        if p!=b"}"{return None}
+        return Some((||{
+            self.name(name)?;
+            for &l in &us{self.level(l)?;}
+            let idx=self.p.lists.intern(&us);
+            self.add_expr(id,Expr::new(CONST,name,idx))
+        })())
+    }
+    if let Some(mut p)=s.strip_prefix(br#"{"in":"#){
+        let id=dec(&mut p)?;
+        if let Some(mut q)=p.strip_prefix(br#","str":{"pre":"#){
+            let pre=dec(&mut q)?;
+            let text=q.strip_prefix(br#","str":""#)?.strip_suffix(br#""}}"#)?;
+            if text.iter().any(|&x|x<32 || x==b'"'||x==b'\\'){return None}
+            let part=self.p.names.text(std::str::from_utf8(text).ok()?);
+            return Some(self.add_name(id,pre,part))
+        }
+        let mut q=p.strip_prefix(br#","num":{"i":"#)?;
+        let n=dec(&mut q)?;
+        let mut q=q.strip_prefix(br#","pre":"#)?;
+        let pre=dec(&mut q)?;
+        if q!=b"}}"{return None}
+        return Some(self.add_name(id,pre,Part::Num(n)))
+    }
+    if let Some(mut p)=s.strip_prefix(br#"{"ie":"#){
+        let id=dec(&mut p)?;
+        if let Some(mut q)=p.strip_prefix(br#","letE":{"body":"#){
+            let body=dec(&mut q)?;
+            let mut q=q.strip_prefix(br#","name":"#)?;
+            let _name=dec(&mut q)?;
+            let mut q=q.strip_prefix(br#","nondep":false,"type":"#).or_else(||q.strip_prefix(br#","nondep":true,"type":"#))?;
+            let ty=dec(&mut q)?;
+            let mut q=q.strip_prefix(br#","value":"#)?;
+            let v=dec(&mut q)?;
+            if q!=b"}}"{return None}
+            return Some((||{
+                self.expr(ty)?;self.expr(v)?;self.expr(body)?;
+                let j=self.p.lets.len()as u32;
+                self.p.lets.push((ty,v));
+                self.add_expr(id,Expr::new(LET,j,body))
+            })())
+        }
+        if let Some(mut q)=p.strip_prefix(br#","proj":{"idx":"#){
+            let idx=dec(&mut q)?;
+            let mut q=q.strip_prefix(br#","struct":"#)?;
+            let x=dec(&mut q)?;
+            let mut q=q.strip_prefix(br#","typeName":"#)?;
+            let ty=dec(&mut q)?;
+            if q!=b"}}"{return None}
+            return Some((||{
+                self.expr(x)?;self.name(ty)?;
+                let j=self.p.projections.len()as u32;
+                self.p.projections.push((ty,idx));
+                self.add_expr(id,Expr::new(PROJ,j,x))
+            })())
+        }
+        if let Some(mut p)=p.strip_prefix(br#","natVal":""#){
+            let n=dec(&mut p)?;
+            if p!=br#""}"#{return None}
+            return Some(self.add_expr(id,Expr::new(NAT,0,n)))
+        }
+    }
+    None
+ }
  #[inline]
  fn line(&mut self,s:&[u8])->R<()>{
     if self.meta && let Some((id,tag,x,y))=fast(s) {
         self.expr(x)?;self.expr(y)?;
         return self.add_expr(id,Expr::new(tag,x,y))
     }
+    if self.meta && let Some(r)=self.compact(s){return r}
     self.slow_line(s)
  }
 }
 
 #[inline(always)]
 fn dec(s:&mut &[u8])->Option<u32>{
+    // Process the common range of one to eight decimal digits in a
+    // word. All prefix checks are exact, so other valid JSON spellings
+    // can still take the general path.
+    if s.len()>=8{
+        let x=u64::from_le_bytes(s[..8].try_into().ok()?);
+        let bad=(x.wrapping_sub(0x3030_3030_3030_3030)|x.wrapping_add(0x4646_4646_4646_4646))&0x8080_8080_8080_8080;
+        let n=bad.trailing_zeros()/8;
+        if n==0 || (n>1&&s[0]==b'0'){return None}
+        let v=(x&0x0f0f_0f0f_0f0f_0f0f)<<((8-n)*8);
+        let v=(v.wrapping_mul(10)+(v>>8))&0x00ff_00ff_00ff_00ff;
+        let v=(v.wrapping_mul(100)+(v>>16))&0x0000_ffff_0000_ffff;
+        let mut value=(v as u32)*10000+(v>>32)as u32;
+        *s=&s[n as usize..];
+        if n==8&&s.first().is_some_and(u8::is_ascii_digit){
+            value=value*10+u32::from(s[0]-b'0');
+            if value>=MAX{return None}
+            *s=&s[1..];
+        }
+        return Some(value)
+    }
+    if s.len()>1&&s[0]==b'0'&&s[1].is_ascii_digit(){return None}
     let mut v=0;
     let n=s.len();
     while let Some(&c)=s.first() {
@@ -336,6 +441,7 @@ impl Program {
         if !scratch.is_empty(){decoder.line(&scratch).map_err(|e|e.at(line_num+1))?}
         require!(decoder.meta,"empty input");
         decoder.p.lists.freeze();
+        decoder.p.names.freeze(&decoder.p.by_name);
         Ok(decoder.p)
     }
 }

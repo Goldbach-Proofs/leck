@@ -124,8 +124,10 @@ impl Levels {
         let mut need=0;
         let mut left=Form::default();
         let mut right=Form::default();
-        self.flatten(a,0,known,&mut left,&mut need,fuel)?;
-        self.flatten(b,0,known,&mut right,&mut need,fuel)?;
+        let mut seen=Map::default();
+        self.flatten(a,0,known,&mut left,&mut need,fuel,&mut seen)?;
+        seen.clear();
+        self.flatten(b,0,known,&mut right,&mut need,fuel,&mut seen)?;
         if need!=0 {
             known.push((need,false));
             let zero=self.decide(a,b,known,fuel)?;
@@ -138,7 +140,31 @@ impl Levels {
         }
         Ok(left.min<=right.min && left.args.iter().all(|(x,k)|right.args.iter().any(|(y,j)|x==y&&j>=k)))
     }
-    fn flatten(&self,a:U,add:u32,known:&[(Name,bool)],out:&mut Form,need:&mut Name,fuel:&mut usize)->R<()>{
+    // 0: forced zero, NONE: positive, other: undecided parameter.
+    fn positive(&self,a:U,known:&[(Name,bool)],fuel:&mut usize,seen:&mut Map<U,u32>)->R<Name>{
+        if a==0{return Ok(0)}
+        if self.nonzero(a){return Ok(NONE)}
+        if let Some(&n)=seen.get(&a){return Ok(n)}
+        if *fuel==0{return Err(Error::unsupported("level guard budget"))}
+        *fuel-=1;
+        let r=match self.nodes[a as usize]{
+            Level::Param(n)=>match known.iter().find(|x|x.0==n){
+                None=>n,Some((_,false))=>0,Some((_,true))=>NONE
+            }
+            Level::IMax(_,y)=>self.positive(y,known,fuel,seen)?,
+            Level::Max(x,y)=>{
+                let l=self.positive(x,known,fuel,seen)?;
+                if l==NONE{NONE}else{l.max(self.positive(y,known,fuel,seen)?)}
+            }
+            _=>unreachable!()
+        };
+        seen.insert(a,r);Ok(r)
+    }
+    fn flatten(&self,a:U,add:u32,known:&[(Name,bool)],out:&mut Form,need:&mut Name,fuel:&mut usize,seen:&mut Map<U,u32>)->R<()>{
+        // The same node may occur exponentially many times in a level DAG.
+        // A maximum only needs its largest offset in this branch.
+        if seen.get(&a).is_some_and(|&n|n>=add){return Ok(())}
+        seen.insert(a,add);
         if *fuel==0{return Err(Error::unsupported("level expression budget"))}
         *fuel-=1;
         match self.nodes[a as usize]{
@@ -147,18 +173,17 @@ impl Levels {
                 Some((_,false))=>out.min=out.min.max(add),
                 k=>{let off=add+u32::from(k.is_some());out.args.push((n,off));out.min=out.min.max(off)}
             }
-            Level::Succ(x)=>self.flatten(x,add+1,known,out,need,fuel)?,
+            Level::Succ(x)=>self.flatten(x,add+1,known,out,need,fuel,seen)?,
             Level::Max(x,y)=>{
-                self.flatten(x,add,known,out,need,fuel)?;
-                self.flatten(y,add,known,out,need,fuel)?;
+                self.flatten(x,add,known,out,need,fuel,seen)?;
+                self.flatten(y,add,known,out,need,fuel,seen)?;
             }
             Level::IMax(x,y)=>{
-                let mut guard=Form::default();
-                self.flatten(y,0,known,&mut guard,need,fuel)?;
-                if guard.min>0{
-                    self.flatten(x,add,known,out,need,fuel)?;
-                    self.flatten(y,add,known,out,need,fuel)?;
-                }else if let Some(&(n,_))=guard.args.first(){*need=n}
+                let guard=self.positive(y,known,fuel,&mut Map::default())?;
+                if guard==NONE{
+                    self.flatten(x,add,known,out,need,fuel,seen)?;
+                    self.flatten(y,add,known,out,need,fuel,seen)?;
+                }else if guard!=0{*need=guard}
                 else{out.min=out.min.max(add)}
             }
             Level::Absent=>unreachable!(),

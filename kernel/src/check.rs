@@ -9,10 +9,13 @@ use smallvec::SmallVec;
 use std::sync::atomic::{AtomicUsize,Ordering};
 
 mod equality;
+mod index;
+use index::{Index,ValueCache};
 mod inductive;
 mod infer;
 mod reduce;
 mod primitive;
+mod compute;
 mod quotient;
 
 pub(super) type V=u32;
@@ -47,11 +50,12 @@ struct Memo {
 struct Heap {
     val:Vec<Val>,
     memo:Vec<Memo>,
-    ids:Map<Val,V>,
+    ids:Index,
     env:Vec<Binding>,
     env_top:Vec<u32>,
-    eids:Map<Binding,Env>,
-    eval:Map<(E,Env),V>,
+    free:Map<E,u128>,
+    eids:Index,
+    eval:ValueCache,
     replaced:Map<(V,V,V),V>,
     big:Vec<BigUint>,
     equal:Map<(V,V),bool>,
@@ -86,6 +90,7 @@ impl Program {
     use std::thread;
     let next=AtomicUsize::new(0);
     let count=self.groups.len();
+    let chunk=if count<4096{1}else{6};
     let workers=jobs.clamp(1,256).min((count/32).max(1));
     thread::scope(|scope| {
         let mut joins=Vec::new();
@@ -102,9 +107,9 @@ impl Program {
                  let mut total=0u64;
                  let mut check=Check{p:self,h:Heap::new(),limit:0,prim,depth:0,steps:0,budget:u64::MAX,trace};
                  loop{
-                     let lo=next.fetch_add(32,Ordering::Relaxed);
+                     let lo=next.fetch_add(chunk,Ordering::Relaxed);
                      if lo>=count {break}
-                     for i in lo..(lo+32).min(count){
+                     for i in lo..(lo+chunk).min(count){
                          if next.load(Ordering::Relaxed)>count+16384 {return Ok(())}
                          let group=self.groups[i];
                          let decl=self.decls[group.first as usize];
@@ -147,9 +152,8 @@ impl Program {
 impl Check<'_>{
  #[inline]fn node(&self,v:V)->Val{self.h.val[v as usize]}
  #[inline]fn v(&mut self,t:Val)->V{
-    if let Some(&v)=self.h.ids.get(&t){return v}
+    if let Some(v)=self.h.ids.insert(&self.h.val,t){return v}
     let i=self.h.val.len() as V;
-    self.h.ids.insert(t,i);
     let head=if let App(f,_)=t {self.h.memo[f as usize].head}else{i};
     let top=match t {
         Local(i,ty)=>self.top(ty).max(i&!ABS),
@@ -189,10 +193,10 @@ impl Check<'_>{
     self.v(Lam(ty,Scope(ABS|x,b)))
  }
  #[inline]fn binding(&mut self,b:Binding)->Env {
-    if let Some(&v)=self.h.eids.get(&b){return v}
+    if let Some(v)=self.h.eids.insert(&self.h.env,b){return v}
     let id=self.h.env.len() as Env;
     self.h.env_top.push(self.h.env_top[b.tail as usize].max(self.top(b.slot)));
-    self.h.eids.insert(b,id);self.h.env.push(b);id
+    self.h.env.push(b);id
  }
  fn root(&mut self,params:List,us:List)->Env{
     if params==0&&us==0 {return 0}
@@ -231,29 +235,70 @@ impl Check<'_>{
     require!(ix<self.limit,"unavailable constant {}",self.p.names.display(n));
     Ok(self.p.decls[ix as usize])
  }
- fn eval(&mut self,e:E,env:Env)->R<V>{
-    let usage=self.p.uses[e as usize];
-    let env=if usage==0 {0} else if usage==128 && env!=0 {
-        let sub=self.h.env[env as usize].sub;
-        if sub==0{0}else{self.binding(Binding{tail:0,slot:0,sub})}
-    }else{env};
-    if let Some(&v)=self.h.eval.get(&(e,env)){return Ok(v)}
-    self.start()?;
+ #[inline]
+ fn slot(&self,mut env:Env,i:u32)->R<V>{
+    for _ in 0..i {
+        let row=self.h.env[env as usize];
+        require!(row.slot!=0,"loose bound variable {i}");
+        env=row.tail
+    }
+    let v=self.h.env[env as usize].slot;
+    require!(v!=0,"loose bound variable {i}");
+    Ok(v)
+ }
+ fn free_mask(&mut self,e:E,depth:u16)->u128{
+    let small=self.p.uses[e as usize]&127;
+    if small!=127{return small as u128}
+    if depth==0{return u128::MAX}
+    if let Some(&m)=self.h.free.get(&e){return m}
     let node=self.p.expr(e);
     let (a,b)=(node.a(),node.b());
-    let val=match node.tag(){
-        BVAR=>{
-            let mut c=env;
-            for _ in 0..b{
-                let r=self.h.env[c as usize];
-                require!(r.slot!=0,"loose bound variable {b}");
-                c=r.tail;
-            }
-            let v=self.h.env[c as usize].slot;
-            require!(v!=0,"loose bound variable {b}");
-            self.depth-=1;
-            return Ok(v)
+    let outer=|m|if m==u128::MAX{m}else{m>>1};
+    let mask=match node.tag(){
+        BVAR=>if b<127{1<<b}else{u128::MAX},
+        APP=>self.free_mask(a,depth-1)|self.free_mask(b,depth-1),
+        PI|LAM=>self.free_mask(a,depth-1)|outer(self.free_mask(b,depth-1)),
+        PROJ=>self.free_mask(b,depth-1),
+        LET=>{
+            let (t,x)=self.p.lets[a as usize];
+            self.free_mask(t,depth-1)|self.free_mask(x,depth-1)|outer(self.free_mask(b,depth-1))
         }
+        _=>0
+    };
+    self.h.free.insert(e,mask);
+    mask
+ }
+ fn capture(&mut self,e:E,env:Env)->R<Scope>{
+    let needs=self.p.uses[e as usize];
+    if env==0{return Ok(Scope(e,env))}
+    let mask=self.free_mask(e,192);
+    if mask==u128::MAX{return Ok(Scope(e,env))}
+    let sub=if needs>=128{self.h.env[env as usize].sub}else{0};
+    let mut scope=if sub==0{0}else{self.binding(Binding{tail:0,slot:0,sub})};
+    let mut fields=mask>>1;
+    let mut old=env;
+    let mut xs=Args::new();
+    while fields!=0{
+        let row=self.h.env[old as usize];
+        require!(row.slot!=0,"escaping bound variable");
+        xs.push(if fields&1==0{self.v(Sort(0))}else{row.slot});
+        old=row.tail;fields>>=1
+    }
+    for &x in xs.iter().rev(){scope=self.push(scope,x)}
+    Ok(Scope(e,scope))
+ }
+ fn eval(&mut self,e:E,env:Env)->R<V>{
+    let usage=self.p.uses[e as usize];
+    let node=self.p.expr(e);
+    let (a,b)=(node.a(),node.b());
+    if node.tag()==BVAR{return self.slot(env,b)}
+    let key=if usage==0{0}else if usage==128{self.h.env[env as usize].sub}
+        else if usage.is_power_of_two(){self.slot(env,usage.trailing_zeros())?}
+        else if usage==127&&self.free_mask(e,192).is_power_of_two(){let ix=self.free_mask(e,192).trailing_zeros();self.slot(env,ix)?}
+        else{env};
+    let cache=self.h.eval.get(e,key);if cache!=0{return Ok(cache)}
+    self.start()?;
+    let val=match node.tag(){
         CONST=>{
             let d=self.decl(a)?;
             let sub=self.h.env[env as usize].sub;
@@ -263,8 +308,8 @@ impl Check<'_>{
         }
         SORT=>Sort(self.h.levels.instantiate(self.p,b,self.h.env[env as usize].sub)?),
         APP=>App(self.eval(a,env)?,self.eval(b,env)?),
-        LAM=>Lam(self.eval(a,env)?,Scope(b,env)),
-        PI=>Pi(self.eval(a,env)?,Scope(b,env)),
+        LAM=>Lam(self.eval(a,env)?,self.capture(b,env)?),
+        PI=>Pi(self.eval(a,env)?,self.capture(b,env)?),
         LET=>{
             let (ty,x)=self.p.lets[a as usize];
             let ty=self.eval(ty,env)?;let v=self.eval(x,env)?;
@@ -286,7 +331,7 @@ impl Check<'_>{
     };
     self.depth-=1;
     let v=self.v(val);
-    self.h.eval.insert((e,env),v);Ok(v)
+    self.h.eval.put(e,key,v);Ok(v)
  }
  // A binder in a synthesized type abstracts an already checked local.
  // Free variables are globally fresh within the heap. An older term cannot

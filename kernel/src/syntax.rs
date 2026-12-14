@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap,sync::Arc};
 use num_bigint::BigUint;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -63,25 +63,47 @@ impl Lists {
 }
 
 #[derive(Clone,Copy,Debug,Hash,PartialEq,Eq)]
-pub enum Part { Text(u32), Num(u64) }
+pub enum Part { Text(u32), Num(u32), Large(u32) }
 
 #[derive(Default)]
 pub struct Names {
-    components:Vec<Box<str>>,
-    strings:HashMap<Box<str>,u32>,
+    components:Vec<Arc<str>>,
+    strings:HashMap<Arc<str>,u32>,
+    numbers:Vec<u64>,
+    large:FxHashMap<u64,u32>,
     pub nodes:Vec<(Name,Part)>,
     pub ids:FxHashMap<(Name,Part),Name>,
 }
 impl Names {
+    pub fn num(&mut self,n:u64)->Part{
+        if let Ok(n)=u32::try_from(n){return Part::Num(n)}
+        if let Some(&id)=self.large.get(&n){return Part::Large(id)}
+        let id=self.numbers.len()as u32;
+        self.numbers.push(n);
+        self.large.insert(n,id);
+        Part::Large(id)
+    }
     pub fn text(&mut self,s:&str)->Part {
         if let Some(&id)=self.strings.get(s) {return Part::Text(id)}
         let id=self.components.len() as u32;
-        self.components.push(s.into());self.strings.insert(s.into(),id);
+        let part:Arc<str>=s.into();self.components.push(part.clone());self.strings.insert(part,id);
         Part::Text(id)
     }
     pub fn get(&self,p:Name,s:&str)->Option<Name>{
         let id=*self.strings.get(s)?;
         self.ids.get(&(p,Part::Text(id))).copied()
+    }
+    pub fn freeze(&mut self,by_name:&[u32]){
+        // Only names of declarations and their prefixes need reverse
+        // lookups. Binder spellings remain available for diagnostics.
+        let mut declared=vec![false;self.nodes.len()];
+        for (i,&d) in by_name.iter().enumerate(){
+            if d==NONE{continue}
+            let mut n=i;
+            while n!=0&&!declared[n]{declared[n]=true;n=self.nodes[n].0 as usize}
+        }
+        self.ids.retain(|_,id|declared[*id as usize]);
+        self.ids.shrink_to_fit();
     }
     pub fn lookup(&self,s:&str)->Option<Name> {
         s.split('.').try_fold(0,|n,a|self.get(n,a))
@@ -92,7 +114,8 @@ impl Names {
             let Some(&(p,part))=self.nodes.get(n as usize) else{return format!("<name {n}>")};
             match part {
                 Part::Text(t)=>v.push(self.components[t as usize].to_string()),
-                Part::Num(t)=>v.push(t.to_string())
+                Part::Num(t)=>v.push(t.to_string()),
+                Part::Large(t)=>v.push(self.numbers[t as usize].to_string()),
             }
             n=p
         }
@@ -138,7 +161,7 @@ pub struct Program {
     pub(crate) levels:Vec<Level>,
     pub(crate) lists:Lists,
     pub(crate) exprs:Vec<Expr>,
-    // Number of free de Bruijn slots (saturated) and universe dependence.
+    // Mask of free de Bruijn slots (saturated) and universe dependence.
     pub(crate) uses:Vec<u8>,
     pub(crate) level_open:Vec<bool>,
     pub(crate) lets:Vec<(E,E)>,

@@ -81,8 +81,10 @@ impl Check<'_> {
     if self.h.memo[v as usize].ty==0 {
         if matches!(self.node(v),Lam(..)|Let(..)) {
             if let Some(&prev)=self.h.checked_binders.get(&v) {
-                require!(self.eq(prev,t)?,"incompatible binder type");
-                return Ok(())
+                if self.eq(prev,t)?{return Ok(())}
+                if self.trace {eprintln!("RECHECK {v} {} prev {} {prev} vs {} {t}",self.describe(v,4),self.describe(prev,4),self.describe(t,4))}
+                // The previous expected type may be expensive to convert.
+                // A failed memo lookup never stands in for checking a binder.
             }
         }
         match self.node(v){
@@ -92,7 +94,7 @@ impl Check<'_> {
                     self.sort(d)?;
                     require!(self.eq(d,e)?,"lambda domain mismatch {} vs {}",self.describe(d,4),self.describe(e,4))
                 }
-                let x=self.eigen(d,self.top(v));
+                let x=self.eigen(d,self.top(v).max(self.top(t)));
                 let rhs=self.inst(s,x)?;
                 let out=self.inst(r,x)?;
                 self.start()?;
@@ -130,6 +132,39 @@ impl Check<'_> {
     let root=self.root(d.params,us);
     self.eval(d.ty,root)
  }
+ // A saturated application normally consumes many binders. Carry the
+ // telescope as syntax plus a substitution and allocate just its result.
+ // The expressions passed over here were checked when their declaration
+ // entered the environment. Every argument is still checked in order.
+ fn infer_app(&mut self,mut f:V)->R<V>{
+    let mut args=Args::new();
+    while let App(g,x)=self.node(f){
+        args.push(x);f=g;
+        if self.h.memo[f as usize].ty!=0 {break}
+    }
+    let mut ty=self.infer(f)?;
+    while let Some(arg)=args.pop(){
+        let (domain,scope)=self.pi(ty)?;
+        self.check(arg,domain)?;
+        if scope.0&ABS!=0 {
+            ty=self.inst(scope,arg)?;
+            continue
+        }
+        let mut e=scope.0;
+        let mut env=self.push(scope.1,arg);
+        while !args.is_empty(){
+            let pi=self.p.expr(e);
+            if pi.tag()!=PI{break}
+            let d=self.eval(pi.a(),env)?;
+            let x=args.pop().unwrap();
+            self.check(x,d)?;
+            env=self.push(env,x);
+            e=pi.b();
+        }
+        ty=self.eval(e,env)?;
+    }
+    Ok(ty)
+ }
  pub(super) fn infer(&mut self,v:V)->R<V>{
     let m=self.h.memo[v as usize].ty;
     if m!=0{return Ok(m)}
@@ -138,12 +173,7 @@ impl Check<'_> {
         Local(_,ty)=>ty,
         Sort(l)=>{let up=self.h.levels.succ(l);self.v(Sort(up))}
         Const(n,us)=>self.const_type(n,us)?,
-        App(f,a)=>{
-            let fty=self.infer(f)?;
-            let (domain,body)=self.pi(fty)?;
-            self.check(a,domain)?;
-            self.inst(body,a)?
-        }
+        App(..)=>self.infer_app(v)?,
         Pi(domain,s)=>{
             let u=self.sort(domain)?;
             let x=self.eigen(domain,self.top(v));

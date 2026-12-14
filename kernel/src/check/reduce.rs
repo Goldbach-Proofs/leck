@@ -175,6 +175,7 @@ impl Check<'_> {
     let cached=self.h.memo[t as usize].wh;
     if cached!=0{return Ok(cached)}
     self.start()?;
+    let begin=self.steps;
     let mut v=self.core(t)?;
     loop{
         let prev=self.h.memo[v as usize].wh;
@@ -185,6 +186,7 @@ impl Check<'_> {
         v=self.core(next)?;
     }
     self.depth-=1;
+    if self.trace && self.steps-begin>100000{eprintln!("WH {} d{} {} -> {}",self.steps-begin,self.depth,self.describe(t,3),self.describe(v,2))}
     self.h.memo[t as usize].wh=v;
     Ok(v)
  }

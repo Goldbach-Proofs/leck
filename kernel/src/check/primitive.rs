@@ -3,14 +3,15 @@ use super::*;
 use num_traits::{ToPrimitive, Zero};
 
 #[derive(Clone,Copy,Debug)]
-enum Op { Add,Sub,Mul,Pow,Div,Mod,Gcd,Beq,Ble,And,Or,Xor,Shl,Shr }
+pub(super) enum Op { Add,Sub,Mul,Pow,Div,Mod,Gcd,Beq,Ble,And,Or,Xor,Shl,Shr }
 use Op::*;
 
 #[derive(Clone)]
 pub(super) struct Primitives {
     pub(super) nat:Name,pub(super) string:Name,
-    zero:Name,succ:Name,yes:Name,no:Name,
-    ops:Map<Name,Op>,
+    pub(super) zero:Name,pub(super) succ:Name,pub(super) yes:Name,pub(super) no:Name,
+    pub(super) ops:Map<Name,Op>,
+    pub(super) refl:Name,
 }
 impl Primitives{
     pub(super) fn new(p:&Program)->Self{
@@ -18,7 +19,24 @@ impl Primitives{
         let ops=[("add",Add),("sub",Sub),("mul",Mul),("pow",Pow),("div",Div),("mod",Mod),("gcd",Gcd),
                  ("beq",Beq),("ble",Ble),("land",And),("lor",Or),("xor",Xor),("shiftLeft",Shl),("shiftRight",Shr)]
                  .into_iter().filter_map(|(s,op)|p.names.get(n("Nat"),s).map(|k|(k,op))).collect();
-        Self{nat:n("Nat"),zero:n("Nat.zero"),succ:n("Nat.succ"),string:n("String"),yes:n("Bool.true"),no:n("Bool.false"),ops}
+        let refl=n("Eq.refl");
+        let eq=n("Eq");
+        let identity=||->Option<Name>{
+            let ctor=p.ctor(refl)?;
+            if ctor.induct!=eq||ctor.params!=2||ctor.fields!=0{return None}
+            let mut t=p.get(refl)?.ty;
+            for _ in 0..2{
+                let pi=p.expr(t);if pi.tag()!=PI{return None}t=pi.b();
+            }
+            for var in [0,0,1] {
+                let node=p.expr(t);
+                if node.tag()!=APP||p.expr(node.b())!=Expr::new(BVAR,0,var){return None}
+                t=node.a();
+            }
+            let head=p.expr(t);
+            (head.tag()==CONST&&head.a()==eq).then_some(refl)
+        };
+        Self{refl:identity().unwrap_or(0),nat:n("Nat"),zero:n("Nat.zero"),succ:n("Nat.succ"),string:n("String"),yes:n("Bool.true"),no:n("Bool.false"),ops}
     }
 }
 impl Check<'_>{
@@ -29,14 +47,16 @@ impl Check<'_>{
         "invalid Nat shape");
     Ok(())
  }
- fn from_big(&mut self,n:BigUint)->R<V>{
+ pub(super) fn from_big(&mut self,n:BigUint)->R<V>{
     if n.bits()>8*1024*1024*1024{return Err(Error::unsupported("numeral size"))}
     if let Some(k)=n.to_u64(){return Ok(self.v(Small(k)))}
     let idx=self.h.big.len()as u32;
     self.h.big.push(n);Ok(self.v(Big(idx)))
  }
  fn number(&mut self,x:V)->R<Option<V>>{
-    let n=self.whnf(x)?;
+    let n=if self.budget==u64::MAX&&self.top(x)==0 && self.h.memo[x as usize].wh==0 &&
+        let Const(k,_)=self.node(x) && matches!(self.p.get(k).map(|d|d.kind),Some(Kind::Def{..})) &&
+        let Some(t)=self.compute(x)?{t}else{self.whnf(x)?};
     Ok(match self.node(n){
         Small(_)|Big(_)=>Some(n),
         Const(k,_) if k==self.prim.zero=>Some(self.v(Small(0))),
@@ -50,7 +70,7 @@ impl Check<'_>{
         _=>unreachable!()
     }
  }
- fn boolean(&mut self,b:bool)->R<V>{
+ pub(super) fn boolean(&mut self,b:bool)->R<V>{
     let n=if b{self.prim.yes}else{self.prim.no};
     let d=self.decl(n)?;
     require!(matches!(d.kind,Kind::Ctor(_)),"expected Bool constructor");
