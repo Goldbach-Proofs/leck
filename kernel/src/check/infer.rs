@@ -297,8 +297,8 @@ impl Check<'_> {
             invalid!("projection type is not inductive")
         };
         require!(
-            info.ctors.len() == 1,
-            "projection requires exactly one constructor"
+            info.ctors.len() == 1 && info.indices == 0,
+            "projection requires an unindexed single-constructor inductive"
         );
         let ctor = info.ctors[0];
         let c = self
