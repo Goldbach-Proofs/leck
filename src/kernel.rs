@@ -27,7 +27,7 @@ impl Kernel {
         match self{
             Self::Official=>"leck.kernel.v1",
             // v1 could have used dashu-int before its NTT carry fix.
-            Self::Independent if cfg!(feature="system-gmp")=>"leck.kernel.independent.gmp.v2",
+            Self::Independent if cfg!(feature="malachite")=>"leck.kernel.independent.malachite.v2",
             Self::Independent=>"leck.kernel.independent.v2",
         }
     }

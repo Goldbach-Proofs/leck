@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Goldbach-Proofs/leck"
 
 [features]
-system-gmp = ["leck-kernel/system-gmp"]
+malachite = ["leck-kernel/malachite"]
 
 [dependencies]
 leck-kernel = { path = "kernel", features = ["worker"] }
