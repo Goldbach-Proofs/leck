@@ -24,7 +24,8 @@ jobs:
   arena:
     name: ${{ matrix.suite }} (Malachite)
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.suite == 'mathlib' && 110 || 55 }}
+    # The optional Navier–Stokes/Euler export compiles thousands of modules on a cache miss.
+    timeout-minutes: ${{ matrix.suite == 'navier-stokes-euler' && 150 || matrix.suite == 'mathlib' && 110 || 55 }}
     strategy:
       fail-fast: false
       matrix:
