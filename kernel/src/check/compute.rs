@@ -90,12 +90,15 @@ struct Machine<'a>{
     gc_count:u32,
     mask_cache:Map<E,u32>,
     closed:Map<E,T>,
-    captures:Map<(E,T),T>,
     calls:Map<(Name,T,T),T>,
     retained:usize,
     worth_sharing: Map<Name,()>,
     observing: bool,
     last:Control,
+    // Weak, local to this generation. Cleared before any cell number
+    // can be recycled. A key is the source expression and *all* slots it
+    // reads, in de Bruijn order. It cannot contain open universes.
+    weak:Map<[T;4],T>,
     symbol:Name,
 }
 
@@ -110,7 +113,7 @@ impl<'a> Machine<'a>{
  fn new(c:&'a Check<'_>)->Self{
     Self{p:c.p,prim:&c.prim,limit:c.limit,cells:vec![Cell::Empty],
         wide:Vec::new(),origins:Map::default(),saved:Vec::new(),naturals:c.naturals,big_bytes:0,byte_target:80<<20,threshold:1<<20,args:Vec::new(),
-        frames:Vec::new(),base:0,update:0,fuel:0,gc_count:0,calls:Map::default(),retained:0,worth_sharing:Map::default(),observing:false,closed:Map::default(),captures:Map::default(),mask_cache:Map::default(),last:Atom(0),symbol:0}
+        frames:Vec::new(),base:0,update:0,fuel:0,gc_count:0,calls:Map::default(),retained:0,worth_sharing:Map::default(),observing:false,closed:Map::default(),mask_cache:Map::default(),last:Atom(0),weak:Map::default(),symbol:0}
  }
 
  // Environments are persistent linked lists. While a thunk must retain
@@ -150,7 +153,6 @@ impl<'a> Machine<'a>{
     todo.push((self.update,ALL));
     for &t in self.closed.values(){todo.push((t,ALL))}
     for (&(_,x,y),&v) in &self.calls{todo.extend([(x,ALL),(y,ALL),(v,ALL)])}
-    for (&(_,x),&t) in &self.captures{todo.push((x,ALL));todo.push((t,ALL))}
     while let Some((x,m))=todo.pop(){
         if x==0||x&KIND!=0||m==0{continue}
         let entry=&mut seen[x as usize];
@@ -180,6 +182,7 @@ impl<'a> Machine<'a>{
  }
  #[cold]
  fn collect(&mut self,control:&mut Control)->Option<()>{
+    self.weak.clear();
     if self.threshold>=1<<21 || self.gc_count%8==3{self.trim(*control)}
     let mut live=Vec::with_capacity(self.threshold/2);
     let mut big=Vec::new();
@@ -196,11 +199,6 @@ impl<'a> Machine<'a>{
     forward(old,&mut live,&mut self.update);
     self.origins.clear();
     for (&e,t) in &mut self.closed{forward(old,&mut live,t);self.origins.insert(*t,e);}
-    let mut new=Map::default();
-    for ((e,mut x),mut t) in self.captures.drain(){
-        forward(old,&mut live,&mut x);forward(old,&mut live,&mut t);new.insert((e,x),t);
-    }
-    self.captures=new;
     let mut calls=Map::default();
     for ((k,mut x,mut y),mut v) in self.calls.drain(){
         forward(old,&mut live,&mut x);
@@ -455,17 +453,19 @@ impl<'a> Machine<'a>{
         CONST=>Some(SYM|term.a()),
         _ if self.p.uses[e as usize]==0=>Some(self.shared(e)),
         _ if self.p.uses[e as usize]&BVAR_MASK==0=>Some(self.alloc(Cell::Thunk(e,0))),
-        APP if self.p.uses[e as usize].is_power_of_two() => {
-            let v=self.slot(env,self.p.uses[e as usize].trailing_zeros())?;
-            if self.same_atom(v,v) {
-                if let Some(&t)=self.captures.get(&(e,v)){return Some(t)}
-                // Retain only computations parameterized by shared inputs.
-                if self.captures.len()<512 {
-                    let t=self.alloc(Cell::Thunk(e,env));
-                    self.captures.insert((e,v),t);return Some(t)
-                }
+        APP if self.p.uses[e as usize] & OPEN_LEVELS==0 && self.p.uses[e as usize].count_ones()<=3 => {
+            let mut key=[e,0,0,0];
+            let mut mask=self.p.uses[e as usize];
+            let mut k=1;
+            while mask!=0{
+                let v=self.slot(env,mask.trailing_zeros())?;
+                if !self.same_atom(v,v){return Some(self.alloc(Cell::Thunk(e,env)))}
+                key[k]=v;k+=1;mask&=mask-1
             }
-            Some(self.alloc(Cell::Thunk(e,env)))
+            if let Some(&t)=self.weak.get(&key){return Some(t)}
+            let t=self.alloc(Cell::Thunk(e,env));
+            if self.weak.len()<65536 {self.weak.insert(key,t);}
+            Some(t)
         }
         _=>Some(self.alloc(Cell::Thunk(e,env))),
     }
