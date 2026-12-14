@@ -46,6 +46,48 @@ process has no successful result. The export checker cannot establish which
 problem the author intended to solve. Use `leck match` with an independent
 specification when that matters.
 
+## Lean Kernel Arena
+
+The [Arena workflow](../.github/workflows/arena.yml) checks the standalone
+`leck-kernel -j 4` with Malachite. Open the **mathlib** job summary for the
+instruction count, Arena seconds, peak RSS and elapsed time. Each JSON
+artifact records individual verdicts, timings and input digests.
+
+- Changes to the kernel or harness run the 238 tests in the
+  [public archive](https://arena.lean-lang.org/), plus Init and Mathlib.
+  Select **Run workflow → full** to include the remaining 38 tests.
+- The Mathlib job trains a profile on Init, then measures both exports in new
+  processes. Decoding and replay count towards the result. Building Leck,
+  generating exports, checking their hashes and training are outside the timer.
+- [Arena](https://github.com/leanprover/lean-kernel-arena/blob/70b7ebefec28caa8aa742a028c67b3c5a0c69a74/lka.py#L2703)
+  divides retired instructions by 6 billion per second. Peak RSS comes from
+  GNU time on the native run. On VMs without hardware counters, the job
+  reports a separate **software estimate** from Cachegrind's user instruction
+  count. Compare results from the same counter source, input and build.
+- An `either` case permits acceptance or rejection. Timeouts, crashes,
+  unsupported inputs and missing cases fail the run.
+
+To reproduce the Mathlib job on x86-64 Linux with AVX2, install Python 3.10+,
+GNU time, `perf` and Rust with `llvm-tools-preview`. The generator uses
+`venv` and Git and installs Elan if needed. Pick an empty directory for the
+Arena checkout. A VM without hardware counters also needs Valgrind.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+arena=$(mktemp -d)
+bash scripts/arena/exports.sh mathlib "$arena"
+bash scripts/arena/build.sh "$arena/_build/tests/init.ndjson"
+python3 scripts/arena/run.py mathlib --exports "$arena/_build/tests" --estimate \
+  --binary kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel
+```
+
+The [manifest](../scripts/arena/tests.tsv) pins each export by SHA-256.
+To review a new round, download [results.json](https://arena.lean-lang.org/results.json)
+and run `python3 scripts/arena/inputs.py --pin results.json`. Review the
+upstream revision and input changes, update the suite counts and run all
+groups before committing.
+
 ## Large natural numbers
 
 When both sides support it, the worker sends large natural numbers from

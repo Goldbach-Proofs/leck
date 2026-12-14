@@ -1,0 +1,108 @@
+name: Lean Kernel Arena
+
+on:
+  push:
+    branches: [main, 'feature/**']
+    paths: ['kernel/**', 'scripts/arena/**', '.github/workflows/arena.yml']
+  pull_request:
+    paths: ['kernel/**', 'scripts/arena/**', '.github/workflows/arena.yml']
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Run all 278 cases, including the additional upstream projects'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arena-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arena:
+    name: ${{ matrix.suite }} (Malachite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.suite == 'mathlib' && 110 || 55 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.full && '["small","mathlib","core","cedar","con-leche","cslib","navier-stokes-euler","reachability"]' || '["small","mathlib"]') }}
+    env:
+      SUITE: ${{ matrix.suite }}
+      RUSTUP_TOOLCHAIN: 1.100.1
+      BINARY: kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the harness and install the Rust toolchain
+        run: |
+          python3 -m unittest discover -s scripts/arena -v
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+
+      - name: Restore the pinned test inputs
+        id: inputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            .arena/tests.tar.gz
+            .arena/_build/tests/**/*.ndjson
+          key: lean-arena-v1-${{ matrix.suite }}-${{ hashFiles('scripts/arena/tests.tsv') }}
+
+      - name: Fetch the official small archive
+        if: matrix.suite == 'small' && steps.inputs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .arena
+          curl --retry 3 -fsSL https://arena.lean-lang.org/lean-arena-tests.tar.gz -o .arena/tests.tar.gz
+
+      - name: Generate missing exports from the pinned Arena revision
+        if: matrix.suite != 'small' && steps.inputs.outputs.cache-hit != 'true'
+        run: |
+          df -h .
+          bash scripts/arena/exports.sh "$SUITE" .arena
+
+      - name: Build the standalone kernel
+        run: |
+          if [[ "$SUITE" == mathlib ]]; then
+            bash scripts/arena/build.sh .arena/_build/tests/init.ndjson
+          else
+            bash scripts/arena/build.sh
+          fi
+
+      - name: Prepare instruction counters
+        if: matrix.suite != 'small'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends linux-tools-generic time
+          perf_bin=$(find /usr/lib/linux-tools -name perf -type f | sort -V | tail -n 1)
+          if [[ -n "$perf_bin" ]]; then
+            export PATH="$(dirname "$perf_bin"):$PATH"
+            echo "$(dirname "$perf_bin")" >> "$GITHUB_PATH"
+          fi
+          if [[ -d /sys/bus/event_source/devices/cpu ]]; then
+            # Limit counting to the launched process tree on this disposable hosted runner.
+            sudo sysctl -w kernel.perf_event_paranoid=1
+          fi
+          if [[ "$SUITE" == mathlib ]] && ! python3 -c 'import sys; sys.path.insert(0, "scripts/arena"); import measure; sys.exit(not measure.has_pmu())'; then
+            sudo apt-get install -y --no-install-recommends valgrind libc6-dbg
+          fi
+
+      - name: Check exports and record time and peak RSS
+        run: |
+          if [[ "$SUITE" == small ]]; then
+            inputs=(--archive .arena/tests.tar.gz)
+          else
+            inputs=(--exports .arena/_build/tests --estimate)
+          fi
+          python3 scripts/arena/run.py "$SUITE" --binary "$BINARY" "${inputs[@]}" --report "arena-$SUITE.json"
+
+      - name: Upload per-case metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arena-${{ matrix.suite }}
+          path: arena-*.json
+          if-no-files-found: warn
