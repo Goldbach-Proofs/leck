@@ -11,6 +11,8 @@ use super::primitive::Op;
 use num_traits::{Zero,ToPrimitive};
 use std::borrow::Cow;
 mod bits;
+mod digits;
+use digits::{Wide,View};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 type Call=(Name,T,T);
 
@@ -73,8 +75,7 @@ struct Machine<'a>{
     prim:&'a primitive::Primitives,
     limit:u32,
     cells:Vec<Cell>,
-    wide:Vec<Option<BigUint>>,
-    bit_buffer:Vec<dashu_int::Word>,
+    wide:Vec<Option<Wide>>,
     origins:Map<T,E>,
     saved:Vec<Arc<BigUint>>,
     naturals:&'a Naturals,
@@ -108,7 +109,7 @@ fn forward(src:&mut [Cell],dest:&mut Vec<Cell>,t:&mut T) {
 impl<'a> Machine<'a>{
  fn new(c:&'a Check<'_>)->Self{
     Self{p:c.p,prim:&c.prim,limit:c.limit,cells:vec![Cell::Empty],
-        wide:Vec::new(),bit_buffer:Vec::new(),origins:Map::default(),saved:Vec::new(),naturals:c.naturals,big_bytes:0,byte_target:80<<20,threshold:1<<20,args:Vec::new(),
+        wide:Vec::new(),origins:Map::default(),saved:Vec::new(),naturals:c.naturals,big_bytes:0,byte_target:80<<20,threshold:1<<20,args:Vec::new(),
         frames:Vec::new(),base:0,update:0,fuel:0,gc_count:0,calls:Map::default(),retained:0,worth_sharing:Map::default(),observing:false,closed:Map::default(),captures:Map::default(),mask_cache:Map::default(),last:Atom(0),symbol:0}
  }
 
@@ -218,7 +219,7 @@ impl<'a> Machine<'a>{
             Cell::Shifted(x,_)|Cell::Inverted(x,_)=>forward(old,&mut live,x),
             Cell::Big(k)=>{
                 let x=self.wide[*k as usize].take()?;
-                bytes+=(x.bit_len() as u64).div_ceil(8) as usize;
+                bytes+=x.bytes();
                 *k=big.len()as u32;big.push(Some(x));
             }
             Cell::Wide(_)|Cell::Busy|Cell::Saved(_)|Cell::Power(_)|Cell::Ones(_)=>{}
@@ -258,7 +259,7 @@ impl<'a> Machine<'a>{
     if (n.bit_len() as u64)>1<<31{return None}
     let i=self.wide.len()as u32;
     self.big_bytes+=(n.bit_len() as u64).div_ceil(8)as usize;
-    self.wide.push(Some(n));
+    self.wide.push(Some(Wide::Natural(n)));
     Some(self.alloc(Cell::Big(i)))
  }
  #[inline(always)]fn small(&self,t:T)->Option<u64>{
@@ -269,24 +270,24 @@ impl<'a> Machine<'a>{
  fn operand(&self,t:T)->Option<Cow<'_,BigUint>>{
     if let Some(x)=self.small(t){return Some(Cow::Owned(x.into()))}
     let Some((x,shift))=self.wide_ref(t)else{return self.materialize_bits(t).map(Cow::Owned)};
-    Some(if shift==0{Cow::Borrowed(x)}else{Cow::Owned(x>>(shift as usize))})
+    Some(if shift==0{x.number()}else{Cow::Owned(x.number().into_owned()>>(shift as usize))})
  }
  fn large(&self,t:T)->Option<BigUint>{
     self.operand(t).map(Cow::into_owned)
  }
  #[inline]
- fn wide_ref(&self,t:T)->Option<(&BigUint,u32)>{
+ fn wide_ref(&self,t:T)->Option<(View<'_>,u32)>{
     if t&KIND!=0{return None}
     let (v,shift)=match self.cells[t as usize]{Cell::Shifted(k,offset)=>(k,offset),_=>(t,0)};
-    if let Cell::Saved(i)=self.cells[v as usize]{return Some((&self.saved[i as usize],shift))}
+    if let Cell::Saved(i)=self.cells[v as usize]{return Some((View::Natural(&self.saved[i as usize]),shift))}
     let Cell::Big(i)=self.cells[v as usize]else{return None};
-    let n=if i&ABS!=0{&self.p.big[(i&!ABS)as usize]}else{self.wide[i as usize].as_ref()?};
+    let n=if i&ABS!=0{View::Natural(&self.p.big[(i&!ABS)as usize])}else{self.wide[i as usize].as_ref()?.view()};
     Some((n,shift))
  }
  // Extract a machine word from an arbitrarily large natural without
  // allocating a copy of all more significant digits.
  #[inline]
- fn word(n:&BigUint,at:u32)->u64{
+ fn word(n:View<'_>,at:u32)->u64{
     let data=n.as_words();
     let bits=std::mem::size_of_val(&data[0])*8;
     let start=at as usize/bits;
@@ -324,6 +325,7 @@ impl<'a> Machine<'a>{
  #[cold]fn op_big(&mut self,op:Op,a:T,b:T)->Option<T>{
     use Op::*;
     if let Some(v)=self.bit_op(op,a,b){return Some(v)}
+    if let Some(v)=self.word_op(op,a,b){return Some(v)}
     if let (Some((x,offset)),Some(y))=(self.wide_ref(a),self.small(b)){
         match op{
             Shr=>{
@@ -767,7 +769,7 @@ impl<'a> Machine<'a>{
                         && let Some((n,_))=self.wide_ref(value)
                         && n.bit_len()>=32768 && n.bit_len()<=(4<<23) && self.retained<96<<20
                         && let Some(key)=self.call_key(k,x,y){
-                        self.naturals.save(key,n);
+                        if key.2&KIND==RAW{self.naturals.save(key,&n.number())}
                         self.retained+=n.bit_len().div_ceil(8);
                         self.worth_sharing.insert(k,());
                         self.calls.insert(key,value);
