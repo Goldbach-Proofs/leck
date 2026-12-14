@@ -22,6 +22,28 @@ fn invalid_or_ambiguous_records() {
     }
 }
 #[test]
+fn application_references_must_exist_even_after_a_gap() {
+    // Only the first application is eligible for the streaming fast path.
+    let base = r#"{"ie":0,"sort":0}
+{"app":{"arg":0,"fn":0},"ie":1}"#;
+    let gap = format!("{base}\n{{\"ie\":3,\"sort\":0}}");
+    for prefix in [base, &gap] {
+        let next = if prefix == base { 2 } else { 4 };
+        for (f, a) in [(0, 2), (2, 0), (next, 0), (0, next)] {
+            let app = format!(r#"{{"app":{{"arg":{a},"fn":{f}}},"ie":{next}}}"#);
+            assert!(read(&format!("{prefix}\n{app}")).is_err());
+        }
+    }
+    let fill = format!(
+        "{gap}\n{}\n{}",
+        r#"{"ie":2,"sort":0}"#, r#"{"app":{"arg":2,"fn":3},"ie":4}"#
+    );
+    let p = read(&fill).unwrap();
+    assert_eq!(p.expr(4), Expr::new(APP, 3, 2));
+    assert!(read(&format!("{fill}\n{{\"ie\":2,\"sort\":0}}")).is_err());
+}
+
+#[test]
 fn decimal_fast_path() {
     let mut state = 1u32;
     for n in (0..10000)

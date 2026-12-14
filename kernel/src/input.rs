@@ -57,6 +57,9 @@ fn grow<T: Clone>(v: &mut Vec<T>, i: u32, missing: T) -> R<()> {
 struct Reader {
     p: Program,
     meta: bool,
+    // Until the first gap, exprs and uses have identical dense indices.
+    // Once a gap appears we always check the expression for a hole.
+    sparse_exprs: bool,
     // Different record IDs can denote one structural Lean name. Keep the
     // first ID as representative, including for prefixes of later names.
     aliases: rustc_hash::FxHashMap<Name, Name>,
@@ -74,6 +77,7 @@ impl Reader {
         Self {
             p,
             meta: false,
+            sparse_exprs: false,
             aliases: Default::default(),
             level_depth: vec![0],
         }
@@ -112,7 +116,8 @@ impl Reader {
     #[inline]
     fn expr(&self, n: E) -> R<E> {
         require!(
-            matches!(self.p.exprs.get(n as usize),Some(t) if *t!=Expr::BAD),
+            (n as usize) < self.p.exprs.len()
+                && (!self.sparse_exprs || self.p.exprs[n as usize] != Expr::BAD),
             "undefined expression #{n}"
         );
         Ok(n)
@@ -154,6 +159,7 @@ impl Reader {
             self.p.uses.push(usage);
             self.p.exprs.push(x);
         } else {
+            self.sparse_exprs = true;
             grow(&mut self.p.uses, i, 0)?;
             self.p.uses[i as usize] = usage;
             grow(&mut self.p.exprs, i, Expr::BAD)?;
@@ -708,14 +714,12 @@ impl Reader {
         let rest = a.strip_prefix(b"}\n")?;
         let x = f as usize;
         let y = arg as usize;
-        if i >= MAX
-            || i as usize != self.p.exprs.len()
-            || *self.p.exprs.get(x)? == Expr::BAD
-            || *self.p.exprs.get(y)? == Expr::BAD
-        {
+        if i >= MAX || i as usize != self.p.exprs.len() || self.sparse_exprs {
             return None;
         }
-        self.p.uses.push(self.p.uses[x] | self.p.uses[y]);
+        // The two bounds checks below also reject forward references.
+        let uses = *self.p.uses.get(x)? | *self.p.uses.get(y)?;
+        self.p.uses.push(uses);
         self.p.exprs.push(Expr::new(APP, f, arg));
         Some(s.len() - rest.len())
     }
