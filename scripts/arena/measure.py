@@ -90,6 +90,19 @@ def measure(case: Case, path: Path, binary: Path, use_perf: bool) -> dict:
         return row
 
 
+def cachegrind_instructions(path: Path) -> int:
+    """Only the Ir event measures instructions. Never mistake a cache statistic for it."""
+    lines = path.read_text(errors="replace").splitlines()
+    events = [line.split()[1:] for line in lines if line.startswith("events:")]
+    totals = [line.split()[1:] for line in lines if line.startswith("summary:")]
+    if events != [["Ir"]] or len(totals) != 1 or len(totals[0]) != 1:
+        raise ValueError("expected a single Cachegrind instruction count")
+    count = int(totals[0][0])
+    if count <= 0:
+        raise ValueError("missing Cachegrind instructions")
+    return count
+
+
 def estimate(case: Case, path: Path, binary: Path) -> int:
     """Count user instructions in a separate run when the VM has no hardware PMU."""
     print("No hardware count. Running Cachegrind separately for a software estimate.", flush=True)
@@ -100,9 +113,5 @@ def estimate(case: Case, path: Path, binary: Path) -> int:
             f"--cachegrind-out-file={output}", str(binary.resolve()), "-j", "4", str(path)
         ], case.timeout)
         if code == 0 and output.is_file():
-            for line in output.read_text(errors="replace").splitlines():
-                if line.startswith("events:") and line.split() != ["events:", "Ir"]:
-                    raise ValueError(f"unexpected Cachegrind events: {line}")
-                if line.startswith("summary:"):
-                    return int(line.split()[1])
+            return cachegrind_instructions(output)
         raise RuntimeError(f"Cachegrind failed (exit {code}): {log!r}")

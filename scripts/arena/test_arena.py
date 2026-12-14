@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from inputs import Case, select, unpack
-from measure import agrees, instructions, measure
+from measure import agrees, cachegrind_instructions, instructions, measure
 from run import summary
 
 
@@ -86,3 +86,19 @@ class ArenaTests(unittest.TestCase):
         row = measure(self.case, self.path, Path("checker"), True)
         self.assertFalse(row["passed"])
         self.assertIsNone(row["arena_seconds"])
+
+    def test_software_estimate_keeps_native_peak_and_has_its_own_label(self):
+        self.path.write_text("events: Ir\nsummary: 309930977428\n")
+        count = cachegrind_instructions(self.path)
+        row = dict(name="mathlib", passed=True, instructions=None, arena_seconds=None,
+                   wall_seconds=35, max_rss_bytes=2**30, estimated_instructions=count)
+        text = summary("mathlib", [row])
+        self.assertIn("51.66 s (software estimate) · 1.00 GiB peak RSS", text)
+        self.assertIn("| `mathlib` | — | — | 1,024.00 | 35.00 |", text)
+
+    def test_cachegrind_requires_an_unambiguous_instruction_count(self):
+        for report in ("summary: 1", "events: Dr\nsummary: 1", "events: Ir\nsummary: 0",
+                       "events: Ir\nsummary:", "events: Ir\nsummary: 1 2"):
+            self.path.write_text(report)
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                cachegrind_instructions(self.path)
