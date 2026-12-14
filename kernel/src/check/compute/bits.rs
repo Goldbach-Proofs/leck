@@ -29,7 +29,7 @@ impl Machine<'_> {
     pub(super) fn bit_op(&mut self, op: Op, a: T, b: T) -> Option<T> {
         if matches!(op, Op::Shl) && a == NUM | 1 {
             let n = self.small(b)?;
-            if (4096..1 << 31).contains(&n) {
+            if (4096..arithmetic::VM_BITS).contains(&n) {
                 return Some(self.alloc(Cell::Power(n as u32)));
             }
         }

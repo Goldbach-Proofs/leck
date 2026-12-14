@@ -107,7 +107,7 @@ impl Check<'_> {
         Ok(())
     }
     pub(super) fn intern_big(&mut self, n: BigUint) -> R<V> {
-        if (n.bit_len() as u64) > 8 * 1024 * 1024 * 1024 {
+        if (n.bit_len() as u64) > arithmetic::MAX_BITS {
             return Err(Error::unsupported("numeral size"));
         }
         if let Some(k) = n.to_u64() {
@@ -182,7 +182,7 @@ impl Check<'_> {
                 let exp = y
                     .to_u32()
                     .ok_or_else(|| Error::unsupported("large exponent"))?;
-                if (x.bit_len() as u64).saturating_mul(exp as u64) > 8 * 1024 * 1024 * 1024 {
+                if (x.bit_len() as u64).saturating_mul(exp as u64) > arithmetic::MAX_BITS {
                     return Err(Error::unsupported("power size"));
                 }
                 arithmetic::power(&x, exp)
@@ -202,12 +202,10 @@ impl Check<'_> {
             Shl if x.is_zero() => x,
             Shl => {
                 let bits = y
-                    .to_usize()
+                    .to_u64()
+                    .and_then(|k| arithmetic::shift_count(x.bit_len(), k, arithmetic::MAX_BITS))
                     .ok_or_else(|| Error::unsupported("large shift"))?;
-                if bits > 8usize * 1024 * 1024 * 1024 {
-                    return Err(Error::unsupported("large shift"));
-                }
-                x << bits
+                x << (bits as usize)
             }
             Shr => match y.to_usize() {
                 Some(k) if (k as u64) < (x.bit_len() as u64) => x >> k,

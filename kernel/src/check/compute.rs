@@ -421,7 +421,7 @@ impl<'a> Machine<'a> {
         if let Some(k) = n.to_u64() {
             return Some(self.num(k));
         }
-        if (n.bit_len() as u64) > 1 << 31 {
+        if (n.bit_len() as u64) > arithmetic::VM_BITS {
             return None;
         }
         self.adopt(Wide::Natural(n))
@@ -659,7 +659,7 @@ impl<'a> Machine<'a> {
             Pow if x.bit_len() == 1 => return Some(a),
             Pow => {
                 let k = y.to_u32()?;
-                if (x.bit_len() as u64).saturating_mul(k as u64) > 1 << 31 {
+                if (x.bit_len() as u64).saturating_mul(k as u64) > arithmetic::VM_BITS {
                     return None;
                 }
                 arithmetic::power(x, k)
@@ -678,10 +678,7 @@ impl<'a> Machine<'a> {
             Xor => x ^ y,
             Shl if x.is_zero() => return Some(NUM),
             Shl => {
-                let k = y.to_u32()?;
-                if k > 1 << 31 {
-                    return None;
-                }
+                let k = arithmetic::shift_count(x.bit_len(), y.to_u64()?, arithmetic::VM_BITS)?;
                 x << (k as usize)
             }
             Shr => {

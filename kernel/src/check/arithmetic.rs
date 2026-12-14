@@ -6,6 +6,22 @@ use dashu_base::{BitTest, PowerOfTwo};
 #[cfg(feature = "malachite")]
 use malachite_base::num::arithmetic::traits::{Pow, Square};
 
+// The fast evaluator can decline an observation and return control to
+// ordinary conversion. Enforce each path's result limit *before* allocating.
+pub(super) const VM_BITS: u64 = 1 << 31;
+pub(super) const MAX_BITS: u64 = 1 << 33;
+
+pub(super) fn shift_count(bits: usize, count: u64, limit: u64) -> Option<u32> {
+    if bits == 0 {
+        return Some(0);
+    }
+    let result = (bits as u64).checked_add(count)?;
+    if result > limit || result > usize::MAX as u64 {
+        return None;
+    }
+    u32::try_from(count).ok()
+}
+
 #[cfg(feature = "malachite")]
 mod large {
     use super::BigUint;
@@ -59,6 +75,76 @@ pub(super) fn power(x: &BigUint, k: u32) -> BigUint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shifts_bound_the_result_before_allocating() {
+        for limit in [VM_BITS, MAX_BITS] {
+            assert_eq!(shift_count(0, u64::MAX, limit), Some(0));
+            assert_eq!(shift_count(1, u64::MAX, limit), None);
+            assert_eq!(shift_count(4096, limit, limit), None);
+        }
+        assert_eq!(
+            shift_count(4096, VM_BITS - 4096, VM_BITS),
+            Some((VM_BITS - 4096) as u32)
+        );
+        assert_eq!(shift_count(4096, VM_BITS - 4095, VM_BITS), None);
+        assert_eq!(shift_count(1, 1 << 32, MAX_BITS), None);
+        // Lean uses a 32-bit count for a nonzero left operand.
+        assert_eq!(shift_count(32, 64, MAX_BITS), Some(64));
+    }
+
+    #[cfg(feature = "malachite")]
+    #[test]
+    fn differential_arithmetic() {
+        // Exercise both libraries directly, including the NTT crossover
+        // in Dashu. A fixed seed makes every CI failure reproducible.
+        super::super::on_worker_stack(|| {
+            use dashu_base::{DivRem, Gcd};
+            use malachite_base::num::arithmetic::traits::{DivMod, Gcd as MalGcd};
+
+            let mut seed = 0x6a09_e667_f3bc_c909u64;
+            let mut operand = |bits: usize, sparse: bool| {
+                let mut bytes = vec![0u8; bits.div_ceil(8)];
+                let top = bytes.len() - 1;
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    if !sparse || i < 16 || i == top / 2 {
+                        *byte = seed as u8;
+                    }
+                }
+                let msb = 1u8 << ((bits - 1) % 8);
+                bytes[top] = (bytes[top] & (msb - 1)) | msb;
+                BigUint::from_le_bytes(&bytes)
+            };
+            for bits in [127, 4095, 4096, 4097, 65537, 255936, 256000, 256001, 524287] {
+                for sparse in [false, true] {
+                    let x = operand(bits, sparse);
+                    let y = operand(bits - 1, sparse);
+                    let a = large::expand(&x);
+                    let b = large::expand(&y);
+                    let product = &x * &y;
+                    let equal =
+                        |ok: bool, op: &str| assert!(ok, "{op} at {bits} bits, sparse={sparse}");
+                    equal(large::compact(a.clone()) == x, "conversion");
+                    equal(product == large::compact(&a * &b), "product");
+                    equal(x.sqr() == large::compact((&a).square()), "square");
+                    equal(x.pow(3) == large::compact((&a).pow(3)), "cube");
+
+                    let dividend = &product + &x;
+                    let (q, r) = (&dividend).div_rem(&y);
+                    let (mq, mr) = large::expand(&dividend).div_mod(&b);
+                    equal(
+                        q == large::compact(mq) && r == large::compact(mr),
+                        "div_rem",
+                    );
+                    equal(r < y && &q * &y + &r == dividend, "Euclidean division");
+                    equal((&x).gcd(&y) == large::compact(a.gcd(b)), "gcd");
+                }
+            }
+        });
+    }
+
     #[test]
     fn same_results_across_digit_boundaries() {
         super::super::on_worker_stack(|| {

@@ -170,14 +170,15 @@ impl Machine<'_> {
         while ws.last() == Some(&0) {
             ws.pop();
         }
-        if ws.len() * W as usize <= 64 {
+        let bits = (ws.len() as u64).saturating_mul(u64::from(W));
+        if bits <= 64 {
             let n = ws
                 .iter()
                 .enumerate()
                 .fold(0u64, |acc, (i, &w)| acc | ((w as u64) << (i * W as usize)));
             return Some(self.num(n));
         }
-        if ws.len() * W as usize > 1 << 31 {
+        if bits > arithmetic::VM_BITS {
             return None;
         }
         self.adopt(Wide::Digits(ws))
@@ -193,8 +194,9 @@ impl Machine<'_> {
             if x.bit_len() < 2048 {
                 return None;
             }
-            if matches!(op, Shl) && y <= 1 << 31 {
-                return self.digits(shift(x.as_words(), y as u32));
+            if matches!(op, Shl) {
+                let k = arithmetic::shift_count(x.bit_len(), y, arithmetic::VM_BITS)?;
+                return self.digits(shift(x.as_words(), k));
             }
             if matches!(op, Mul) && y > 1 {
                 return self.digits(times_word(x.as_words(), Word::try_from(y).ok()?));
