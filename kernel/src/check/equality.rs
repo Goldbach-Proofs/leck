@@ -229,9 +229,13 @@ impl Check<'_> {
                 {
                     return self.eq_args(a, b);
                 }
+                // A local function has no definition to unfold. Speculating
+                // here repeatedly restarts the same suffix of a long call
+                // chain. Let the ordinary proof and argument checks below
+                // handle it once.
                 (App(..), App(..))
                     if self.head(a) == self.head(b)
-                        && !matches!(self.node(self.head(a)), Lam(..) | Let(..))
+                        && !matches!(self.node(self.head(a)), Lam(..) | Let(..) | Local(..))
                         && self.speculate(a, b, true)? == Some(true) =>
                 {
                     return Ok(true);
@@ -522,6 +526,40 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_calls_compare_once_and_preserve_proof_irrelevance() {
+        on_worker_stack(|| {
+            let p = Program::default();
+            let naturals = compute::Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            let prop = c.v(Sort(0));
+            let a = c.local(prop);
+            let b = c.local(prop);
+            let arg = c.local(prop);
+            let fn_ty = c.abstract_pi(arg, prop);
+            let f = c.local(fn_ty);
+            let mut x = a;
+            let mut y = c.v(Let(prop, a, a));
+            let mut z = b;
+            for _ in 0..4096 {
+                x = c.app(f, x);
+                y = c.app(f, y);
+                z = c.app(f, z);
+            }
+            assert!(c.eq(x, y).unwrap());
+            assert!(!c.eq(x, z).unwrap());
+            // A loose regression guard for quadratic speculative retries.
+            assert!(c.steps < 200_000, "{} steps", c.steps);
+
+            // h : Prop → a. Different inputs still give proofs of a.
+            let proof_ty = c.abstract_pi(arg, a);
+            let h = c.local(proof_ty);
+            let left = c.app(h, a);
+            let right = c.app(h, b);
+            assert!(c.eq(left, right).unwrap());
+        });
+    }
 
     #[test]
     fn same_syntax_and_function_eta_cover_all_term_forms() {
