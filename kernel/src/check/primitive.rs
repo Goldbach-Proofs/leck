@@ -28,6 +28,10 @@ pub(super) struct Primitives {
     pub(super) dite: Name,
     pub(super) length: Name,
     pub(super) get: Name,
+    pub(super) lookup: Name,
+    pub(super) last: Name,
+    pub(super) some: Name,
+    pub(super) none: Name,
     pub(super) list_nil: Name,
     pub(super) list_cons: Name,
     pub(super) fin_mk: Name,
@@ -93,7 +97,7 @@ impl Primitives {
         };
         // Optional library shortcuts. A missing or changed declaration (including
         // any of its dependencies) always uses ordinary reduction instead.
-        let [ite, dite, length, get] = crate::prelude::library_operations(p);
+        let [ite, dite, length, lookup, last, get] = crate::prelude::library_operations(p);
         Self {
             list_nil: n("List.nil"),
             list_cons: n("List.cons"),
@@ -102,6 +106,10 @@ impl Primitives {
             dite,
             length,
             get,
+            lookup,
+            last,
+            some: n("Option.some"),
+            none: n("Option.none"),
             refl: identity().unwrap_or(0),
             nat: n("Nat"),
             zero: n("Nat.zero"),

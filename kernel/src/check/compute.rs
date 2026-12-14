@@ -99,8 +99,9 @@ enum Need {
     FieldLeft(T),
     Length(T, u32),
     GetFin,
-    GetVal,
-    Index(u32),
+    GetVal { optional: bool },
+    Index { remaining: u32, optional: bool },
+    Last,
     Branch(bool),
 }
 struct Frame {
@@ -901,6 +902,21 @@ impl<'a> Machine<'a> {
         self.base = self.args.len();
         self.update = 0;
     }
+    fn option(&mut self, value: Option<T>) -> Option<T> {
+        let ctor = if value.is_some() {
+            self.prim.some
+        } else {
+            self.prim.none
+        };
+        if ctor == 0 || *self.p.by_name.get(ctor as usize)? >= self.limit {
+            return None;
+        }
+        let env = match value {
+            Some(v) => self.alloc(Cell::Slot(v, 0)),
+            None => 0,
+        };
+        Some(self.alloc(Cell::Data(ctor, env)))
+    }
     fn fields(&self, id: T) -> Option<(Name, T)> {
         if id & KIND == SYM {
             return Some((id & ID, 0));
@@ -1334,6 +1350,21 @@ impl<'a> Machine<'a> {
                         self.need(Need::Length(0, 0));
                         next = Atom(l);
                         continue;
+                    } else if !SYMBOLIC && n == self.prim.lookup && arity == 3 {
+                        self.args.pop()?;
+                        let list = self.args.pop()?;
+                        let index = self.args.pop()?;
+                        self.args.push(list);
+                        self.need(Need::GetVal { optional: true });
+                        next = Atom(index);
+                        continue;
+                    } else if !SYMBOLIC && n == self.prim.last && arity == 2 {
+                        self.args.pop()?;
+                        let list = self.args.pop()?;
+                        self.args.push(0);
+                        self.need(Need::Last);
+                        next = Atom(list);
+                        continue;
                     } else if !SYMBOLIC && n == self.prim.get && arity >= 3 {
                         self.args.pop()?;
                         let l = self.args.pop()?;
@@ -1672,29 +1703,64 @@ impl<'a> Machine<'a> {
                         if h != self.prim.fin_mk {
                             return None;
                         }
-                        self.need(Need::GetVal);
+                        self.need(Need::GetVal { optional: false });
                         next = Atom(self.slot(x, 1)?);
                         continue 'run;
                     }
-                    Need::GetVal => {
-                        let i = self.small(value)?;
-                        let l = self.args.pop()?;
-                        self.need(Need::Index(i.try_into().ok()?));
-                        next = Atom(l);
+                    Need::GetVal { optional } => {
+                        let remaining = self.small(value)?.try_into().ok()?;
+                        let list = self.args.pop()?;
+                        self.need(Need::Index {
+                            remaining,
+                            optional,
+                        });
+                        next = Atom(list);
                         continue 'run;
                     }
-                    Need::Index(i) => {
+                    Need::Index {
+                        remaining,
+                        optional,
+                    } => {
                         let (h, x) = self.fields(value)?;
-                        if h != self.prim.list_cons {
+                        if optional && h == self.prim.list_nil {
+                            value = self.option(None)?
+                        } else if h != self.prim.list_cons {
+                            return None;
+                        } else if remaining == 0 {
+                            let item = self.slot(x, 1)?;
+                            if optional {
+                                value = self.option(Some(item))?
+                            } else {
+                                next = Atom(item);
+                                continue 'run;
+                            }
+                        } else {
+                            self.need(Need::Index {
+                                remaining: remaining - 1,
+                                optional,
+                            });
+                            next = Atom(self.slot(x, 0)?);
+                            continue 'run;
+                        }
+                    }
+                    Need::Last => {
+                        let (h, x) = self.fields(value)?;
+                        let previous = self.args.pop()?;
+                        if h == self.prim.list_nil {
+                            let item = if previous == 0 {
+                                None
+                            } else {
+                                Some(self.project(previous, 0)?)
+                            };
+                            value = self.option(item)?;
+                        } else if h == self.prim.list_cons {
+                            self.args.push(value);
+                            self.need(Need::Last);
+                            next = Atom(self.slot(x, 0)?);
+                            continue 'run;
+                        } else {
                             return None;
                         }
-                        if i == 0 {
-                            next = Atom(self.slot(x, 1)?)
-                        } else {
-                            self.need(Need::Index(i - 1));
-                            next = Atom(self.slot(x, 0)?);
-                        }
-                        continue 'run;
                     }
                     Need::Succ => value = self.op(Op::Add, value, NUM | 1)?,
                     Need::Rec(r) => {
@@ -1996,6 +2062,67 @@ mod tests {
             m.args.extend([xs, 0]);
             assert!(m.run(SYM | op, &mut Args::new(), false) == want.map(Scalar::Number));
         }
+    }
+
+    #[test]
+    fn optional_lookup_distinguishes_absence_from_stuck_data() {
+        let mut p = two_symbols();
+        for (name, fields) in [(3, 0), (4, 2), (5, 0), (6, 1)] {
+            p.by_name.push(p.decls.len() as u32);
+            p.decls.push(Decl {
+                name,
+                params: 0,
+                ty: 0,
+                kind: Kind::Ctor(p.ctors.len() as u32),
+                group: 0,
+            });
+            p.ctors.push(Ctor {
+                induct: 0,
+                idx: 0,
+                params: 0,
+                fields,
+            });
+        }
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 6;
+        c.prim.lookup = 1;
+        c.prim.last = 2;
+        c.prim.list_nil = 3;
+        c.prim.list_cons = 4;
+        c.prim.none = 5;
+        c.prim.some = 6;
+        // None at the outer level means the machine itself declined.
+        let run = |op, index, len, closed| -> Option<Option<u64>> {
+            let mut m = Machine::new(&c);
+            let mut list = if closed { m.alloc(Cell::Data(3, 0)) } else { 0 };
+            for i in (0..len).rev() {
+                let head = m.alloc(Cell::Slot(NUM | (10 + i), 0));
+                let pair = m.alloc(Cell::Slot(list, head));
+                list = m.alloc(Cell::Data(4, pair));
+            }
+            if op == 1 {
+                m.args.push(NUM | index);
+            }
+            m.args.extend([list, 0]);
+            let root = m.alloc(Cell::Busy);
+            m.update = root;
+            m.run(SYM | op, &mut Args::new(), false);
+            let answer = m.deref(root);
+            match m.fields(answer)?.0 {
+                5 => Some(None),
+                6 => Some(Some(m.small(m.project(answer, 0)?)?)),
+                _ => panic!("unexpected option constructor"),
+            }
+        };
+        assert_eq!(run(1, 0, 0, true), Some(None));
+        assert_eq!(run(1, 1, 3, true), Some(Some(11)));
+        assert_eq!(run(1, 3, 3, true), Some(None));
+        assert_eq!(run(1, 1, 3, false), Some(Some(11)));
+        assert_eq!(run(1, 3, 3, false), None);
+        assert_eq!(run(2, 0, 0, true), Some(None));
+        assert_eq!(run(2, 0, 3, true), Some(Some(12)));
+        assert_eq!(run(2, 0, 3, false), None);
     }
 
     #[test]
