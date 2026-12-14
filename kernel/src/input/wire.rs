@@ -4,6 +4,8 @@
 use super::*;
 use num_traits::ToPrimitive;
 mod order;
+#[cfg(test)]
+mod tests;
 
 /// Replay exactly `count` declarations from a trusted Leck worker.
 ///

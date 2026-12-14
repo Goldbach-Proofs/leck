@@ -1,0 +1,309 @@
+//! Exercise the trusted worker protocol one record at a time. Keep the tag
+//! numbers here independent of the decoder so renumbering breaks the tests.
+use super::*;
+use crate::ErrorKind::{Internal, Invalid, Unsupported};
+
+#[derive(Clone, Default)]
+struct Stream(Vec<u8>);
+
+impl Stream {
+    fn record(&mut self, tag: u8, fields: &[u32]) -> &mut Self {
+        self.0.push(tag);
+        for n in fields {
+            self.0.extend(n.to_le_bytes());
+        }
+        self
+    }
+
+    fn blob(&mut self, tag: u8, fields: &[u32], data: &[u8]) -> &mut Self {
+        self.record(tag, fields);
+        self.0.extend((data.len() as u32).to_le_bytes());
+        self.0.extend(data);
+        self
+    }
+
+    fn symbols(names: &[&str]) -> Self {
+        let mut s = Self::default();
+        for name in names {
+            s.blob(1, &[0], name.as_bytes());
+        }
+        s
+    }
+
+    fn finish(&self) -> Vec<u8> {
+        let mut bytes = self.0.clone();
+        bytes.push(0);
+        bytes
+    }
+
+    fn replay(&self, count: usize) {
+        let data = self.finish();
+        for jobs in [1, 4] {
+            let spans = replay_worker(&data[..], count, jobs).unwrap();
+            assert_eq!(spans.iter().map(|s| s.count).sum::<usize>(), count);
+            assert!(spans.iter().all(|s| s.start_ns <= s.stop_ns));
+        }
+    }
+
+    fn fails(&self, count: usize, kind: crate::ErrorKind, reason: &str) {
+        let bytes = self.finish();
+        for jobs in [1, 4] {
+            let err = replay_worker(&bytes[..], count, jobs).unwrap_err();
+            assert_eq!(err.kind(), kind, "{err}");
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+}
+
+// proof : P := h, where P : Prop and h : P.
+// The proof is emitted first, as happens for forward references in a module.
+fn proof() -> Stream {
+    let mut s = Stream::symbols(&["P", "h", "proof"]);
+    s.record(21, &[0]) // 0 Prop
+        .record(22, &[1, 0]) // 1 P
+        .record(22, &[2, 0]) // 2 h
+        .record(34, &[3, 0, 1, 2])
+        .record(32, &[2, 0, 1])
+        .record(32, &[1, 0, 0]);
+    s
+}
+
+#[test]
+fn count_only_locals_even_when_the_stream_is_reversed() {
+    for count in 0..=3 {
+        proof().replay(count);
+    }
+    Stream::default().replay(0);
+}
+
+#[test]
+fn empty_or_short_stream_cannot_discharge_a_promise() {
+    Stream::default().fails(1, Internal, "boundary");
+    proof().fails(4, Internal, "boundary");
+}
+
+#[test]
+fn all_truncations_are_incomplete() {
+    let bytes = proof().finish();
+    for at in 0..bytes.len() {
+        let err = replay_worker(&bytes[..at], 3, 1).unwrap_err();
+        assert_eq!(err.kind(), Internal, "prefix {at} bytes: {err}");
+    }
+}
+
+#[test]
+fn rejects_trailing_data_and_unknown_tags() {
+    Stream(vec![0, 21]).fails(0, Internal, "boundary");
+    for tag in [7, 15, 27, 31, 40, 255] {
+        Stream(vec![tag]).fails(0, Internal, "unknown worker tag");
+    }
+}
+
+#[test]
+fn import_must_not_use_the_conclusion() {
+    let mut s = Stream::symbols(&["P", "h"]);
+    s.record(21, &[0])
+        .record(22, &[1, 0])
+        .record(32, &[1, 0, 0])
+        .record(32, &[2, 0, 1]);
+    s.replay(2);
+    s.fails(1, Invalid, "import depends on a target");
+}
+
+#[test]
+fn a_cycle_cannot_be_resolved_by_worker_order() {
+    let mut s = Stream::symbols(&["p", "q"]);
+    s.record(22, &[1, 0])
+        .record(22, &[2, 0])
+        .record(32, &[1, 0, 1])
+        .record(32, &[2, 0, 0]);
+    s.fails(2, Invalid, "cyclic local");
+}
+
+#[test]
+fn self_references_in_opaque_bodies_are_checked() {
+    let mut s = Stream::symbols(&["self"]);
+    s.record(21, &[0])
+        .record(22, &[1, 0])
+        .record(35, &[1, 0, 0, 1]);
+    s.fails(1, Invalid, "unavailable constant");
+}
+
+#[test]
+fn missing_references_include_projection_owners_and_let_types() {
+    for tag in [19, 25] {
+        let mut s = Stream::symbols(&["use", "Missing"]);
+        s.record(21, &[0]).record(22, &[2, 0]);
+        match tag {
+            19 => s.record(19, &[1, 0, 0]),
+            _ => s.record(25, &[2, 0, 0]),
+        };
+        s.record(32, &[1, 0, 2]);
+        s.fails(1, Invalid, "missing declaration Missing");
+    }
+}
+
+#[test]
+fn textual_aliases_do_not_create_a_second_constant() {
+    let mut s = Stream::symbols(&["x", "x"]);
+    s.record(21, &[0])
+        .record(32, &[1, 0, 0])
+        .record(32, &[2, 0, 0]);
+    s.fails(2, Invalid, "duplicate declaration");
+}
+
+#[test]
+fn numeric_name_components_and_universe_nodes_round_trip() {
+    let mut s = Stream::symbols(&["C", "u"]);
+    // 3 = C.4294967297, decl : Sort (imax (max u 1) u).
+    s.record(2, &[1, 1, 1])
+        .record(3, &[2])
+        .record(4, &[0])
+        .record(5, &[1, 2])
+        .record(6, &[3, 1])
+        .record(21, &[4])
+        .record(32, &[3, 1, 2, 0]);
+    s.replay(1);
+}
+
+#[test]
+fn typecheck_lambdas_lets_and_applications() {
+    // id : Prop → Prop := fun p => p
+    // def r : Prop := let x : Prop := P; id x
+    let mut s = Stream::symbols(&["id", "P", "r"]);
+    s.record(21, &[0])
+        .record(20, &[0])
+        .record(17, &[0, 0])
+        .record(18, &[0, 1])
+        .record(22, &[1, 0])
+        .record(22, &[2, 0])
+        .record(16, &[4, 1])
+        .record(19, &[0, 5, 6])
+        .record(33, &[3, 0, 0, 7, 2])
+        .record(33, &[1, 0, 2, 3, 1])
+        .record(32, &[2, 0, 0]);
+    s.replay(3);
+    s.replay(2);
+}
+
+#[test]
+fn literal_data_preserves_byte_order_and_utf8() {
+    let mut s = Stream::default();
+    s.record(26, &[23])
+        .blob(23, &[], &[14, 0, 0, 0, 0, 1])
+        .blob(23, &[], &[17, 0])
+        .blob(24, &[], "π🌱".as_bytes());
+    let (p, _) = decode(&s.finish()[..], 0).unwrap();
+    assert_eq!(p.expr(0).b(), 23);
+    assert_eq!(p.big[0].to_u64(), Some((1 << 40) + 14));
+    assert_eq!(p.expr(2).b(), 17);
+    assert_eq!(p.strings[0].as_ref(), "π🌱");
+}
+
+#[test]
+fn literals_require_their_declared_type() {
+    for tag in [23, 24, 26] {
+        let mut s = Stream::symbols(&["missing"]);
+        s.record(tag, &[0]).record(32, &[1, 0, 0]);
+        s.fails(1, Invalid, "missing literal type");
+    }
+}
+
+#[test]
+fn malformed_lengths_are_refused_before_allocating() {
+    let mut s = Stream::symbols(&["decl"]);
+    s.record(32, &[1, 1 << 22]);
+    s.fails(1, Unsupported, "field count");
+    for tag in [23, 24] {
+        let mut s = Stream::default();
+        s.record(tag, &[(128 << 20) + 1]);
+        s.fails(0, Unsupported, "literal too large");
+    }
+}
+
+#[test]
+fn invalid_unicode_is_a_protocol_failure() {
+    let mut s = Stream::default();
+    s.blob(24, &[], &[0xc0, 0x80]);
+    s.fails(0, Internal, "invalid text");
+}
+
+#[test]
+fn local_quotient_initialization_is_never_authorized() {
+    let mut s = Stream::symbols(&["Quot"]);
+    s.record(21, &[0]).record(39, &[1, 0, 0]);
+    s.0.push(0);
+    s.replay(0);
+    s.fails(1, Invalid, "trusted foundation");
+    *s.0.last_mut().unwrap() = 4;
+    s.fails(0, Invalid, "invalid quotient member");
+}
+
+// inductive Token : Type where | one
+// Every record is sent once. No recursor or constructor is trusted just
+// because the reader happened to encounter it before the inductive.
+fn token(order: [u8; 3], rule: u32, flags: [u8; 2]) -> Stream {
+    let mut s = Stream::symbols(&["Token"]);
+    s.blob(1, &[1], b"one")
+        .blob(1, &[1], b"rec")
+        .blob(1, &[0], b"u")
+        .record(4, &[0])
+        .record(3, &[4]) // 1, u
+        .record(21, &[1])
+        .record(22, &[1, 0])
+        .record(21, &[2])
+        .record(17, &[1, 2]) // motive : Token → Sort u
+        .record(20, &[0])
+        .record(22, &[2, 0])
+        .record(16, &[4, 5]) // minor : motive one
+        .record(20, &[2])
+        .record(16, &[7, 4])
+        .record(17, &[1, 8])
+        .record(17, &[6, 9])
+        .record(17, &[3, 10])
+        .record(18, &[6, 4])
+        .record(18, &[3, 12]); // fun motive minor => minor
+    for tag in order {
+        match tag {
+            36 => {
+                s.record(tag, &[1, 0, 0, 1, 1, 0, 0, 1, 2, 0]);
+                s.0.extend(flags);
+            }
+            37 => {
+                s.record(tag, &[2, 0, 1, 1, 0, 0, 0]);
+            }
+            38 => {
+                s.record(tag, &[3, 1, 4, 11, 1, 1, 0, 0, 1, 1]);
+                s.record(0, &[1, 2, 0, rule]);
+            }
+            _ => unreachable!(),
+        }
+    }
+    s
+}
+
+#[test]
+fn inductive_blocks_are_atomic_under_reordering() {
+    for order in [[36, 37, 38], [37, 38, 36], [38, 37, 36]] {
+        let s = token(order, 13, [0, 0]);
+        s.replay(3);
+        s.replay(0);
+        for n in [1, 2] {
+            s.fails(n, Invalid, "inconsistent inductive family");
+        }
+    }
+}
+
+#[test]
+fn recursor_equations_are_checked_after_reordering() {
+    // Replace the rule with the closed constructor Token.one.
+    token([38, 36, 37], 5, [0, 0]).fails(3, Invalid, "invalid iota rule");
+}
+
+#[test]
+fn inductive_flags_are_checked_as_booleans_and_against_the_block() {
+    token([36, 37, 38], 13, [2, 0]).fails(3, Internal, "invalid boolean");
+    for flags in [[1, 0], [0, 1]] {
+        token([36, 37, 38], 13, flags).fails(3, Invalid, "incorrect induction flags");
+    }
+}
