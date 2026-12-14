@@ -12,6 +12,7 @@ use num_traits::{ToPrimitive, Zero};
 use std::borrow::Cow;
 mod bits;
 mod digits;
+mod gc;
 use digits::{View, Wide};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 type Call = (Name, T, T);
@@ -55,13 +56,38 @@ const SYM: u32 = 1 << 30;
 const NUM: u32 = 2 << 30;
 const RAW: u32 = 3 << 30;
 
+// Constructor fields are stored contiguously in argument-stack order.
+// In particular the last field is at offset zero. A span is never an
+// environment pointer or a machine value.
+#[derive(Clone, Copy, Debug, Default)]
+struct Fields {
+    start: u32,
+    len: u32,
+}
+impl Fields {
+    fn slice(self, packed: &[T]) -> &[T] {
+        &packed[self.start as usize..][..self.len as usize]
+    }
+    fn append(packed: &mut Vec<T>, xs: &[T]) -> Self {
+        // Between collections the field pool is bounded by four words
+        // per budgeted cell plus one argument stack.
+        debug_assert!(packed.len() + xs.len() <= u32::MAX as usize);
+        let start = packed.len() as u32;
+        packed.extend_from_slice(xs);
+        Self {
+            start,
+            len: xs.len() as u32,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 enum Cell {
     Thunk(E, T),
     Lam(E, T),
     App(T, T),
+    Apply2(T, T, T),
     Proj(u32, T),
-    Data(Name, T),
+    Data(Name, Fields),
     Family(Name, T),
     Slot(T, T),
     Wide(u64),
@@ -73,6 +99,8 @@ enum Cell {
     Inverted(T, u32),
     Alias(T),
     Moved(T),
+    // Collector forwarding address for a possibly shared environment tail.
+    Evacuated(T, T, T),
     Busy,
     Empty,
 }
@@ -122,12 +150,14 @@ struct Machine<'a> {
     prim: &'a primitive::Primitives,
     limit: u32,
     cells: Vec<Cell>,
+    packed: Vec<T>,
     intern: Map<u64, T>,
     wide: Vec<Option<Wide>>,
     origins: Map<T, E>,
     saved: Vec<Arc<BigUint>>,
     naturals: &'a Naturals,
     big_bytes: usize,
+    expanded: std::cell::Cell<usize>,
     byte_target: usize,
     threshold: usize,
     args: Vec<T>,
@@ -161,18 +191,6 @@ struct Machine<'a> {
     selecting: bool,
 }
 
-fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
-    if *t == 0 || *t & KIND != 0 {
-        return;
-    }
-    let old = *t as usize;
-    if let Cell::Moved(id) = src[old] {
-        *t = id;
-        return;
-    }
-    *t = dest.len() as T;
-    dest.push(std::mem::replace(&mut src[old], Cell::Moved(*t)));
-}
 impl<'a> Machine<'a> {
     fn new(c: &'a Check<'_>) -> Self {
         Self::empty(c.p, &c.prim, c.limit, c.naturals)
@@ -188,12 +206,14 @@ impl<'a> Machine<'a> {
             prim,
             limit,
             cells: vec![Cell::Empty],
+            packed: Vec::new(),
             intern: Map::default(),
             wide: Vec::new(),
             origins: Map::default(),
             saved: Vec::new(),
             naturals,
             big_bytes: 0,
+            expanded: std::cell::Cell::new(0),
             byte_target: 80 << 20,
             threshold: 1 << 20,
             args: Vec::new(),
@@ -220,237 +240,6 @@ impl<'a> Machine<'a> {
         }
     }
 
-    // Environments are persistent linked lists. While a thunk must retain
-    // the slots it reads, it need not retain the values of the other slots.
-    // Union masks when closures share a tail before evacuating that tail.
-    fn mask(&mut self, e: E, depth: u8) -> u32 {
-        if self.p.uses[e as usize] & HIGH == 0 {
-            return (self.p.uses[e as usize] & BVAR_MASK) as u32;
-        }
-        if depth == 0 {
-            return u32::MAX;
-        }
-        if let Some(&m) = self.mask_cache.get(&e) {
-            return m;
-        }
-        let x = self.p.expr(e);
-        let (a, b) = (x.a(), x.b());
-        let bound = |m: u32| if m == u32::MAX { m } else { m >> 1 };
-        let r = match x.tag() {
-            BVAR => {
-                if b < 31 {
-                    1 << b
-                } else {
-                    u32::MAX
-                }
-            }
-            APP => self.mask(a, depth - 1) | self.mask(b, depth - 1),
-            PROJ => self.mask(b, depth - 1),
-            LAM | PI => self.mask(a, depth - 1) | bound(self.mask(b, depth - 1)),
-            LET => {
-                let (ty, arg) = self.p.lets[a as usize];
-                self.mask(ty, depth - 1)
-                    | self.mask(arg, depth - 1)
-                    | bound(self.mask(b, depth - 1))
-            }
-            _ => 0,
-        };
-        self.mask_cache.insert(e, r);
-        r
-    }
-    fn trim(&mut self, control: Control) {
-        const ALL: u32 = u32::MAX;
-        let mut todo = Vec::new();
-        let mut seen = vec![0u32; self.cells.len()];
-        match control {
-            Atom(t) => todo.push((t, ALL)),
-            Code(e, t) => todo.push((t, self.mask(e, 128))),
-        }
-        todo.extend(self.args.iter().map(|&t| (t, ALL)));
-        for f in &self.frames {
-            todo.push((f.update, ALL));
-            if let Need::Observe(_, x, y) = f.need {
-                todo.push((x, ALL));
-                todo.push((y, ALL))
-            }
-            if let Need::Right(_, t) | Need::KRight(t) | Need::Length(t, _) | Need::FieldLeft(t) =
-                f.need
-            {
-                todo.push((t, ALL))
-            }
-        }
-        todo.push((self.update, ALL));
-        for &t in self.closed.values() {
-            todo.push((t, ALL))
-        }
-        for (&(_, x), &v) in &self.captured {
-            todo.extend([(x, ALL), (v, ALL)]);
-        }
-        for (&(_, x, y), &v) in &self.calls {
-            todo.extend([(x, ALL), (y, ALL), (v, ALL)])
-        }
-        while let Some((x, m)) = todo.pop() {
-            if x == 0 || x & KIND != 0 || m == 0 {
-                continue;
-            }
-            let entry = &mut seen[x as usize];
-            if *entry & m == m {
-                continue;
-            }
-            *entry |= m;
-            match self.cells[x as usize] {
-                Cell::Slot(v, p) => {
-                    if m & 1 != 0 {
-                        todo.push((v, ALL))
-                    }
-                    if m != 1 {
-                        todo.push((p, if m == ALL { m } else { m >> 1 }))
-                    }
-                }
-                Cell::Thunk(e, env) => todo.push((env, self.mask(e, 128))),
-                Cell::Lam(e, env) => {
-                    let m = self.mask(e, 128);
-                    todo.push((env, if m == ALL { m } else { m >> 1 }))
-                }
-                Cell::Family(_, env)
-                | Cell::Data(_, env)
-                | Cell::Proj(_, env)
-                | Cell::Alias(env)
-                | Cell::Shifted(env, _)
-                | Cell::Inverted(env, _) => todo.push((env, ALL)),
-                Cell::App(f, a) => {
-                    todo.push((f, ALL));
-                    todo.push((a, ALL))
-                }
-                _ => {}
-            }
-        }
-        for (cell, m) in self.cells.iter_mut().zip(seen) {
-            if let Cell::Slot(v, p) = cell {
-                if m & 1 == 0 {
-                    *v = 0
-                }
-                if m < 2 {
-                    *p = 0
-                }
-            }
-        }
-    }
-    #[cold]
-    fn collect(&mut self, control: &mut Control) -> Option<()> {
-        self.weak.clear();
-        self.lengths.clear();
-        if self.big_bytes > 1 << 20 || self.threshold > 1 << 20 {
-            self.captured.clear();
-        }
-        self.intern.clear();
-        if self.big_bytes >= 32 << 20 || self.threshold >= 1 << 21 || self.gc_count % 8 == 3 {
-            self.trim(*control)
-        }
-        let mut live = Vec::with_capacity(self.threshold / 2);
-        let mut big = Vec::new();
-        let mut bytes = 0;
-        let old = &mut self.cells;
-        live.push(Cell::Empty);
-        match control {
-            Atom(t) | Code(_, t) => forward(old, &mut live, t),
-        }
-        for t in &mut self.args {
-            forward(old, &mut live, t)
-        }
-        for f in &mut self.frames {
-            forward(old, &mut live, &mut f.update);
-            if let Need::Observe(_, ref mut x, ref mut y) = f.need {
-                forward(old, &mut live, x);
-                forward(old, &mut live, y)
-            }
-            if let Need::Right(_, ref mut t)
-            | Need::KRight(ref mut t)
-            | Need::Length(ref mut t, _)
-            | Need::FieldLeft(ref mut t) = f.need
-            {
-                forward(old, &mut live, t)
-            }
-        }
-        forward(old, &mut live, &mut self.update);
-        self.origins.clear();
-        for (&e, t) in &mut self.closed {
-            forward(old, &mut live, t);
-            self.origins.insert(*t, e);
-        }
-        let mut cap = Map::default();
-        for ((e, mut x), mut t) in self.captured.drain() {
-            forward(old, &mut live, &mut x);
-            forward(old, &mut live, &mut t);
-            cap.insert((e, x), t);
-        }
-        self.captured = cap;
-        let mut calls = Map::default();
-        for ((k, mut x, mut y), mut v) in self.calls.drain() {
-            forward(old, &mut live, &mut x);
-            forward(old, &mut live, &mut y);
-            forward(old, &mut live, &mut v);
-            calls.insert((k, x, y), v);
-        }
-        self.calls = calls;
-        let mut i = 1;
-        while i < live.len() {
-            let mut node = live[i];
-            match &mut node {
-                Cell::Slot(x, y) | Cell::App(x, y) => {
-                    forward(old, &mut live, x);
-                    forward(old, &mut live, y)
-                }
-                Cell::Thunk(_, x)
-                | Cell::Lam(_, x)
-                | Cell::Proj(_, x)
-                | Cell::Family(_, x)
-                | Cell::Data(_, x)
-                | Cell::Alias(x) => forward(old, &mut live, x),
-                Cell::Big(k) if *k & ABS != 0 => {}
-                Cell::Shifted(x, _) | Cell::Inverted(x, _) => forward(old, &mut live, x),
-                Cell::Big(k) => {
-                    let x = self.wide[*k as usize].take()?;
-                    if let Some(h) = Self::fingerprint(&x) {
-                        self.intern.insert(h, i as T);
-                    }
-                    bytes += x.bytes();
-                    *k = big.len() as u32;
-                    big.push(Some(x));
-                }
-                Cell::Wide(_) | Cell::Busy | Cell::Saved(_) | Cell::Power(_) | Cell::Ones(_) => {}
-                Cell::Empty | Cell::Moved(_) => return None,
-            }
-            live[i] = node;
-            i += 1
-        }
-        if live.len() > 8_000_000 || bytes > 384 << 20 {
-            if std::env::var_os("LECK_MACHINE_PROFILE").is_some() {
-                let mut freq = Map::default();
-                for c in &live {
-                    let k = match *c {
-                        Cell::Data(n, _) => format!("ctor:{}", self.p.names.display(n)),
-                        Cell::Thunk(e, _) => format!("thunk:{e}"),
-                        Cell::Slot(..) => "slot".to_string(),
-                        Cell::Alias(_) => "alias".to_string(),
-                        _ => "other".to_string(),
-                    };
-                    *freq.entry(k).or_insert(0usize) += 1;
-                }
-                let mut counts: Vec<_> = freq.into_iter().collect();
-                counts.sort_by_key(|x| std::cmp::Reverse(x.1));
-                eprintln!("live {} {:?}", live.len(), &counts[..counts.len().min(20)]);
-            }
-            return None;
-        }
-        self.threshold = (live.len() * 2).max(1 << 20);
-        self.cells = live;
-        self.wide = big;
-        self.big_bytes = bytes;
-        self.byte_target = (bytes * 2).max(bytes + (80 << 20));
-        self.gc_count += 1;
-        Some(())
-    }
     #[inline(always)]
     fn alloc(&mut self, cell: Cell) -> T {
         let id = self.cells.len() as T;
@@ -476,7 +265,9 @@ impl<'a> Machine<'a> {
     }
     fn fingerprint(x: &Wide) -> Option<u64> {
         use std::hash::Hasher;
-        let ws = x.view().as_words();
+        // Interning is optional. Never expand a compressed number
+        // merely to index it in the next generation.
+        let ws = x.dense()?.as_words();
         let len = ws.len();
         if len < 128 {
             return None;
@@ -504,7 +295,7 @@ impl<'a> Machine<'a> {
         if let Some(h) = Self::fingerprint(&x) {
             if let Some(&t) = self.intern.get(&h)
                 && let Some((y, 0)) = self.wide_ref(t)
-                && x.view().as_words() == y.as_words()
+                && x.view(&self.expanded).as_words() == y.as_words()
             {
                 return Some(t);
             }
@@ -561,7 +352,7 @@ impl<'a> Machine<'a> {
         let n = if i & ABS != 0 {
             View::Natural(&self.p.big[(i & !ABS) as usize])
         } else {
-            self.wide[i as usize].as_ref()?.view()
+            self.wide[i as usize].as_ref()?.view(&self.expanded)
         };
         Some((n, shift))
     }
@@ -826,8 +617,84 @@ impl<'a> Machine<'a> {
         }
         t
     }
+    // Recognize (get A record) only by delta/beta reduction of the
+    // actual declaration. Discarding the type argument is valid only
+    // for a body syntactically equal to (fun _ r => proj i r).
+    fn projection_term(&self, expr: E, env: T) -> Option<(u32, T)> {
+        let tm = self.p.expr(expr);
+        if tm.tag() != APP {
+            return None;
+        }
+        let obj = self.p.expr(tm.b());
+        if obj.tag() != BVAR {
+            return None;
+        }
+        let head = self.p.expr(tm.a());
+        if head.tag() != APP {
+            return None;
+        }
+        let h = self.p.expr(head.a());
+        if h.tag() != CONST || *self.p.by_name.get(h.a() as usize)? >= self.limit {
+            return None;
+        }
+        let Kind::Def { rhs, .. } = self.p.get(h.a())?.kind else {
+            return None;
+        };
+        let mut body = self.p.expr(rhs);
+        for _ in 0..2 {
+            if body.tag() != LAM {
+                return None;
+            }
+            body = self.p.expr(body.b());
+        }
+        if body.tag() != PROJ {
+            return None;
+        }
+        let r = self.p.expr(body.b());
+        if r.tag() != BVAR || r.b() != 0 {
+            return None;
+        }
+        Some((
+            self.p.projections[body.a() as usize].1,
+            self.slot(env, obj.b())?,
+        ))
+    }
+    fn field_link(&mut self, (i, r): (u32, T)) -> T {
+        let x = self.deref(r);
+        self.project(x, i)
+            .unwrap_or_else(|| self.alloc(Cell::Proj(i, x)))
+    }
+    // A lazy record map such as f x.i y.i otherwise keeps both whole
+    // input records alive for every unobserved output field. Only
+    // capture the referenced fields. Neither argument is forced here.
+    fn fields_for(&mut self, e: E, env: T) -> Option<T> {
+        let tm = self.p.expr(e);
+        if tm.tag() != APP {
+            return None;
+        }
+        let head = self.p.expr(tm.a());
+        if head.tag() != APP {
+            return None;
+        }
+        let h = self.p.expr(head.a());
+        if h.tag() == BVAR {
+            let a = self.projection_term(head.b(), env)?;
+            let b = self.projection_term(tm.b(), env)?;
+            let f = self.slot(env, h.b())?;
+            let x = self.field_link(a);
+            let y = self.field_link(b);
+            return Some(self.alloc(Cell::Apply2(f, x, y)));
+        }
+        let z = self.projection_term(e, env)?;
+        Some(self.field_link(z))
+    }
     #[inline(always)]
     fn suspend(&mut self, e: E, env: T) -> Option<T> {
+        if self.threshold > 1 << 20
+            && let Some(t) = self.fields_for(e, env)
+        {
+            return Some(t);
+        }
         let term = self.p.expr(e);
         // Avoid retaining chains of proofs. The scalar machine deliberately
         // declines to unfold theorems. Demanding one forces a fallback to
@@ -911,48 +778,49 @@ impl<'a> Machine<'a> {
         if ctor == 0 || *self.p.by_name.get(ctor as usize)? >= self.limit {
             return None;
         }
-        let env = match value {
-            Some(v) => self.alloc(Cell::Slot(v, 0)),
-            None => 0,
-        };
-        Some(self.alloc(Cell::Data(ctor, env)))
+        Some(self.data(ctor, value.as_slice()))
     }
-    fn fields(&self, id: T) -> Option<(Name, T)> {
+    fn data(&mut self, n: Name, reversed: &[T]) -> T {
+        let fields = Fields::append(&mut self.packed, reversed);
+        self.alloc(Cell::Data(n, fields))
+    }
+    fn fields(&self, id: T) -> Option<(Name, Fields)> {
         if id & KIND == SYM {
-            return Some((id & ID, 0));
+            return Some((id & ID, Fields::default()));
         }
-        if id & KIND != 0 {
-            return None;
+        if id & KIND == 0
+            && let Cell::Data(n, span) = self.cells[id as usize]
+        {
+            return Some((n, span));
         }
-        if let Cell::Data(k, env) = self.cells[id as usize] {
-            Some((k, env))
-        } else {
-            None
-        }
+        None
+    }
+    fn element(&self, span: Fields, i: u32) -> Option<T> {
+        span.slice(&self.packed).get(i as usize).copied()
     }
     fn project(&self, id: T, i: u32) -> Option<T> {
         let (k, env) = self.fields(id)?;
         let c = self.p.ctor(k)?;
-        self.slot(env, c.fields.checked_sub(i.checked_add(1)?)?)
+        self.element(env, c.fields.checked_sub(i.checked_add(1)?)?)
     }
     fn iota(&mut self, r: u32, t: T) -> Option<Control> {
         let r = &self.p.recs[r as usize];
-        let (ctor, mut fields) = if let Some(n) = self.small(t) {
+        let (ctor, fields) = if let Some(n) = self.small(t) {
             if n == 0 {
-                (self.prim.zero, 0)
+                (self.prim.zero, Fields::default())
             } else {
                 let a = self.num(n - 1);
-                (self.prim.succ, self.alloc(Cell::Slot(a, 0)))
+                (self.prim.succ, Fields::append(&mut self.packed, &[a]))
             }
         } else if let Some(f) = self.fields(t) {
             f
         } else {
             let n = self.large(t)?;
             if n.is_zero() {
-                (self.prim.zero, 0)
+                (self.prim.zero, Fields::default())
             } else {
                 let a = self.bigint(n - 1u32)?;
-                (self.prim.succ, self.alloc(Cell::Slot(a, 0)))
+                (self.prim.succ, Fields::append(&mut self.packed, &[a]))
             }
         };
         let rule = r.rules.iter().find(|rule| rule.ctor == ctor)?;
@@ -969,13 +837,10 @@ impl<'a> Machine<'a> {
         }
         self.args
             .truncate(self.args.len().checked_sub(r.indices as usize + 1)?);
-        for _ in 0..rule.fields {
-            let Cell::Slot(v, prev) = self.cells[fields as usize] else {
-                return None;
-            };
-            self.args.push(v);
-            fields = prev
+        if fields.len != rule.fields {
+            return None;
         }
+        self.args.extend_from_slice(fields.slice(&self.packed));
         Some(Code(e, env))
     }
 
@@ -1000,7 +865,10 @@ impl<'a> Machine<'a> {
             && n == m
             && matches!(self.p.get(n).map(|d| d.kind), Some(Kind::Quot(1)))
         {
-            return self.same_atom(a, b);
+            return match (self.element(a, 0), self.element(b, 0)) {
+                (Some(x), Some(y)) => self.same_atom(x, y),
+                _ => false,
+            };
         }
         if let (Some(a), Some(b)) = (self.operand(x), self.operand(y)) {
             return a == b;
@@ -1074,7 +942,7 @@ impl<'a> Machine<'a> {
             t = self.p.expr(t.b());
         }
         let i = data?;
-        Some((self.slot(a, i)?, self.slot(b, i)?))
+        Some((self.element(a, i)?, self.element(b, i)?))
     }
     fn string(&mut self, id: u32) -> Option<T> {
         let sym = |s: &str| {
@@ -1254,7 +1122,9 @@ impl<'a> Machine<'a> {
             {
                 return None;
             }
-            if self.cells.len() > self.threshold || self.big_bytes > self.byte_target {
+            if self.cells.len() * 4 + self.packed.len() > self.threshold * 4
+                || self.big_bytes + self.expanded.get() > self.byte_target
+            {
                 self.collect(&mut next)?;
             }
             let mut value = match next {
@@ -1473,12 +1343,10 @@ impl<'a> Machine<'a> {
                                 if c.fields == 0 && c.params == 0 {
                                     t
                                 } else {
-                                    let mut env = 0;
-                                    for _ in 0..c.fields {
-                                        let v = self.args.pop()?;
-                                        env = self.alloc(Cell::Slot(v, env));
-                                    }
-                                    self.alloc(Cell::Data(n, env))
+                                    let fields =
+                                        Fields::append(&mut self.packed, &self.args[self.base..]);
+                                    self.args.truncate(self.base);
+                                    self.alloc(Cell::Data(n, fields))
                                 }
                             }
                             _ if SYMBOLIC => return None,
@@ -1511,7 +1379,7 @@ impl<'a> Machine<'a> {
                             Kind::Quot(1) if arity == 3 => {
                                 let arg = self.args[self.base];
                                 self.args.truncate(self.base);
-                                self.alloc(Cell::Data(n, arg))
+                                self.data(n, &[arg])
                             }
                             Kind::Quot(k @ (2 | 3)) => {
                                 let i = if k == 2 { 5 } else { 4 };
@@ -1536,6 +1404,19 @@ impl<'a> Machine<'a> {
                 }
                 Atom(t) if t & KIND == NUM => t,
                 Atom(t) => match self.cells[t as usize] {
+                    Cell::Apply2(f, x, y) => {
+                        if self.args.len() == self.base {
+                            if self.update != 0 {
+                                self.need(Need::Memo)
+                            }
+                            self.cells[t as usize] = Cell::Busy;
+                            self.update = t;
+                        }
+                        self.args.push(y);
+                        self.args.push(x);
+                        next = Atom(f);
+                        continue;
+                    }
                     Cell::App(f, a) => {
                         self.args.push(a);
                         next = Atom(f);
@@ -1687,7 +1568,7 @@ impl<'a> Machine<'a> {
                                     if n == 0 { value } else { first },
                                     n.checked_add(1)?,
                                 ));
-                                next = Atom(self.slot(x, 0)?);
+                                next = Atom(self.element(x, 0)?);
                                 continue 'run;
                             }
                         } else if h != self.prim.list_nil {
@@ -1704,7 +1585,7 @@ impl<'a> Machine<'a> {
                             return None;
                         }
                         self.need(Need::GetVal { optional: false });
-                        next = Atom(self.slot(x, 1)?);
+                        next = Atom(self.element(x, 1)?);
                         continue 'run;
                     }
                     Need::GetVal { optional } => {
@@ -1727,7 +1608,7 @@ impl<'a> Machine<'a> {
                         } else if h != self.prim.list_cons {
                             return None;
                         } else if remaining == 0 {
-                            let item = self.slot(x, 1)?;
+                            let item = self.element(x, 1)?;
                             if optional {
                                 value = self.option(Some(item))?
                             } else {
@@ -1739,7 +1620,7 @@ impl<'a> Machine<'a> {
                                 remaining: remaining - 1,
                                 optional,
                             });
-                            next = Atom(self.slot(x, 0)?);
+                            next = Atom(self.element(x, 0)?);
                             continue 'run;
                         }
                     }
@@ -1756,7 +1637,7 @@ impl<'a> Machine<'a> {
                         } else if h == self.prim.list_cons {
                             self.args.push(value);
                             self.need(Need::Last);
-                            next = Atom(self.slot(x, 0)?);
+                            next = Atom(self.element(x, 0)?);
                             continue 'run;
                         } else {
                             return None;
@@ -1780,7 +1661,7 @@ impl<'a> Machine<'a> {
                             return None;
                         }
                         next = Atom(self.args.pop()?);
-                        self.args.push(x);
+                        self.args.push(self.element(x, 0)?);
                         continue 'run;
                     }
                 }
@@ -2014,9 +1895,7 @@ mod tests {
         for op in [1, 2] {
             for tag in [4, 5] {
                 let mut m = Machine::new(&c);
-                let decision = m.alloc(Cell::Slot(SYM | tag, 0));
-                let fields = m.alloc(Cell::Slot(NUM | 8, decision));
-                let h = m.alloc(Cell::Data(3, fields));
+                let h = m.data(3, &[NUM | 8, SYM | tag]);
                 let good = if op == 1 { NUM | 7 } else { RAW | 1 };
                 let (yes, no) = if tag == 4 { (good, 0) } else { (0, good) };
                 m.args.extend([no, yes, h, 0, 0]);
@@ -2047,16 +1926,12 @@ mod tests {
             (2, 4, None),
         ] {
             let mut m = Machine::new(&c);
-            let mut xs = m.alloc(Cell::Data(3, 0));
+            let mut xs = m.data(3, &[]);
             for n in [9, 8, 7] {
-                let item = m.alloc(Cell::Slot(NUM | n, 0));
-                let fields = m.alloc(Cell::Slot(xs, item));
-                xs = m.alloc(Cell::Data(4, fields));
+                xs = m.data(4, &[xs, NUM | n]);
             }
             if op == 2 {
-                let val = m.alloc(Cell::Slot(NUM | index, 0));
-                let fields = m.alloc(Cell::Slot(0, val));
-                let fin = m.alloc(Cell::Data(if index == 4 { 6 } else { 5 }, fields));
+                let fin = m.data(if index == 4 { 6 } else { 5 }, &[0, NUM | index]);
                 m.args.push(fin);
             }
             m.args.extend([xs, 0]);
@@ -2095,11 +1970,9 @@ mod tests {
         // None at the outer level means the machine itself declined.
         let run = |op, index, len, closed| -> Option<Option<u64>> {
             let mut m = Machine::new(&c);
-            let mut list = if closed { m.alloc(Cell::Data(3, 0)) } else { 0 };
+            let mut list = if closed { m.data(3, &[]) } else { 0 };
             for i in (0..len).rev() {
-                let head = m.alloc(Cell::Slot(NUM | (10 + i), 0));
-                let pair = m.alloc(Cell::Slot(list, head));
-                list = m.alloc(Cell::Data(4, pair));
+                list = m.data(4, &[list, NUM | (10 + i)]);
             }
             if op == 1 {
                 m.args.push(NUM | index);
@@ -2153,6 +2026,139 @@ mod tests {
         let n = machine.num(1 << 32);
         assert_eq!(machine.op(Op::Shl, NUM, n), Some(NUM));
         assert_eq!(machine.op(Op::Pow, NUM, n), None);
+    }
+
+    #[test]
+    fn copying_unions_disjoint_slot_demands_in_either_order() {
+        let mut p = Program::default();
+        p.exprs
+            .extend([Expr::new(BVAR, 0, 0), Expr::new(BVAR, 0, 2)]);
+        p.uses.extend([1, 4]);
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        for first in [0, 1] {
+            let mut m = Machine::new(&c);
+            let last = m.alloc(Cell::Wide(73));
+            let last = m.alloc(Cell::Slot(last, 0));
+            let dead = m.alloc(Cell::Wide(123));
+            let middle = m.alloc(Cell::Slot(dead, last));
+            let env = m.alloc(Cell::Slot(NUM | 42, middle));
+            let thunk = m.alloc(Cell::Thunk(1 - first, env));
+            m.args.push(thunk);
+            let mut root = Code(first, env);
+            for _ in 0..3 {
+                m.collect(&mut root).unwrap();
+                let Code(_, top) = root else {
+                    panic!("missing environment")
+                };
+                let Cell::Thunk(_, shared) = m.cells[m.args[0] as usize] else {
+                    panic!("missing closure")
+                };
+                assert_eq!(top, shared);
+                assert_eq!(m.slot(top, 0), Some(NUM | 42));
+                assert_eq!(m.slot(top, 1), Some(0));
+                assert_eq!(m.small(m.slot(top, 2).unwrap()), Some(73));
+                assert!(!m.cells.iter().any(|v| matches!(v, Cell::Wide(123))));
+            }
+        }
+    }
+
+    #[test]
+    fn packed_fields_and_pending_projections_move_together() {
+        let mut p = two_symbols();
+        p.decls[1].kind = Kind::Ctor(0);
+        p.ctors.push(Ctor {
+            induct: 1,
+            idx: 0,
+            params: 0,
+            fields: 4,
+        });
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        for shrink in [false, true] {
+            let mut m = Machine::new(&c);
+            m.data(2, &[NUM | 99; 4]);
+            let v = m.alloc(Cell::Wide(77));
+            let r = m.data(2, &[NUM | 8, v, NUM | 2, NUM | 1]);
+            let a = m.alloc(Cell::Alias(r));
+            let mut root = Atom(m.alloc(Cell::Proj(2, a)));
+            m.threshold = if shrink { 1 << 21 } else { 1 << 20 };
+            m.collect(&mut root).unwrap();
+            assert_eq!(m.packed.len(), if shrink { 0 } else { 4 });
+            let Atom(t) = root else { unreachable!() };
+            assert!(m.run(t, &mut Args::new(), false) == Some(Scalar::Number(77)));
+        }
+    }
+
+    #[test]
+    fn deferred_field_map_matches_ordinary_reduction() {
+        // (fun A r => r.1) at two records, under a noncommutative operation.
+        for (binder, limit, specializes) in [(0, 3, true), (1, 3, false), (0, 0, false)] {
+            let mut p = two_symbols();
+            p.decls[0].kind = Kind::Def { rhs: 6, height: 1 };
+            p.decls[1].kind = Kind::Ctor(0);
+            p.ctors.push(Ctor {
+                induct: 0,
+                idx: 0,
+                params: 0,
+                fields: 2,
+            });
+            p.by_name.push(2);
+            p.decls.push(Decl {
+                name: 3,
+                params: 0,
+                ty: 0,
+                kind: Kind::Axiom,
+                group: 0,
+            });
+            p.projections.push((2, 0));
+            p.exprs.extend([
+                Expr::new(SORT, 0, 0),
+                Expr::new(BVAR, 0, 0),
+                Expr::new(BVAR, 0, 1),
+                Expr::new(BVAR, 0, 2),
+                Expr::new(PROJ, 0, 1 + binder),
+                Expr::new(LAM, 0, 4),
+                Expr::new(LAM, 0, 5),
+                Expr::new(CONST, 1, 0),
+                Expr::new(APP, 7, 0),
+                Expr::new(APP, 8, 2),
+                Expr::new(APP, 8, 1),
+                Expr::new(APP, 3, 9),
+                Expr::new(APP, 11, 10),
+            ]);
+            let b = 1 << binder;
+            p.uses.extend([0, 1, 2, 4, b, b >> 1, 0, 0, 0, 2, 1, 6, 7]);
+            let naturals = Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = limit;
+            c.prim.ops.insert(3, Op::Sub);
+            for optimize in [false, true] {
+                let mut m = Machine::new(&c);
+                let a = m.data(2, &[NUM | 40, NUM | 8]);
+                let b = m.data(2, &[NUM | 30, NUM | 3]);
+                let f = m.alloc(Cell::Slot(SYM | 3, 0));
+                let f = m.alloc(Cell::Slot(a, f));
+                let env = m.alloc(Cell::Slot(b, f));
+                if optimize {
+                    m.threshold = 1 << 21;
+                }
+                let t = m.suspend(12, env).unwrap();
+                assert_eq!(
+                    matches!(m.cells[t as usize], Cell::Apply2(..)),
+                    optimize && specializes
+                );
+                let mut root = Atom(t);
+                m.collect(&mut root).unwrap();
+                let Atom(t) = root else { unreachable!() };
+                let got = m.run(t, &mut Args::new(), false);
+                if specializes {
+                    assert!(got == Some(Scalar::Number(5)));
+                } else {
+                    assert!(got.is_none());
+                }
+            }
+        }
     }
 
     #[test]

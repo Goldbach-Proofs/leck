@@ -9,6 +9,7 @@ const W: u32 = Word::BITS;
 pub(super) enum Wide {
     Natural(BigUint),
     Digits(Vec<Word>),
+    Runs(Box<Runs>),
 }
 
 #[derive(Copy, Clone)]
@@ -16,16 +17,95 @@ pub(super) enum View<'a> {
     Natural(&'a BigUint),
     Digits(&'a [Word]),
 }
+// A run begins where a limb changes. Up to the first run all limbs
+// are zero. Length is explicit so leading zero *runs at the low end*
+// and repeated high words survive exactly. Only live values are packed.
+pub(super) struct Runs {
+    len: usize,
+    data: Box<[(u32, Word)]>,
+    scratch: std::cell::OnceCell<Vec<Word>>,
+}
 impl Wide {
-    pub fn view(&self) -> View<'_> {
+    pub(super) fn dense(&self) -> Option<View<'_>> {
+        match self {
+            Self::Natural(n) => Some(View::Natural(n)),
+            Self::Digits(n) => Some(View::Digits(n)),
+            Self::Runs(_) => None,
+        }
+    }
+    pub(super) fn pack(self, high: bool) -> Self {
+        if let Self::Runs(mut r) = self {
+            r.scratch.take();
+            return Self::Runs(r);
+        }
+        if !high {
+            return self;
+        }
+        let Some(view) = self.dense() else {
+            return self;
+        };
+        let w = view.as_words();
+        if w.len() < 4096 || w.len() > u32::MAX as usize {
+            return self;
+        }
+        // Even with alignment a run costs at most two words. Decline
+        // dense data early and require at least a threefold saving.
+        // Avoid scanning a multi-megabyte random number on every
+        // collection. Sampling can only decline compression. Every
+        // accepted representation is built from all of the words.
+        let stride = w.len() / 64;
+        let mut changes = 0;
+        for i in 0..64 {
+            let pos = i * stride;
+            if w[pos] != w[pos + 1] {
+                changes += 1;
+                if changes >= 15 {
+                    return self;
+                }
+            }
+        }
+        let limit = w.len() / 6;
+        let mut runs = Vec::new();
+        let mut last = 0;
+        for (i, x) in w.iter().copied().enumerate() {
+            if x != last {
+                if runs.len() == limit {
+                    return self;
+                }
+                runs.push((i as u32, x));
+                last = x;
+            }
+        }
+        Self::Runs(Box::new(Runs {
+            len: w.len(),
+            data: runs.into_boxed_slice(),
+            scratch: std::cell::OnceCell::new(),
+        }))
+    }
+
+    // Arithmetic still sees the original little-endian words. Account
+    // for a dense copy at most once and free it at the next collection.
+    pub fn view(&self, bytes: &std::cell::Cell<usize>) -> View<'_> {
         match self {
             Self::Natural(n) => View::Natural(n),
             Self::Digits(n) => View::Digits(n),
+            Self::Runs(r) => View::Digits(r.scratch.get_or_init(|| {
+                let mut out = Vec::with_capacity(r.len);
+                let mut word = 0;
+                for &(idx, x) in r.data.iter() {
+                    out.resize(idx as usize, word);
+                    word = x;
+                }
+                out.resize(r.len, word);
+                bytes.set(bytes.get() + out.capacity() * size_of::<Word>());
+                out
+            })),
         }
     }
     pub fn bytes(&self) -> usize {
         match self {
             Self::Natural(n) => n.bit_len().div_ceil(8),
+            Self::Runs(r) => size_of::<Runs>() + std::mem::size_of_val(&*r.data),
             Self::Digits(words) => words.capacity() * std::mem::size_of::<Word>(),
         }
     }
@@ -268,6 +348,35 @@ impl Machine<'_> {
 #[cfg(test)]
 mod test {
     use super::*;
+    #[test]
+    fn sparse_words_survive_eviction_and_repeated_expansion() {
+        for len in [4096, 4097, 16385] {
+            let mut words = vec![0 as Word; len];
+            words[39..260].fill(Word::MAX);
+            words[260..512].fill(1);
+            words[len - 2..].fill(0x35);
+            let value = BigUint::from_words(&words);
+            for mut x in [Wide::Digits(words.clone()), Wide::Natural(value.clone())] {
+                x = x.pack(false);
+                assert!(x.dense().is_some());
+                for _ in 0..3 {
+                    x = x.pack(true);
+                    assert!(x.dense().is_none());
+                    assert!(x.bytes() < 512);
+                    let bytes = std::cell::Cell::new(0);
+                    assert_eq!(x.view(&bytes).as_words(), words);
+                    let n = bytes.get();
+                    assert!(n >= words.len() * size_of::<Word>());
+                    assert_eq!(x.view(&bytes).number().as_ref(), &value);
+                    assert_eq!(x.view(&bytes).shift_right(75), &value >> 75usize);
+                    assert_eq!(bytes.get(), n);
+                }
+            }
+        }
+        let alternating = Wide::Digits((1..8193).map(|i| i as Word).collect());
+        assert!(alternating.pack(true).dense().is_some());
+    }
+
     #[test]
     fn shifted_words_and_masks_preserve_only_requested_bits() {
         let p = Program::default();
