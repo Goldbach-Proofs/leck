@@ -24,7 +24,16 @@ struct Child {
     indices: Args,
 }
 
+#[derive(Default)]
+struct NestedSyntax {
+    // Sources of parameters substituted into copied constructors. For
+    // example Sigma.mk gets (fun n => Vec Tree n) in place of its family.
+    params: Map<V, (E, Env)>,
+    seen: Map<(E, Env), V>,
+}
+
 struct Block {
+    syntax: NestedSyntax,
     first: u32,
     count: usize,
     params: Args,
@@ -235,29 +244,42 @@ impl Check<'_> {
         env: Env,
         prefix: V,
         marker: V,
-        seen: &mut Map<(E, Env), V>,
+        syntax: &mut NestedSyntax,
     ) -> R<V> {
-        if let Some(&v) = seen.get(&(e, env)) {
+        if let Some(&v) = syntax.seen.get(&(e, env)) {
             return Ok(v);
         }
         self.start()?;
         let term = self.eval(e, env)?;
         let expr = self.p.expr(e);
         let (a, b) = (expr.a(), expr.b());
-        let result = if self.same_syntax(term, prefix)? {
+        let result = if expr.tag() == BVAR
+            && let Some(&(raw, scope)) = syntax.params.get(&term)
+        {
+            self.mark_nested(raw, scope, prefix, marker, syntax)?
+        } else if self.same_syntax(term, prefix)? {
+            let mut cur = expr;
+            while cur.tag() == APP {
+                let arg = cur.b();
+                if self.p.expr(arg).tag() != BVAR {
+                    let v = self.eval(arg, env)?;
+                    syntax.params.entry(v).or_insert((arg, env));
+                }
+                cur = self.p.expr(cur.a());
+            }
             marker
         } else {
             match expr.tag() {
                 APP => {
-                    let f = self.mark_nested(a, env, prefix, marker, seen)?;
-                    let x = self.mark_nested(b, env, prefix, marker, seen)?;
+                    let f = self.mark_nested(a, env, prefix, marker, syntax)?;
+                    let x = self.mark_nested(b, env, prefix, marker, syntax)?;
                     self.app(f, x)
                 }
                 PI | LAM => {
-                    let d = self.mark_nested(a, env, prefix, marker, seen)?;
+                    let d = self.mark_nested(a, env, prefix, marker, syntax)?;
                     let x = self.local(d);
                     let next = self.push(env, x);
-                    let body = self.mark_nested(b, next, prefix, marker, seen)?;
+                    let body = self.mark_nested(b, next, prefix, marker, syntax)?;
                     if expr.tag() == PI {
                         self.abstract_pi(x, body)
                     } else {
@@ -268,23 +290,23 @@ impl Check<'_> {
                     // Mark *before* zeta. Even a let-bound alias of the
                     // inductive must remain a variable during this walk.
                     let (ty, rhs) = self.p.lets[a as usize];
-                    let d = self.mark_nested(ty, env, prefix, marker, seen)?;
-                    let value = self.mark_nested(rhs, env, prefix, marker, seen)?;
+                    let d = self.mark_nested(ty, env, prefix, marker, syntax)?;
+                    let value = self.mark_nested(rhs, env, prefix, marker, syntax)?;
                     let x = self.local(d);
                     let next = self.push(env, x);
-                    let body = self.mark_nested(b, next, prefix, marker, seen)?;
+                    let body = self.mark_nested(b, next, prefix, marker, syntax)?;
                     self.replace(body, x, value)?
                 }
                 PROJ => {
                     let (n, i) = self.p.projections[a as usize];
-                    let v = self.mark_nested(b, env, prefix, marker, seen)?;
+                    let v = self.mark_nested(b, env, prefix, marker, syntax)?;
                     self.v(Proj(n, i, v))
                 }
                 _ => term,
             }
         };
         self.depth -= 1;
-        seen.insert((e, env), result);
+        syntax.seen.insert((e, env), result);
         Ok(result)
     }
 
@@ -337,8 +359,8 @@ impl Check<'_> {
             let prefix = self.apps(head, params);
             let ty = self.known_type(prefix)?;
             let marker = self.local(ty);
-            let marked =
-                self.mark_nested(source.0, source.1, prefix, marker, &mut Map::default())?;
+            b.syntax.seen.clear();
+            let marked = self.mark_nested(source.0, source.1, prefix, marker, &mut b.syntax)?;
             let (_, reduced) = self.telescope(marked)?;
             require!(
                 self.head(reduced) == marker,
@@ -621,6 +643,7 @@ impl Check<'_> {
             .count();
         let us = self.h.levels.fresh(self.p, ds[0].params);
         let mut b = Block {
+            syntax: NestedSyntax::default(),
             first: g.first,
             count,
             params: Args::new(),

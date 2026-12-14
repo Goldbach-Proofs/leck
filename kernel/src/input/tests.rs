@@ -270,3 +270,12 @@ fn reduce_eliminators_before_skipping_proof_arguments() {
     p.decls[p.by_name[n as usize] as usize].kind = Kind::Axiom;
     p.check(1).unwrap();
 }
+#[test]
+fn a_copied_constructor_can_use_a_dependent_family() {
+    // After substituting PairF's parameter F, the index p is local but
+    // the nested prefix Fiber Node is closed. This is legal in Lean 4.36.
+    let p = example(include_bytes!("fixtures/nested-index.ndjson"));
+    for j in [1, 4] {
+        p.check(j).unwrap();
+    }
+}

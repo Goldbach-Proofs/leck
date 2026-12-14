@@ -18,4 +18,16 @@ def wrap (X : Type) := Layer X
 inductive Tree : Type where | mk : Layer Tree → Tree
 ```
 
+A dependent pair can contain a nested, indexed family. This smaller variant of the `Sig` shape in [nano-lean's mutation suite](https://github.com/sdiehl/nano-lean/blob/cd5f470d6be6cd921842e9d119eaa60cf89604ae/tests/fixtures/mutate/NestedShapes.lean) reproduces the substitution case without arrays, arithmetic or recursion on naturals. Export `nested-index.ndjson` with `leanexport Dep -- Node`.
+
+```lean
+set_option autoImplicit false
+set_option genSizeOf false
+set_option genSizeOfSpec false
+set_option genInjectivity false
+inductive Fiber (A : Type) : Prop → Type where | mk (x : A) : Fiber A True
+inductive PairF (F : Prop → Type) : Type where | mk (p : Prop) (v : F p)
+inductive Node : Type where | leaf | mk (children : PairF (fun p => Fiber Node p))
+```
+
 The two LeanBugs cases were exported from in-memory declarations with Lean 4.36.0, limited to the relevant predicate and its dependencies, with example names changed. LeanBugs copyright 2026 the leanbugs contributors, [Apache-2.0](https://github.com/sflean/leanbugs/blob/a92a71e9f924a882097054d4437f6de8fe2f3331/LICENSE).
