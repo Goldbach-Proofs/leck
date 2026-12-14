@@ -40,6 +40,7 @@ pub(crate) struct Node {
 }
 
 pub(crate) struct Plan {
+    pub kernel:crate::Kernel,
     pub targets: Vec<String>,
     pub nodes: Vec<Node>,
     pub sysroot: PathBuf,
@@ -72,27 +73,18 @@ fn lake(dir: &Path, args: &[String]) -> Result<Vec<u8>> {
 }
 
 impl Plan {
-    pub fn resolve(req: &VerifyRequest) -> Result<Self> {
-        Self::resolve_with_sysroot(req, None)
-    }
-
-    pub(crate) fn resolve_with_sysroot(
-        req: &VerifyRequest,
-        selected: Option<&Path>,
-    ) -> Result<Self> {
-        Self::resolve_in(req, selected, None)
-    }
-
     pub(crate) fn resolve_in(
         req: &VerifyRequest,
         selected: Option<&Path>,
         staging: Option<&Path>,
+        kernel:crate::Kernel,
     ) -> Result<Self> {
         ensure!(
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
         );
         let (worker, capabilities) = process::worker_path(req.worker.as_deref())?;
+        kernel.require(capabilities.independent_kernel)?;
         let mut build_ms = 0;
         let (mut ws, baseline, bindings, strict) = match &req.inputs {
             Inputs::LakeProject {
@@ -205,7 +197,7 @@ impl Plan {
             Some(directory) => tempfile::tempdir_in(directory)?,
             None => tempfile::tempdir()?,
         };
-        let nodes = make_nodes(scanned, &baseline, &declared, &snapshots)?;
+        let nodes = make_nodes(scanned, (kernel,&baseline), &declared, &snapshots)?;
         ensure!(
             ws.targets
                 .iter()
@@ -213,6 +205,7 @@ impl Plan {
             "inspection omitted a target"
         );
         Ok(Self {
+            kernel,
             targets: ws.targets,
             nodes,
             sysroot: ws.sysroot,
@@ -230,7 +223,7 @@ impl Plan {
 
 fn make_nodes(
     graph: Vec<Scanned>,
-    base: &Baseline,
+    authority: (crate::Kernel,&Baseline),
     declared: &BTreeMap<&str, &Binding>,
     scratch: &TempDir,
 ) -> Result<Vec<Node>> {
@@ -265,7 +258,7 @@ fn make_nodes(
             parts,
             &hashes,
             src.imports,
-            base,
+            authority,
             &nodes,
             &indices,
         )?;
@@ -298,7 +291,7 @@ pub(crate) fn compose_node(
     parts: Vec<PathBuf>,
     hashes: &[String],
     imports: Vec<Import>,
-    base: &Baseline,
+    authority: (crate::Kernel,&Baseline),
     nodes: &[Node],
     indices: &BTreeMap<String, usize>,
 ) -> Result<Node> {
@@ -322,8 +315,9 @@ pub(crate) fn compose_node(
             edges.push((imp, None));
         }
     }
+    let (kernel,base)=authority;
     let key = hash(&serde_json::to_vec(&(
-        "leck.kernel.v1",
+        kernel.schema(),
         LEAN_COMMIT,
         std::env::consts::ARCH,
         &base.modules,

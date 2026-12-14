@@ -821,7 +821,7 @@ impl Check<'_>{
     }
     let r=match value {
         Some(Scalar::Number(n))=>self.v(Small(n)),
-        Some(Scalar::Big(n))=>self.from_big(n)?,
+        Some(Scalar::Big(n))=>self.intern_big(n)?,
         Some(Scalar::Bool(b))=>self.boolean(b)?,
         None=>return Ok(None)
     };

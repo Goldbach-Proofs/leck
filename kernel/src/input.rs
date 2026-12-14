@@ -6,6 +6,7 @@ use serde_json::Value as Json;
 use std::io::{BufRead,BufReader,Read};
 use std::path::Path;
 mod json;
+#[cfg(feature="worker")]pub(crate) mod wire;
 #[cfg(test)]mod tests;
 
 fn field<'a>(x:&'a Json,key:&str)->R<&'a Json> {

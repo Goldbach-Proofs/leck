@@ -76,13 +76,11 @@ impl Check<'_> {
  }
  pub(super) fn check(&mut self,v:V,t:V)->R<()> {
     if !matches!(self.h.memo[v as usize].ty,1..ABS) {
-        if matches!(self.node(v),Lam(..)|Let(..)) {
-            if let Some(&prev)=self.h.checked_binders.get(&v) {
+        if matches!(self.node(v),Lam(..)|Let(..)) && let Some(&prev)=self.h.checked_binders.get(&v) {
                 if self.eq(prev,t)?{return Ok(())}
                 if self.trace {eprintln!("RECHECK {v} {} prev {} {prev} vs {} {t}",self.describe(v,4),self.describe(prev,4),self.describe(t,4))}
                 // The previous expected type may be expensive to convert.
                 // A failed memo lookup never stands in for checking a binder.
-            }
         }
         match self.node(v){
             Lam(d,s)=>{

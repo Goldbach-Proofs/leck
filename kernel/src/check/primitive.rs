@@ -47,7 +47,7 @@ impl Check<'_>{
         "invalid Nat shape");
     Ok(())
  }
- pub(super) fn from_big(&mut self,n:BigUint)->R<V>{
+ pub(super) fn intern_big(&mut self,n:BigUint)->R<V>{
     if (n.bit_len() as u64)>8*1024*1024*1024{return Err(Error::unsupported("numeral size"))}
     if let Some(k)=n.to_u64(){return Ok(self.v(Small(k)))}
     let idx=self.h.big.len()as u32;
@@ -102,7 +102,7 @@ impl Check<'_>{
         Beq=>return self.boolean(x==y),
         Ble=>return self.boolean(x<=y),
     };
-    self.from_big(n)
+    self.intern_big(n)
  }
  fn binary(&mut self,op:Op,a:V,b:V)->R<V>{
     let (Small(x),Small(y))=(self.node(a),self.node(b))else{return self.big_op(op,a,b)};
@@ -130,7 +130,7 @@ impl Check<'_>{
             let b=self.slice(v)[0];
             let Some(y)=self.number(b)?else{return Ok(None)};
             if let Small(k)=self.node(y) && k!=u64::MAX{return Ok(Some(self.v(Small(k+1))))}
-            Ok(Some(self.from_big(self.as_big(y)+1u32)?))
+            Ok(Some(self.intern_big(self.as_big(y)+1u32)?))
         }
         (Const(n,0),2)=>{
             let a=self.slice(v)[0];let b=self.slice(v)[1];
@@ -151,7 +151,7 @@ impl Check<'_>{
     let pred=match self.node(v){
         Small(0)=>return Ok(self.v(Const(self.prim.zero,0))),
         Small(k)=>self.v(Small(k-1)),
-        Big(i)=>self.from_big(&self.h.big[i as usize]-1u32)?,
+        Big(i)=>self.intern_big(&self.h.big[i as usize]-1u32)?,
         Str(i)=>{
             let ch=self.builtin("Char",0)?;
             let of_nat=self.builtin("Char.ofNat",0)?;

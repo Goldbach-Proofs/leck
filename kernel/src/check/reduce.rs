@@ -130,8 +130,7 @@ impl Check<'_> {
     }
     let mut major=self.whnf(item)?;
     major=self.expand_literal(major)?;
-    if r.k || !matches!(self.node(self.head(major)),Const(n,_) if self.p.ctor(n).is_some()) {
-        if r.rules.len()==1{
+    if r.rules.len()==1 && (r.k || !matches!(self.node(self.head(major)),Const(n,_) if self.p.ctor(n).is_some())) {
             let name=r.rules[0].ctor;
             let info=self.p.ctor(name).ok_or_else(||Error::invalid("recursor for nonconstructor"))?;
             let ind=info.induct;
@@ -155,7 +154,6 @@ impl Check<'_> {
                     }
                 }
             }
-        }
     }
     let Const(k,_)=self.node(self.head(major)) else{return Ok(t)};
     let Some(rule)=r.rules.iter().find(|rule|rule.ctor==k) else{return Ok(t)};

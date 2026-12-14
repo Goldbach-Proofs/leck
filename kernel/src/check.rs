@@ -112,14 +112,27 @@ struct Check<'a> {
     trace:bool,
 }
 
+/// Elapsed nanoseconds from the beginning of the replay request. A span
+/// counts only the declarations actually checked by this worker.
+#[derive(Clone,Copy,Debug)]
+pub struct WorkerSpan{
+    pub start_ns:u64,
+    pub stop_ns:u64,
+    pub count:usize,
+}
+
 impl Program {
  pub fn check(&self,jobs:usize)->R<()>{
+    self.check_from(jobs,0,std::time::Instant::now()).map(|_|())
+ }
+ pub(crate) fn check_from(&self,jobs:usize,first:usize,origin:std::time::Instant)->R<Vec<WorkerSpan>>{
     use std::thread;
-    crate::prelude::validate(self,0)?;
-    let next=AtomicUsize::new(0);
     let count=self.groups.len();
-    let chunk=if count<4096{1}else{6};
-    let workers=jobs.clamp(1,256).min((count/32).max(1));
+    if first==count{return Ok(Vec::new())}
+    crate::prelude::validate(self,self.groups[first].first)?;
+    let next=AtomicUsize::new(first);
+    let chunk=if count-first<4096{1}else{6};
+    let workers=jobs.clamp(1,256).min(count-first);
     let naturals=compute::Naturals::default();
     thread::scope(|scope| {
         let mut joins=Vec::new();
@@ -131,7 +144,8 @@ impl Program {
             let prim=prim.clone();
             let naturals=&naturals;
             let t=thread::Builder::new().name(format!("kernel-{worker}")).stack_size(192*1024*1024)
-              .spawn_scoped(scope,move ||->R<()>{
+              .spawn_scoped(scope,move ||->R<WorkerSpan>{
+                 let mut span=WorkerSpan{start_ns:0,stop_ns:0,count:0};
                  let mut stats_values=([0usize;7],0u64);
                  let stats=std::env::var_os("LECK_KERNEL_STATS").is_some();
                  let mut total=0u64;
@@ -140,8 +154,10 @@ impl Program {
                      let lo=next.fetch_add(chunk,Ordering::Relaxed);
                      if lo>=count {break}
                      for i in lo..(lo+chunk).min(count){
-                         if next.load(Ordering::Relaxed)>count+16384 {return Ok(())}
+                         if next.load(Ordering::Relaxed)>count+16384 {return Ok(span)}
                          let group=self.groups[i];
+                         if span.count==0{span.start_ns=origin.elapsed().as_nanos()as u64;}
+                         span.count+=(group.end-group.first)as usize;
                          let decl=self.decls[group.first as usize];
                          if trace{eprintln!("#{i} {}",self.names.display(decl.name))}
                          check.trace=debug.as_ref().is_some_and(|s|self.names.display(decl.name).contains(s));
@@ -165,16 +181,22 @@ impl Program {
                      }
                  }
                  if stats {eprintln!("TOTAL {worker} {total} {stats_values:?}")}
-                 Ok(())
+                 span.stop_ns=origin.elapsed().as_nanos()as u64;
+                 Ok(span)
               }).map_err(|e|Error::unsupported(format!("start worker: {e}")))?;
             joins.push(t)
         }
         let mut first=None;
+        let mut spans=Vec::new();
         for j in joins {
             let result=j.join().unwrap_or_else(|_|Err(Error::internal("thread panicked".to_string())));
-            if let Err(e)=result && first.is_none(){first=Some(e)}
+            match result{
+                Err(e) if first.is_none()=>first=Some(e),
+                Ok(span) if span.count!=0=>spans.push(span),
+                _=>{}
+            }
         }
-        first.map_or(Ok(()),Err)
+        first.map_or(Ok(spans),Err)
     })
  }
 }

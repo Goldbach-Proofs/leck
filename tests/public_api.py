@@ -90,7 +90,7 @@ def suite(tmp):
     def derive(record, status, worker_env=env):
         requests = lab / "derive.jsonl"
         requests.write_text(json.dumps(record) + "\n")
-        result = command([ROOT / "target/debug/examples/judge", "--requests", requests, store], lab, worker_env, status)
+        result = command([CLI.parent / "examples/judge", "--requests", requests, store], lab, worker_env, status)
         return json.loads(result.splitlines()[-1])["report"]
     extracted = derive(candidate, 0)
     assert extracted["inspection"]["value"] == ["True", "False"] and extracted["matches_goal"]

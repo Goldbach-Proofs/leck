@@ -31,7 +31,7 @@ def validateExports (parts : Array FilePath) (checked : Kernel.Environment) : IO
     In particular a private implementation cannot leak into an ordinary public import. -/
 unsafe def importView (imports : Array Import) (deps : Array Dependency) (split : Bool)
     (foundation : Kernel.Environment) (artifacts : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion))
-    (recheck : Bool) (onReplay : IO Unit) : IO Kernel.Environment := do
+    (recheck : Bool) (onReplay : IO Unit) (independent : Bool := false) : IO Kernel.Environment := do
   let arts := deps.foldl (fun m d => m.insert d.name.toName (.ofArrays #[d.parts])) ({} : NameMap ImportArtifacts)
   let names := deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
   let view ← importModules imports {} (loadExts := false)
@@ -53,9 +53,10 @@ unsafe def importView (imports : Array Import) (deps : Array Dependency) (split 
         throw <| IO.userError s!"imported declaration {c.name} has no matching checked implementation"
       if (foundation.find? c.name).isNone then selected := selected.insert c.name actual
   if recheck then
-    -- A non-composable set of deltas must pass the stock kernel in the importer's chosen view.
+    -- Recheck non-composable deltas in the importer's chosen view using the same backend.
     onReplay
-    discard <| foundation.replay selected
+    if independent then KernelStream.check foundation (selected.toArray.map (·.2))
+    else discard <| foundation.replay selected
   return view.toKernelEnv
 
 end Leck

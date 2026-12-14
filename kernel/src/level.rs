@@ -169,6 +169,7 @@ impl Levels {
         };
         seen.insert(a,r);Ok(r)
     }
+    #[allow(clippy::too_many_arguments, reason = "each traversal uses separate output and DAG memo with shared search fuel")]
     fn flatten(&self,a:U,add:u32,known:&[(Name,bool)],out:&mut Form,need:&mut Name,fuel:&mut usize,seen:&mut Map<U,u32>)->R<()>{
         // The same node may occur exponentially many times in a level DAG.
         // A maximum only needs its largest offset in this branch.

@@ -34,3 +34,7 @@ mod level;
 mod syntax;
 mod prelude;
 pub use syntax::Program;
+pub use check::WorkerSpan;
+
+#[cfg(feature="worker")]
+pub use input::wire::replay_worker;

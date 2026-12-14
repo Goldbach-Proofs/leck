@@ -125,6 +125,7 @@ fn times_word(x:&[Word],y:Word)->Vec<Word>{
     out
 }
 impl Machine<'_>{
+    #[allow(clippy::unnecessary_cast, reason = "dashu Word can be narrower than u64")]
     pub(super) fn digits(&mut self,mut ws:Vec<Word>)->Option<T>{
         while ws.last()==Some(&0){ws.pop();}
         if ws.len()*W as usize<=64{
@@ -146,14 +147,14 @@ impl Machine<'_>{
             if matches!(op,Shl)&&y<=1<<31{
                 return self.digits(shift(x.as_words(),y as u32))
             }
-            if matches!(op,Mul)&&y>1&&y<=Word::MAX as u64{
-                return self.digits(times_word(x.as_words(),y as Word))
+            if matches!(op,Mul)&&y>1&&let Ok(y)=Word::try_from(y){
+                return self.digits(times_word(x.as_words(),y))
             }
             return None
         }
         if matches!(op,Mul)&&let Some((y,0))=self.wide_ref(b)&&let Some(x)=self.small(a)
-            &&y.bit_len()>=2048&&x>1&&x<=Word::MAX as u64{
-            return self.digits(times_word(y.as_words(),x as Word))
+            &&y.bit_len()>=2048&&x>1&&let Ok(x)=Word::try_from(x){
+            return self.digits(times_word(y.as_words(),x))
         }
         let (x,s)=self.wide_ref(a)?;
         let (y,t)=self.wide_ref(b)?;

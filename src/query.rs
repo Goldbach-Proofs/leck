@@ -237,6 +237,7 @@ impl TheoremReport {
 /// One authority and one resident target worker. Independent submissions receive separate
 /// declaration maps. Other verification lanes are scoped to their request.
 pub struct Session {
+    kernel:crate::Kernel,
     store: Store,
     aux: Store,
     baseline: Baseline,
@@ -346,6 +347,10 @@ impl Session {
         Self::with_limits(req, SessionLimits::default())
     }
     pub fn with_limits(req: &VerifyRequest, limits: SessionLimits) -> Result<Self> {
+        Self::open_with_kernel(req,limits,crate::Kernel::Official)
+    }
+    /// Open a resident lane using an explicit replay authority.
+    pub fn open_with_kernel(req:&VerifyRequest,limits:SessionLimits,kernel:crate::Kernel)->Result<Self>{
         let mut config = SessionConfig::new(std::env::current_dir()?, &req.artifact_dir);
         match &req.inputs {
             Inputs::LakeProject { directory, .. } => config.toolchain_dir = directory.clone(),
@@ -353,10 +358,14 @@ impl Session {
         }
         config.worker = req.worker.clone();
         config.limits = limits;
-        Self::new(config)
+        Self::new_with_kernel(config,kernel)
     }
 
     pub fn new(config: SessionConfig) -> Result<Self> {
+        Self::new_with_kernel(config,crate::Kernel::Official)
+    }
+    /// Choose the checker before opening any caches or workers.
+    pub fn new_with_kernel(config:SessionConfig,kernel:crate::Kernel)->Result<Self>{
         let SessionConfig {
             toolchain_dir,
             baseline,
@@ -369,6 +378,7 @@ impl Session {
             "session limits must be positive"
         );
         let (program, capabilities) = process::worker_path(worker.as_deref())?;
+        kernel.require(capabilities.independent_kernel)?;
         ensure!(
             capabilities.queries == 2,
             "worker lacks theorem query capability"
@@ -389,6 +399,7 @@ impl Session {
         let store = Store::open(&artifact_dir)?;
         let aux = Store::open(&store.root.join("queries"))?;
         Ok(Self {
+            kernel,
             foundation: foundation_id(&baseline)?,
             goal_policy_id: capabilities.goal_policy_id,
             theorem_inspector_id: capabilities.theorem_inspector_id,
@@ -482,6 +493,7 @@ impl Session {
                         &self.sysroot,
                         &self.baseline,
                         self.lane_threads,
+                        self.kernel,
                     )?);
                 }
                 let worker = slot.as_mut().context("missing goal worker")?;
@@ -629,7 +641,7 @@ impl Session {
                 req.output.is_none(),
                 "pinning imports does not export a single module record"
             );
-            let plan = Plan::resolve_in(req, Some(&self.sysroot), staging)?;
+            let plan = Plan::resolve_in(req, Some(&self.sysroot), staging,self.kernel)?;
             self.check_context(req, &plan)?;
             ensure!(plan.pinned, "worker lacks pinned imports support");
             Ok((inputs, plan))
@@ -683,6 +695,7 @@ impl Session {
             &self.sysroot,
             &self.program,
             &self.baseline,
+            self.kernel,
         )
     }
 
@@ -711,7 +724,7 @@ impl Session {
 
     fn check_scope(&self, plan: &Plan, store: &Path) -> Result<()> {
         ensure!(
-            plan.queries
+            plan.kernel==self.kernel && plan.queries
                 && plan.worker == self.program
                 && plan.sysroot == self.sysroot
                 && foundation_id(&plan.baseline)? == self.foundation
@@ -745,6 +758,7 @@ impl Session {
                 &self.sysroot,
                 &self.baseline,
                 threads,
+                self.kernel,
             )?);
         }
         self.lane
@@ -788,7 +802,7 @@ impl Session {
         let (plan, prior, objects) = if let Some((plan, done, objects)) = fast {
             (plan, Some(done), objects)
         } else {
-            let plan = Plan::resolve_with_sysroot(req, Some(&self.sysroot))?;
+            let plan = Plan::resolve_in(req, Some(&self.sysroot),None,self.kernel)?;
             self.check_context(req, &plan)?;
             (plan, None, self.store.root.join("objects"))
         };
@@ -1461,11 +1475,25 @@ pub fn query_theorem_with_goal_limits(
     policy_input: Option<&Value>,
     limits: GoalLimits,
 ) -> TheoremReport {
+    crate::Kernel::Official.query_theorem_with_goal_limits(req,name,goal_file,context,policy_input,limits)
+}
+
+impl crate::Kernel {
+/// Query a theorem with this checker and explicit elaboration limits.
+pub fn query_theorem_with_goal_limits(
+    self,
+    req: &VerifyRequest,
+    name: &str,
+    goal_file: Option<&Path>,
+    context: Option<&str>,
+    policy_input: Option<&Value>,
+    limits: GoalLimits,
+) -> TheoremReport {
     let start = Instant::now();
     if let Err(e) = single_target(req) {
         return TheoremReport::incomplete(name, "setup", e.to_string());
     }
-    let mut session = match Session::open(req) {
+    let mut session = match Session::open_with_kernel(req,SessionLimits::default(),self) {
         Ok(s) => s,
         Err(e) => return TheoremReport::incomplete(name, "setup", format!("{e:#}")),
     };
@@ -1538,9 +1566,22 @@ pub fn query_theorem_with_goal_limits(
     }
     report
 }
+}
 
 /// Query a theorem against a frozen goal previously issued by `leck goal` into `req.artifact_dir`.
 pub fn query_theorem_with_goal_id(
+    req: &VerifyRequest,
+    name: &str,
+    goal_id: &str,
+    policy_input: Option<&Value>,
+) -> TheoremReport {
+    crate::Kernel::Official.query_theorem_with_goal_id(req,name,goal_id,policy_input)
+}
+
+impl crate::Kernel{
+/// Query a verified theorem against a frozen goal using this checker.
+pub fn query_theorem_with_goal_id(
+    self,
     req: &VerifyRequest,
     name: &str,
     goal_id: &str,
@@ -1550,7 +1591,7 @@ pub fn query_theorem_with_goal_id(
     if let Err(e) = single_target(req) {
         return TheoremReport::incomplete(name, "setup", e.to_string());
     }
-    let mut session = match Session::open(req) {
+    let mut session = match Session::open_with_kernel(req,SessionLimits::default(),self) {
         Ok(s) => s,
         Err(e) => return TheoremReport::incomplete(name, "setup", format!("{e:#}")),
     };
@@ -1579,4 +1620,5 @@ pub fn query_theorem_with_goal_id(
     report.timings_ms.total = elapsed(start);
     report.query_ms.insert("goal".into(), goal_ms);
     report
+}
 }

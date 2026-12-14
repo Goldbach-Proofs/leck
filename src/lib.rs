@@ -35,6 +35,8 @@ pub use goal::{
     GoalCommandRequest, GoalReport, GoalTimings, GoalWarmRequest, check_goal, warm_goal_env,
 };
 pub use goal_env::WarmGoalEnvReport;
+mod kernel;
+pub use kernel::Kernel;
 pub use model::*;
 pub use pinned::PinnedImports;
 use prepare::{Plan, elapsed};
@@ -212,6 +214,7 @@ fn check_one(
             &plan.sysroot,
             &plan.baseline,
             req.threads_per_module,
+            plan.kernel,
         )?);
     }
     let tmp = store.temporary()?;
@@ -443,9 +446,9 @@ fn dispatch(
         .collect()
 }
 
-fn run(req: &VerifyRequest) -> Result<Report> {
+fn run(req: &VerifyRequest,kernel:Kernel) -> Result<Report> {
     let start = Instant::now();
-    let plan = Plan::resolve(req)?;
+    let plan = Plan::resolve_in(req,None,None,kernel)?;
     let store = Store::open(&req.artifact_dir)?;
     let prepared = elapsed(start);
     emit_plan(req, &plan, prepared);
@@ -498,7 +501,14 @@ fn finish_report(
 }
 
 pub fn verify(request: &VerifyRequest) -> Report {
-    run(request).unwrap_or_else(|e| Report::incomplete(format!("{e:#}")))
+    Kernel::Official.verify(request)
+}
+
+impl Kernel{
+    /// Verify a request using this backend, including all project dependencies.
+    pub fn verify(self,request:&VerifyRequest)->Report{
+        run(request,self).unwrap_or_else(|e| Report::incomplete(format!("{e:#}")))
+    }
 }
 
 pub fn default_store() -> Result<PathBuf> {

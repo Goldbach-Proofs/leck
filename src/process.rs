@@ -1,4 +1,6 @@
 use crate::model::{Baseline, Span};
+use crate::Kernel;
+mod frame;
 use crate::prepare::Node;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -133,6 +135,8 @@ fn inject_lean_dll_path(_cmd: &mut Command, _sysroot: Option<&Path>) {}
 
 #[derive(Deserialize)]
 pub(crate) struct Capabilities {
+    #[serde(default,rename="independentKernel")]
+    pub independent_kernel:u32,
     protocol: u32,
     githash: String,
     pub policy: bool,
@@ -228,6 +232,8 @@ pub(crate) struct Dependency {
 }
 
 pub(crate) struct Worker {
+    kernel:Kernel,
+    threads:usize,
     child: Child,
     input: ChildStdin,
     reader: BufReader<ChildStdout>,
@@ -252,7 +258,7 @@ impl Worker {
             None
         }
     }
-    pub fn start(path: &Path, sysroot: &Path, baseline: &Baseline, threads: usize) -> Result<Self> {
+    pub fn start(path: &Path, sysroot: &Path, baseline: &Baseline, threads: usize,kernel:Kernel) -> Result<Self> {
         let mut command = Command::new(path);
         inject_lean_dll_path(&mut command, Some(sysroot));
         #[cfg(target_os = "linux")]
@@ -284,13 +290,15 @@ impl Worker {
         let input = child.stdin.take().context("worker input unavailable")?;
         let reader = BufReader::new(child.stdout.take().context("worker output unavailable")?);
         let mut worker = Self {
+            kernel,
+            threads,
             child,
             input,
             reader,
             retained_external: None,
             pinned_imports: false,
         };
-        let reply = worker.request(&json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules}))?;
+        let reply = worker.request(&json!({"sysroot":sysroot,"basePath":baseline.search_path,"foundation":baseline.modules,"independent":kernel==Kernel::Independent}))?;
         ensure!(
             reply.state == "ready" && reply.githash.as_deref() == Some(LEAN_COMMIT),
             "worker handshake failed: {}",
@@ -299,6 +307,9 @@ impl Worker {
                 .as_deref()
                 .unwrap_or("unexpected protocol response")
         );
+        if kernel==Kernel::Independent{
+            ensure!(reply.fields.get("independentKernel").and_then(Value::as_u64)==Some(1),"worker did not enable independent replay");
+        }
         worker.pinned_imports =
             reply.fields.get("pinnedImports").and_then(Value::as_u64) == Some(1);
         Ok(worker)
@@ -309,6 +320,10 @@ impl Worker {
         self.input.write_all(b"\n")?;
         self.input.flush()?;
         let mut replay_count = 0;
+        let mut accepted=0;
+        let mut last_spans=Vec::new();
+        let mut cancelled=false;
+        let mut failure=None;
         loop {
             let mut line = String::new();
             if self.reader.read_line(&mut line)? == 0 {
@@ -332,6 +347,35 @@ impl Worker {
                 replay_count += 1;
                 continue;
             }
+            if reply.state=="kernel"{
+                ensure!(self.kernel==Kernel::Independent&&!cancelled&&failure.is_none()&&accepted+1==replay_count,"unexpected replay frame");
+                match frame::replay(&mut self.reader,&mut self.input,&reply,self.threads)?{
+                    frame::Receipt::Accepted(spans)=>{accepted+=1;last_spans=spans;}
+                    frame::Receipt::Cancelled=>cancelled=true,
+                    frame::Receipt::Failed(error)=>failure=Some(error),
+                }
+                continue;
+            }
+            if self.kernel==Kernel::Independent{
+                if let Some(error)=failure{
+                    reply.state=if error.kind()==leck_kernel::ErrorKind::Invalid{"rejected"}else{"incomplete"}.to_owned();
+                    reply.reason=Some(error.to_string());
+                }else if cancelled{
+                    ensure!(matches!(reply.state.as_str(),"rejected"|"incomplete"),"worker accepted a cancelled replay");
+                }else if matches!(reply.state.as_str(),"replayed"|"reused"){
+                    ensure!(accepted==replay_count&&(reply.state=="reused"||accepted>0),"missing independent replay receipt");
+                    if reply.state=="replayed"{
+                        let timing=reply.spans.first().context("missing module replay interval")?;
+                        let start=timing.start_ns;
+                        ensure!(last_spans.iter().map(|s|s.count).sum::<usize>()==timing.count,"declaration count mismatch");
+                        reply.spans=last_spans.into_iter().map(|s|Span{
+                            start_ns:start.saturating_add(s.start_ns),
+                            stop_ns:start.saturating_add(s.stop_ns),
+                            count:s.count,
+                        }).collect();
+                    }
+                }
+            }
             reply.replay_count = replay_count;
             return Ok(reply);
         }
@@ -351,6 +395,9 @@ impl Worker {
             "external":node.external,"deps":deps,"threads":threads,"target":target,
             "output":output.path,"retain":output.retain,"cached":output.cached}),
         )?;
+        if self.kernel==Kernel::Independent && matches!(reply.state.as_str(),"reused"|"replayed"){
+            ensure!((reply.state=="reused")==output.cached.is_some(),"unexpected kernel cache state");
+        }
         if output.retain && matches!(reply.state.as_str(), "reused" | "replayed") {
             self.retained_external = reply
                 .fields
