@@ -15,7 +15,35 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from dist import detect_target, package  # noqa: E402
+from dist import MALACHITE, detect_target, package  # noqa: E402
+
+
+def check_source_bundle(package_dir: Path, scratch: Path) -> None:
+    notice = (package_dir / "THIRD-PARTY.md").read_text(encoding="utf-8")
+    assert "LGPL-3.0-only" in notice and "relink.toml" in notice
+    with tarfile.open(package_dir / "source.tar.gz", "r:gz") as bundle:
+        bundle.extractall(scratch, filter="data")
+    source = scratch / "source"
+    assert not list((source / "lean").rglob(".lake"))
+    assert (source / "Cargo.lock").read_bytes() == (ROOT / "Cargo.lock").read_bytes()
+    for file in ("src/main.rs", "kernel/src/lib.rs", "kernel/src/check/arithmetic.rs",
+                 "lean/native/lakefile.lean", "lean/native/lake-manifest.json", "lean/native/nat_bytes.c"):
+        assert (source / file).read_bytes() == (ROOT / file).read_bytes()
+    args = ["cargo", "metadata", "--offline", "--features", "malachite", "--format-version", "1"]
+    locked = json.loads(subprocess.check_output([*args, "--locked"], cwd=source))
+    crates = [p for p in locked["packages"] if p["name"] in MALACHITE]
+    assert {p["name"] for p in crates} == MALACHITE
+    for dep in crates:
+        folder = dep["name"] + "-" + dep["version"]
+        for text in ("LGPL-3.0.txt", "GPL-3.0.txt"):
+            license_file = package_dir / "licenses/crates" / folder / text
+            assert license_file.read_bytes() == (ROOT / "licenses" / text).read_bytes()
+        with (source / "vendor" / folder / "src/lib.rs").open("a", encoding="utf-8") as f:
+            f.write("\n// Local change for the relinking test.\n")
+    editable = json.loads(subprocess.check_output([*args, "--config", ".cargo/relink.toml"], cwd=source))
+    for pkg in editable["packages"]:
+        if pkg["name"] in MALACHITE:
+            assert pkg["source"] is None and Path(pkg["manifest_path"]).is_relative_to(source / "vendor")
 
 
 def verify(assets_dir: Path | None) -> None:
@@ -47,6 +75,7 @@ def verify(assets_dir: Path | None) -> None:
                 tf.extractall(scratch, filter="data")
 
         pkg_dir = scratch / stem
+        check_source_bundle(pkg_dir, scratch)
         bin_dir = pkg_dir / "bin"
         leck_bin = bin_dir / f"leck{exe}"
         worker_bin = bin_dir / f"leck-worker{exe}"
@@ -58,6 +87,7 @@ def verify(assets_dir: Path | None) -> None:
         env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
         env["XDG_CACHE_HOME"] = str(scratch / "cache")
         env.pop("LECK_WORKER", None)
+        env.pop("LECK_KERNEL", None)
 
         got_ver = subprocess.check_output([str(leck_bin), "--version"], text=True, env=env).strip()
         assert got_ver == f"leck {version}", f"unexpected version: {got_ver}"
@@ -128,6 +158,14 @@ def verify(assets_dir: Path | None) -> None:
             )
         )
         assert reused["outcome"] == "verified" and all(m["state"] == "reused" for m in reused["modules"])
+
+        independent = json.loads(subprocess.check_output(
+            [str(leck_bin), "verify", "--prepared", "proof.json", "--artifact-dir", str(store_dir), "--json"],
+            cwd=spec_dir, text=True, env=dict(env, LECK_KERNEL="independent"),
+        ))
+        assert independent["outcome"] == "verified" and independent["modules"]
+        assert all(m["state"] == "replayed" for m in independent["modules"])
+        assert {m["key"] for m in reused["modules"]}.isdisjoint(m["key"] for m in independent["modules"])
 
         goal_file = scratch / "standalone_goal.lean"
         goal_file.write_text("import Lab.Spec\n\nLab.IsZero ⟨0⟩\n", encoding="utf-8")

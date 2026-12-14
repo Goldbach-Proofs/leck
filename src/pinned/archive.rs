@@ -224,11 +224,13 @@ impl PinnedImports {
         sysroot: &Path,
         program: &Path,
         baseline: &Baseline,
+        kernel: crate::Kernel,
     ) -> Result<Self> {
         let start = Instant::now();
         let directory = directory.canonicalize()?;
         let archive = Archive::read(&directory, expected)?;
         let (worker, caps) = worker_path(Some(program))?;
+        kernel.require(caps.independent_kernel)?;
         ensure!(
             caps.queries == 2
                 && caps.pinned == 1
@@ -264,7 +266,7 @@ impl PinnedImports {
                 bindings,
                 &hashes,
                 entry.imports,
-                baseline,
+                (kernel, baseline),
                 &nodes,
                 &by_name,
             )?;
@@ -301,6 +303,7 @@ impl PinnedImports {
             reason: None,
         };
         let plan = Plan {
+            kernel,
             targets: archive.targets,
             nodes,
             sysroot: sysroot.to_owned(),

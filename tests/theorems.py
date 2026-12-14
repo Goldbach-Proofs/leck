@@ -142,8 +142,13 @@ def suite(tmp):
         cache.extractall(old_store, filter="data")
     initial = json.loads(command([CLI,"inspect","+Diamond.Main","--theorem","Diamond.result",
                                   "--artifact-dir",old_store,"--json"],project))
-    assert initial["audit"]["visited"] > 0 and all(m["state"] == "reused" and
-        m["key"] == metadata["modules"][m["name"]]["key"] for m in initial["modules"]), initial
+    assert initial["audit"]["visited"] > 0
+    if os.environ.get("LECK_KERNEL") == "independent":
+        assert all(m["state"] == "replayed" and
+            m["key"] != metadata["modules"][m["name"]]["key"] for m in initial["modules"]), initial
+    else:
+        assert all(m["state"] == "reused" and
+            m["key"] == metadata["modules"][m["name"]]["key"] for m in initial["modules"]), initial
     repeated = json.loads(command([CLI,"inspect","+Diamond.Main","--theorem","Diamond.result",
                                    "--artifact-dir",old_store,"--json"],project))
     assert repeated["audit"]["visited"] == 0 and repeated["axioms"] == initial["axioms"]

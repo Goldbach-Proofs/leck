@@ -1,0 +1,198 @@
+# Independent replay
+
+Leck uses Lean's kernel by default. The experimental Rust backend lets you
+compare the two checkers on the same compiled modules. Keep the official
+checker as the reference when investigating a disagreement.
+
+## Check a compiled module
+
+From a Lean project with Leck on the path, select the backend for one command.
+
+```sh
+LECK_KERNEL=independent leck verify +Main --fresh
+LECK_KERNEL=official leck verify +Main --fresh
+```
+
+The Rust SDK makes the choice explicit with `Kernel::Independent.verify(request)`
+or `Session::new_with_kernel(config, Kernel::Independent)`. Ordinary SDK calls
+keep the official checker even when the environment variable is set.
+
+The diagram follows one module with `LECK_KERNEL=independent`. A cache hit
+skips replay of that module. A `match` request also checks the named theorem
+against the judge's goal, including when verification reused a record.
+
+![A store hit reuses the verified module. A miss takes the declarations through the Lean worker to the Rust kernel. Matching joins the verified theorem with a separate goal.](replay.svg)
+
+The pinned Lean worker reads the compiled module and sends its local declarations
+and the required portion of its verified imports to Rust. Rust must successfully
+replay the declarations before the worker can use them. A rejection, an
+unsupported construct or a broken connection cannot trigger a successful
+fallback to a different checker. Lean still prepares propositions, matches the
+theorem and runs policies. The worker, toolchain, foundations and trusted
+artifact store remain part of the trust boundary.
+
+The two backends use distinct replay keys. `--fresh` rechecks the selected
+module and allows verified imports to be reused. Start with an empty
+`--artifact-dir` to measure a cold run. Use a new store when experimenting
+with changes to the verifier.
+
+## Check a Lean export
+
+The standalone checker takes an NDJSON export. For a small example, use
+Lean 4.36.0 to compile a theorem and export its dependencies. From the
+repository root, run the following commands in a POSIX shell.
+
+```sh
+cargo build --release --locked --manifest-path kernel/Cargo.toml
+work=$(mktemp -d)
+printf '%s\n' 'theorem three : [2, 3, 5].length = 3 := by decide +kernel' > "$work/Three.lean"
+lean -R "$work" -o "$work/Three.olean" "$work/Three.lean"
+LEAN_PATH="$work" leanexport Three -- three > "$work/three.ndjson"
+kernel/target/release/leck-kernel -j 4 --stats "$work/three.ndjson"
+```
+
+Only the last command checks the export. It includes decoding and runs
+without starting Lake or a Lean worker.
+
+Only exit code 0 means success. Code 1 indicates invalid input, 2 an
+unsupported input or invocation, and 3 an internal error. An interrupted
+process has no successful result. The export checker cannot establish which
+problem the author intended to solve. Use `leck match` with an independent
+specification when that matters.
+
+## How the Rust kernel checks an export
+
+The small theorem [`three`](#check-a-lean-export) exports 96 declarations
+in 72 groups. The top row shows those counts with four checker threads.
+Below, the list example illustrates demand-driven evaluation. The memory
+diagram illustrates what happens during longer reductions.
+
+![Threads share one decoded program and check all 72 groups. The length computation follows list constructors. During a long reduction, the collector copies reachable values into a compact working set.](rust-kernel.svg)
+
+1. **Decode once.** The reader resolves references between names, universe
+   levels, expressions and declarations. Worker threads share this immutable
+   representation.
+2. **Check the declarations.** Workers take groups of declarations. A group
+   can use preceding declarations in the export. Mutually defined inductives
+   stay together. The checker validates the whole export before returning
+   success, even when a later group finishes first.
+3. **Compare types.** A proof's inferred type must agree with its declared
+   type under definitional equality. For example, `n + 0` reduces to `n`.
+   A specialized evaluator handles computations over natural numbers and
+   Booleans, including many proofs by `decide +kernel`. It evaluates only
+   the operands needed for a result. For example, computing `List.length`
+   follows the list's constructors without evaluating each element.
+   Other terms use general conversion.
+4. **Reclaim temporary values.** Each thread keeps its own working state.
+   During long computations the evaluator follows live values from pending
+   operations and reclaims unreachable intermediate terms.
+
+Shortcuts for operations such as `List.length` and `List.get` require the
+standard library definitions they were checked against. A matching name alone
+cannot enable a shortcut. [Measurements on a list-heavy proof](benchmarks.md#a-128-module-submission)
+
+An export can contain axioms. Acceptance establishes type correctness relative
+to the declarations in the export. It does not authenticate the exporter or
+bind the proof to an external problem. For those checks, supply trusted inputs,
+[match a theorem](theorems-and-goals.md) and [apply an axiom policy](integration.md#attach-a-host-policy).
+
+## Rust API
+
+Use `leck-kernel = { path = "../leck/kernel" }` in a sibling project's
+`[dependencies]`. The library name in Rust is `leck_kernel`.
+
+```rust
+use leck_kernel::Program;
+use std::path::Path;
+
+fn main() -> Result<(), leck_kernel::Error> {
+    let program = Program::read(Path::new("prelude.ndjson"))?;
+    program.check(4)?;
+    println!("Checked {} declarations", program.declarations());
+    Ok(())
+}
+```
+
+`Program::decode(reader, estimated_bytes)` accepts a `std::io::Read` source.
+Reading or decoding prepares the input. Call `check` to obtain a verdict.
+The library reports `ErrorKind::Invalid`, `Unsupported` or `Internal` on failure.
+Only `Ok(())` from `check` means the whole export passed.
+
+For compiled Lean modules or resident judging, use the [project SDK](integration.md).
+
+## Lean Kernel Arena
+
+The [Arena workflow](../.github/workflows/arena.yml) checks the standalone
+`leck-kernel -j 4` with Malachite. Open the **mathlib** job summary for the
+instruction count, Arena seconds, peak RSS and elapsed time. Each JSON
+artifact records individual verdicts, timings and input digests.
+
+- Changes to the kernel or harness run the 238 tests in the
+  [public archive](https://arena.lean-lang.org/), plus Init and Mathlib.
+  Select **Run workflow → full** to include the remaining 38 tests.
+- The Mathlib job trains a profile on Init, then measures both exports in new
+  processes. The other jobs use the release build without profile training.
+  Decoding and replay count towards the result. Building Leck,
+  generating exports, checking their hashes and training are outside the timer.
+- [Arena](https://github.com/leanprover/lean-kernel-arena/blob/70b7ebefec28caa8aa742a028c67b3c5a0c69a74/lka.py#L2703)
+  divides retired instructions by 6 billion per second. Peak RSS comes from
+  GNU time on the native run. On VMs without hardware counters, the job
+  reports a separate **software estimate** from Cachegrind's user instruction
+  count. Compare results from the same counter source, input and build.
+- An `either` case permits acceptance or rejection. Timeouts, crashes,
+  unsupported inputs and missing cases fail the run.
+
+To reproduce the Mathlib job on x86-64-v3 Linux, install Python 3.12+,
+GNU time, `perf` and Rust with `llvm-tools-preview`. The generator uses
+`venv` and Git and installs Elan if needed. Pick an empty directory for the
+Arena checkout. A VM without hardware counters also needs Valgrind.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+arena=$(mktemp -d)
+bash scripts/arena/exports.sh mathlib "$arena"
+bash scripts/arena/build.sh "$arena/_build/tests/init.ndjson"
+python3 scripts/arena/run.py mathlib --exports "$arena/_build/tests" --estimate \
+  --binary kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel
+```
+
+The [manifest](../scripts/arena/tests.tsv) pins each export by SHA-256.
+To review a new round, download [results.json](https://arena.lean-lang.org/results.json)
+and run `python3 scripts/arena/inputs.py --pin results.json`. Review the
+upstream revision and input changes, update the suite counts and run all
+groups before committing.
+
+## Large natural numbers
+
+When both sides support it, the worker sends large natural numbers from
+verified imports on demand. An imported numeral of at least 32 KiB gets
+a ticket scoped to that replay. Threads share a single response for each
+ticket. The host checks its number and length before reading the value.
+A failed request invalidates the replay. Every numeral in a **local**
+declaration still travels inline. Older workers send all the values inline.
+
+The worker uses a portable Lean encoder by default. With a compatible
+GMP-backed Lean toolchain, it can export a large natural in one call to
+[GMP](https://gmplib.org/manual/Integer-Import-and-Export.html) through
+[Lean's public interface](https://github.com/leanprover/lean4/blob/v4.36.0/src/include/lean/lean_gmp.h).
+Set `LECK_GMP_INCLUDE` **at build time** to the directory containing a
+`gmp.h` that matches the toolchain's target and GMP ABI.
+
+```sh
+# Debian or Ubuntu on x86-64, with libgmp-dev installed
+LECK_GMP_INCLUDE=/usr/include/x86_64-linux-gnu lake build leck-worker
+```
+
+```powershell
+# Windows x64 with the matching MSYS2 MinGW64 headers
+$env:LECK_GMP_INCLUDE = 'C:\msys64\mingw64\include'
+lake build leck-worker
+```
+
+The Linux release workflow enables this path. Running a prebuilt worker
+does not require the development headers. To build from source without
+those headers, omit the variable or set it to the empty string. An explicit but unusable path can fail the build. The worker always
+writes the same little-endian 64-bit words. The standalone kernel and Rust
+arithmetic have no GMP build dependency. Plain Cargo builds use Dashu and
+`--features malachite` enables the [release arithmetic backend](redistribution.md).

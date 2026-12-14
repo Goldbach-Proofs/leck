@@ -1,0 +1,180 @@
+//! Compact representations for powers of two, ranges of one bits and
+//! bounded complements. They are exact naturals. In particular an
+//! inverted value is *not* assumed to be nonzero or wider than a word.
+use super::digits::band;
+use super::*;
+
+fn mask(n: u32) -> BigUint {
+    (BigUint::ONE << (n as usize)) - 1u32
+}
+
+impl Machine<'_> {
+    pub(super) fn materialize_bits(&self, t: T) -> Option<BigUint> {
+        if t & KIND != 0 {
+            return None;
+        }
+        let (base, shift) = match self.cells[t as usize] {
+            Cell::Shifted(k, s) => (k, s),
+            _ => (t, 0),
+        };
+        let x = match self.cells[base as usize] {
+            Cell::Power(n) => BigUint::ONE << (n as usize),
+            Cell::Ones(n) => mask(n),
+            Cell::Inverted(x, n) => mask(n) ^ self.wide_ref(x)?.0.number().as_ref(),
+            _ => return None,
+        };
+        Some(x >> (shift as usize))
+    }
+
+    pub(super) fn bit_op(&mut self, op: Op, a: T, b: T) -> Option<T> {
+        if matches!(op, Op::Shl) && a == NUM | 1 {
+            let n = self.small(b)?;
+            if n >= 4096 {
+                let k = arithmetic::shift_count(1, n)?;
+                return Some(self.alloc(Cell::Power(k)));
+            }
+        }
+        if matches!(op, Op::And) && a & KIND == 0 && b & KIND == 0 {
+            let pair = match (self.cells[a as usize], self.cells[b as usize]) {
+                (_, Cell::Ones(n)) => Some((a, n)),
+                (Cell::Ones(n), _) => Some((b, n)),
+                _ => None,
+            };
+            if let Some((operand, width)) = pair
+                && let Some((x, start)) = self.wide_ref(operand)
+            {
+                if x.bit_len() <= (start as usize).saturating_add(width as usize) {
+                    return Some(operand);
+                }
+                return self.digits(digits::window(x.as_words(), start, width as usize));
+            }
+        }
+        if a & KIND != 0 {
+            return None;
+        }
+        match (op, self.cells[a as usize]) {
+            (Op::Sub, Cell::Power(n)) if b == NUM | 1 => Some(self.alloc(Cell::Ones(n))),
+            (Op::Xor, Cell::Ones(n)) => {
+                let (x, s) = self.wide_ref(b)?;
+                if s != 0 || x.bit_len() > n as usize {
+                    return None;
+                }
+                Some(self.alloc(Cell::Inverted(b, n)))
+            }
+            (Op::Shr, Cell::Inverted(_, n)) => {
+                let s = self.small(b)?;
+                if s >= u64::from(n) {
+                    return Some(NUM);
+                }
+                Some(self.alloc(Cell::Shifted(a, s as u32)))
+            }
+            (Op::And, Cell::Big(_)) if b & KIND == 0 => {
+                let (k, shift) = match self.cells[b as usize] {
+                    Cell::Shifted(k, s) => (k, s),
+                    _ => (b, 0),
+                };
+                let Cell::Inverted(y, n) = self.cells[k as usize] else {
+                    return None;
+                };
+                let x = self.wide_ref(a)?.0;
+                let y = self.wide_ref(y)?.0;
+                if x.bit_len() > (n - shift) as usize {
+                    return None;
+                }
+                self.digits(band::<true>(x.as_words(), y.as_words(), shift))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shifted_complement() {
+        for i in [1, 31, 32, 63, 64, 65, 128, 147, 202] {
+            let x = mask(i);
+            for j in [1, 63, 64, 65, 134, 300] {
+                let y = mask(j) * 33u8 + 5u32;
+                for n in [0u32, 1, 31, 32, 63, 64, 65, 97, 128, 2048] {
+                    let want = &x ^ (&x & (&y >> (n as usize)));
+                    assert_eq!(
+                        BigUint::from_words(&band::<true>(x.as_words(), y.as_words(), n)),
+                        want
+                    )
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_bit_ops_and_gc_match_exact_naturals() {
+        let p = Program::default();
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+
+        // 1 << 4096 -> Cell::Power(4096)
+        let pow = m.bit_op(Op::Shl, NUM | 1, NUM | 4096).unwrap();
+        assert!(matches!(m.cells[pow as usize], Cell::Power(4096)));
+        assert_eq!(m.materialize_bits(pow).unwrap(), BigUint::ONE << 4096usize);
+
+        // (1 << 4096) - 1 -> Cell::Ones(4096)
+        let ones = m.bit_op(Op::Sub, pow, NUM | 1).unwrap();
+        assert!(matches!(m.cells[ones as usize], Cell::Ones(4096)));
+        assert_eq!(m.materialize_bits(ones).unwrap(), mask(4096));
+
+        // Mask XOR wide -> Cell::Inverted(y, 4096)
+        let y_val = (BigUint::ONE << 3000usize) + (BigUint::ONE << 127usize) + 0xdead_beefu64;
+        let y_cell = m.bigint(y_val.clone()).unwrap();
+        let inv = m.bit_op(Op::Xor, ones, y_cell).unwrap();
+        assert!(matches!(m.cells[inv as usize], Cell::Inverted(_, 4096)));
+        assert_eq!(m.materialize_bits(inv).unwrap(), mask(4096) ^ &y_val);
+
+        // Overflowing y (> 4096 bits) declines Cell::Inverted.
+        let y_too_wide = m.bigint(BigUint::ONE << 4096usize).unwrap();
+        assert_eq!(m.bit_op(Op::Xor, ones, y_too_wide), None);
+
+        // Shifting Inverted by s >= n returns 0 (NUM).
+        assert_eq!(m.bit_op(Op::Shr, inv, NUM | 4096), Some(NUM));
+        assert_eq!(m.bit_op(Op::Shr, inv, NUM | 5000), Some(NUM));
+
+        // Shifting Inverted by s < n produces Cell::Shifted(inv, s).
+        let s = 131u32;
+        let shifted = m.bit_op(Op::Shr, inv, NUM | s).unwrap();
+        assert!(matches!(m.cells[shifted as usize], Cell::Shifted(_, 131)));
+        let want_shifted = (mask(4096) ^ &y_val) >> (s as usize);
+        assert_eq!(m.materialize_bits(shifted).unwrap(), want_shifted);
+
+        // AND with x fitting within (n - s) bits uses fast path; wider x returns None and falls back.
+        let x_fit = mask(4096 - s);
+        let x_fit_cell = m.bigint(x_fit.clone()).unwrap();
+        let fast = m.bit_op(Op::And, x_fit_cell, shifted).unwrap();
+        assert_eq!(m.large(fast).unwrap(), &x_fit & &want_shifted);
+
+        // Unshifted AND with Inverted.
+        let x_small = (BigUint::ONE << 4095usize) + 99u32;
+        let x_small_cell = m.bigint(x_small.clone()).unwrap();
+        let fast0 = m.bit_op(Op::And, x_small_cell, inv).unwrap();
+        assert_eq!(m.large(fast0).unwrap(), &x_small & (mask(4096) ^ &y_val));
+
+        // x wider than (n - s) declines bit_op, so op_big falls back to materialize_bits.
+        let x_over = BigUint::ONE << ((4096 - s) as usize);
+        let x_over_cell = m.bigint(x_over.clone()).unwrap();
+        assert_eq!(m.bit_op(Op::And, x_over_cell, shifted), None);
+        let fallback = m.op(Op::And, x_over_cell, shifted).unwrap();
+        assert_eq!(m.large(fallback).unwrap(), &x_over & &want_shifted);
+
+        // Inverted value equal to zero (mask ^ mask == 0) materializes to zero.
+        let full_cell = m.bigint(mask(4096)).unwrap();
+        let zero_inv = m.bit_op(Op::Xor, ones, full_cell).unwrap();
+        assert_eq!(m.materialize_bits(zero_inv).unwrap(), BigUint::ZERO);
+
+        // Trigger GC with a live shifted inverted cell and verify exact value survives movement.
+        let mut control = Atom(shifted);
+        m.collect(&mut control).unwrap();
+        let Atom(moved) = control else { unreachable!() };
+        assert_eq!(m.materialize_bits(moved).unwrap(), want_shifted);
+    }
+}

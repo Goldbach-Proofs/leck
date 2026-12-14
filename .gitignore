@@ -1,3 +1,4 @@
 /.lake/
+/lean/native/.lake/
 /target/
 __pycache__/

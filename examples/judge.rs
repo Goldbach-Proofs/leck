@@ -259,7 +259,7 @@ fn run(args: Args) -> Result<u8> {
     if let Some(n) = args.max_requests {
         config.limits.max_requests = n.get();
     }
-    let mut session = Session::new(config)?;
+    let mut session = Session::new_with_kernel(config, leck::Kernel::from_env()?)?;
     session.set_goal_limits(leck::GoalLimits {
         max_heartbeats: args.goal_max_heartbeats,
         max_rec_depth: args.goal_max_rec_depth,
@@ -313,7 +313,7 @@ fn run(args: Args) -> Result<u8> {
             ));
         }
     } else {
-        for (index, pair) in args.submissions.chunks_exact(2).enumerate() {
+        for (index, pair) in args.submissions.as_chunks::<2>().0.iter().enumerate() {
             let row = json!({"id":(index+1).to_string(),"op":"match","manifest":pair[0],"theorem":pair[1],"expect":args.goal});
             status = status.max(process_line(
                 &mut session,

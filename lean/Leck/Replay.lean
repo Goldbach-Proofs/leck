@@ -1,4 +1,5 @@
 import Lean.Replay
+import Leck.KernelStream
 import Lean.Util.FoldConsts
 
 namespace Leck
@@ -78,9 +79,10 @@ private def structuralClosure (cs : Constants) : NameSet := Id.run do
       if cs.contains d && !seen.contains d then stack := stack.push d
   return seen
 
-/-- The Lean kernel checks every task against precisely the same immutable prerequisites.
-    Newly checked environments are never assembled from the input module's constant map. -/
-unsafe def replay (base : Kernel.Environment) (values : Array ConstantInfo) (threads : Nat) :
+/-- Every task sees precisely the same immutable prerequisites. The selected
+    checker must finish before the resulting delta becomes visible. -/
+unsafe def replay (base : Kernel.Environment) (values : Array ConstantInfo) (threads : Nat)
+    (independent : Bool := false) (literalPull : Bool := false) :
     IO Checked := do
   let mut cs : Constants := {}
   for c in values do
@@ -90,6 +92,12 @@ unsafe def replay (base : Kernel.Environment) (values : Array ConstantInfo) (thr
       throw <| IO.userError s!"declaration {c.name} collides with an import"
     if cs.contains c.name then throw <| IO.userError s!"duplicate declaration {c.name}"
     cs := cs.insert c.name c
+  if independent then
+    let startNs ← IO.monoNanosNow
+    let delta := cs.toArray.map (·.2)
+    KernelStream.check base delta literalPull
+    let env ← restore base delta
+    return ⟨env, delta, #[⟨startNs, ← IO.monoNanosNow, cs.size⟩]⟩
   if threads ≤ 1 || cs.size < 2 then return ← checkedStep base cs
   let structuralNames := structuralClosure cs
   let mut env := base

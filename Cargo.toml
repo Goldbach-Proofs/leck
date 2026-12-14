@@ -7,7 +7,11 @@ description = "Incremental kernel verification for Lean 4"
 license = "Apache-2.0"
 repository = "https://github.com/Goldbach-Proofs/leck"
 
+[features]
+malachite = ["leck-kernel/malachite"]
+
 [dependencies]
+leck-kernel = { path = "kernel", features = ["worker"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

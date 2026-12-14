@@ -7,6 +7,8 @@ structure WorkerConfig where
   sysroot : FilePath
   basePath : Array FilePath
   foundation : Array String
+  independent : Option Bool := none
+  literalPull : Option Bool := none
   deriving FromJson
 
 structure CheckRequest extends ModuleInfo where
@@ -126,7 +128,9 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
   if req.parts.size > 1 || conflict.isSome then
     let tView0 ← IO.monoNanosNow
-    try env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv (← state.get).loaded conflict.isSome onReplay
+    try
+      env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv
+        (← state.get).loaded conflict.isSome onReplay (config.independent.getD false) (config.literalPull.getD false)
     catch e => return workerError e
     let imported := req.deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
     owners := owners.foldl (init := {}) fun table n original =>
@@ -141,7 +145,9 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     pure ⟨← restore env delta, delta, #[]⟩
   else do
     onReplay
-    try replay env data.constants req.threads catch e => return workerError e
+    try
+      replay env data.constants req.threads (config.independent.getD false) (config.literalPull.getD false)
+    catch e => return workerError e
   try validateExports req.parts checked.env
   catch e => return workerError e
   let tReplay1 ← IO.monoNanosNow
@@ -248,7 +254,8 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
   let operatorFoundation : IO Environment ← if config.foundation.isEmpty then
     issuerEnvironment config (goalEnvironment #[] false) false else pure (pure basis)
   let state ← IO.mkRef {basis, pinned, foundation := basis, goalEnvironment := goalEnv : WorkerState}
-  writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1)])
+  writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1),
+    ("independentKernel", toJson (if (config.independent.getD false) then 1 else 0))])
   repeat
     let line ← input.getLine
     if line.isEmpty then break

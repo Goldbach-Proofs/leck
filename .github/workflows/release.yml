@@ -50,6 +50,13 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $elanBin
           $tc = (Get-Content lean-toolchain -Raw).Trim()
           & (Join-Path $elanBin "elan.exe") toolchain install $tc
+      - name: Enable bulk natural export on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -f /usr/include/x86_64-linux-gnu/gmp.h ]; then
+            sudo apt-get update && sudo apt-get install -y libgmp-dev
+          fi
+          echo "LECK_GMP_INCLUDE=/usr/include/x86_64-linux-gnu" >> "$GITHUB_ENV"
       - name: Package and verify release archive
         shell: bash
         run: |
@@ -96,5 +103,6 @@ jobs:
           else
             gh release create "$tag" release-assets/* \
               --title "$tag" \
+              --notes "The CLI links Malachite (LGPL-3.0-only). Each archive includes THIRD-PARTY.md, license texts and source.tar.gz for offline relinking. Plain Cargo builds use Dashu." \
               --generate-notes
           fi

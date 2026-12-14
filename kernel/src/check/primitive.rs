@@ -1,0 +1,609 @@
+//! The kernel's literal reductions. Small computations stay unboxed.
+use super::*;
+use num_traits::{ToPrimitive, Zero};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Op {
+    Add,
+    Sub,
+    Mul,
+    Pow,
+    Div,
+    Mod,
+    Gcd,
+    Beq,
+    Ble,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+}
+use Op::*;
+
+#[derive(Clone)]
+pub(super) struct Primitives {
+    pub(super) nat: Name,
+    pub(super) ite: Name,
+    pub(super) dite: Name,
+    pub(super) length: Name,
+    pub(super) get: Name,
+    pub(super) lookup: Name,
+    pub(super) last: Name,
+    pub(super) some: Name,
+    pub(super) none: Name,
+    pub(super) list_nil: Name,
+    pub(super) list_cons: Name,
+    pub(super) fin_mk: Name,
+
+    pub(super) string: Name,
+    pub(super) zero: Name,
+    pub(super) succ: Name,
+    pub(super) yes: Name,
+    pub(super) no: Name,
+    pub(super) ops: Map<Name, Op>,
+    pub(super) refl: Name,
+}
+impl Primitives {
+    pub(super) fn new(p: &Program) -> Self {
+        let n = |s| p.names.lookup(s).unwrap_or(0);
+        let ops = [
+            ("add", Add),
+            ("sub", Sub),
+            ("mul", Mul),
+            ("pow", Pow),
+            ("div", Div),
+            ("mod", Mod),
+            ("gcd", Gcd),
+            ("beq", Beq),
+            ("ble", Ble),
+            ("land", And),
+            ("lor", Or),
+            ("xor", Xor),
+            ("shiftLeft", Shl),
+            ("shiftRight", Shr),
+        ]
+        .into_iter()
+        .filter_map(|(s, op)| {
+            // An absent namespace must never fall back to the root scope.
+            let nat = p.names.lookup("Nat")?;
+            p.names.get(nat, s).map(|k| (k, op))
+        })
+        .collect();
+        let refl = n("Eq.refl");
+        let eq = n("Eq");
+        let identity = || -> Option<Name> {
+            let ctor = p.ctor(refl)?;
+            if ctor.induct != eq || ctor.params != 2 || ctor.fields != 0 {
+                return None;
+            }
+            let mut t = p.get(refl)?.ty;
+            for _ in 0..2 {
+                let pi = p.expr(t);
+                if pi.tag() != PI {
+                    return None;
+                }
+                t = pi.b();
+            }
+            for var in [0, 0, 1] {
+                let node = p.expr(t);
+                if node.tag() != APP || p.expr(node.b()) != Expr::new(BVAR, 0, var) {
+                    return None;
+                }
+                t = node.a();
+            }
+            let head = p.expr(t);
+            (head.tag() == CONST && head.a() == eq).then_some(refl)
+        };
+        // Optional library shortcuts. A missing or changed declaration (including
+        // any of its dependencies) always uses ordinary reduction instead.
+        let [ite, dite, length, lookup, last, get] = crate::prelude::library_operations(p);
+        Self {
+            list_nil: n("List.nil"),
+            list_cons: n("List.cons"),
+            fin_mk: n("Fin.mk"),
+            ite,
+            dite,
+            length,
+            get,
+            lookup,
+            last,
+            some: n("Option.some"),
+            none: n("Option.none"),
+            refl: identity().unwrap_or(0),
+            nat: n("Nat"),
+            zero: n("Nat.zero"),
+            succ: n("Nat.succ"),
+            string: n("String"),
+            yes: n("Bool.true"),
+            no: n("Bool.false"),
+            ops,
+        }
+    }
+}
+impl Check<'_> {
+    pub(super) fn validate_nat(&self) -> R<()> {
+        let d = self.decl(self.prim.nat)?;
+        let Some(info) = self.p.ind(d.name) else {
+            invalid!("literal requires the natural numbers")
+        };
+        require!(
+            info.ctors == [self.prim.zero, self.prim.succ]
+                && info.params == 0
+                && info.indices == 0
+                && d.params == 0,
+            "invalid Nat shape"
+        );
+        Ok(())
+    }
+    pub(super) fn intern_big(&mut self, n: BigUint) -> R<V> {
+        if (n.bit_len() as u64) > arithmetic::MAX_BITS {
+            invalid!("numeral size limit");
+        }
+        if let Some(k) = n.to_u64() {
+            return Ok(self.v(Small(k)));
+        }
+        let idx = self.h.big.len() as u32;
+        self.h.big_bytes += n.bit_len().div_ceil(8);
+        self.h.big.push(n);
+        Ok(self.v(Big(idx)))
+    }
+    fn number(&mut self, x: V) -> R<Option<V>> {
+        let n = if self.budget == u64::MAX
+            && self.top(x) == 0
+            && self.h.memo[x as usize].wh == 0
+            && let Const(k, _) = self.node(x)
+            && matches!(self.p.get(k).map(|d| d.kind), Some(Kind::Def { .. }))
+            && let Some(t) = self.compute(x)?
+        {
+            t
+        } else {
+            self.whnf(x)?
+        };
+        Ok(match self.node(n) {
+            Small(_) | Big(_) => Some(n),
+            Const(k, _) if k == self.prim.zero => Some(self.v(Small(0))),
+            _ => None,
+        })
+    }
+    fn as_big(&self, n: V) -> BigUint {
+        match self.node(n) {
+            Small(x) => x.into(),
+            Big(i) => self.big(i).clone(),
+            _ => unreachable!(),
+        }
+    }
+    pub(super) fn boolean(&mut self, b: bool) -> R<V> {
+        let n = if b { self.prim.yes } else { self.prim.no };
+        let d = self.decl(n)?;
+        require!(matches!(d.kind, Kind::Ctor(_)), "expected Bool constructor");
+        Ok(self.v(Const(n, 0)))
+    }
+    fn big_op(&mut self, op: Op, a: V, b: V) -> R<V> {
+        let x = self.as_big(a);
+        let y = self.as_big(b);
+        let n = match op {
+            Add => x + y,
+            Sub => {
+                if x > y {
+                    x - y
+                } else {
+                    BigUint::zero()
+                }
+            }
+            Mul => arithmetic::multiply(&x, &y),
+            Div => {
+                if y.is_zero() {
+                    BigUint::zero()
+                } else {
+                    x / y
+                }
+            }
+            Mod => {
+                if y.is_zero() {
+                    x
+                } else {
+                    x % y
+                }
+            }
+            Pow => {
+                // The count must fit even when the base is 0 or 1.
+                let exp = y
+                    .to_u32()
+                    .and_then(|k| arithmetic::power_count(x.bit_len(), k))
+                    .ok_or_else(|| Error::invalid("Nat.pow limit"))?;
+                if x.is_zero() {
+                    BigUint::from(u8::from(exp == 0))
+                } else if x.bit_len() == 1 {
+                    x
+                } else {
+                    arithmetic::power(&x, exp)
+                }
+            }
+            Gcd => {
+                let (mut x, mut y) = (x, y);
+                while !y.is_zero() {
+                    let r = &x % &y;
+                    x = y;
+                    y = r
+                }
+                x
+            }
+            And => x & y,
+            Or => x | y,
+            Xor => x ^ y,
+            Shl if x.is_zero() => x,
+            Shl => {
+                let bits = y
+                    .to_u64()
+                    .and_then(|k| arithmetic::shift_count(x.bit_len(), k))
+                    .ok_or_else(|| Error::invalid("Nat.shiftLeft limit"))?;
+                x << (bits as usize)
+            }
+            Shr => match y.to_usize() {
+                Some(k) if (k as u64) < (x.bit_len() as u64) => x >> k,
+                _ => BigUint::zero(),
+            },
+            Beq => return self.boolean(x == y),
+            Ble => return self.boolean(x <= y),
+        };
+        self.intern_big(n)
+    }
+    pub(super) fn binary(&mut self, op: Op, a: V, b: V) -> R<V> {
+        let (Small(x), Small(y)) = (self.node(a), self.node(b)) else {
+            return self.big_op(op, a, b);
+        };
+        let r = match op {
+            Add => x.checked_add(y),
+            Sub => Some(x.saturating_sub(y)),
+            Mul => x.checked_mul(y),
+            Div => Some(x.checked_div(y).unwrap_or(0)),
+            Mod => Some(x.checked_rem(y).unwrap_or(x)),
+            Pow if y <= u32::MAX as u64 => x.checked_pow(y as u32),
+            Pow => None,
+            Gcd => {
+                let (mut x, mut y) = (x, y);
+                while y != 0 {
+                    (x, y) = (y, x % y)
+                }
+                Some(x)
+            }
+            And => Some(x & y),
+            Or => Some(x | y),
+            Xor => Some(x ^ y),
+            Shl => {
+                if y <= x.leading_zeros() as u64 && y < 64 {
+                    Some(x << y)
+                } else {
+                    None
+                }
+            }
+            Shr => Some(if y >= 64 { 0 } else { x >> y }),
+            Beq => return self.boolean(x == y),
+            Ble => return self.boolean(x <= y),
+        };
+        if let Some(z) = r {
+            Ok(self.v(Small(z)))
+        } else {
+            self.big_op(op, a, b)
+        }
+    }
+    pub(super) fn numeric(&self, v: V) -> bool {
+        let App(f, _, n) = self.node(v) else {
+            return false;
+        };
+        matches!(self.node(f),Const(k,0) if (n==1&&k==self.prim.succ)||(n==2&&self.prim.ops.contains_key(&k)))
+    }
+    pub(super) fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
+        let App(f, _, len) = self.node(v) else {
+            return Ok(None);
+        };
+        match (self.node(f), len) {
+            (Const(n, 0), 1) if n == self.prim.succ => {
+                let b = self.slice(v)[0];
+                let Some(y) = self.number(b)? else {
+                    return Ok(None);
+                };
+                if let Small(k) = self.node(y)
+                    && k != u64::MAX
+                {
+                    return Ok(Some(self.v(Small(k + 1))));
+                }
+                Ok(Some(self.intern_big(self.as_big(y) + 1u32)?))
+            }
+            (Const(n, 0), 2) => {
+                let a = self.slice(v)[0];
+                let b = self.slice(v)[1];
+                let Some(&op) = self.prim.ops.get(&n) else {
+                    return Ok(None);
+                };
+                let Some(x) = self.number(a)? else {
+                    return Ok(None);
+                };
+                let Some(y) = self.number(b)? else {
+                    return Ok(None);
+                };
+                Ok(Some(self.binary(op, x, y)?))
+            }
+            _ => Ok(None),
+        }
+    }
+    fn builtin(&mut self, name: &str, us: List) -> R<V> {
+        let n = self
+            .p
+            .names
+            .lookup(name)
+            .ok_or_else(|| Error::invalid(format!("missing primitive {name}")))?;
+        self.decl(n)?;
+        Ok(self.v(Const(n, us)))
+    }
+    pub(super) fn expand_literal(&mut self, v: V) -> R<V> {
+        let pred = match self.node(v) {
+            Small(0) => return Ok(self.v(Const(self.prim.zero, 0))),
+            Small(k) => self.v(Small(k - 1)),
+            Big(i) => self.intern_big(self.big(i) - 1u32)?,
+            Str(i) => {
+                let ch = self.builtin("Char", 0)?;
+                let of_nat = self.builtin("Char.ofNat", 0)?;
+                let level = self.h.levels.lists.intern(&[0]);
+                let nil = self.builtin("List.nil", level)?;
+                let cons = self.builtin("List.cons", level)?;
+                let mk = self.builtin("String.ofList", 0)?;
+                let mut tail = self.app(nil, ch);
+                for c in self.p.strings[i as usize].chars().rev() {
+                    let n = self.v(Small(c as u64));
+                    let value = self.app(of_nat, n);
+                    tail = self.apps(cons, &[ch, value, tail]);
+                }
+                let s = self.app(mk, tail);
+                return self.whnf(s);
+            }
+            _ => return Ok(v),
+        };
+        let succ = self.v(Const(self.prim.succ, 0));
+        Ok(self.app(succ, pred))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bool_and_nat_program() -> Program {
+        let src = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"Nat"}}
+{"in":2,"str":{"pre":1,"str":"zero"}}
+{"in":3,"str":{"pre":1,"str":"succ"}}
+{"in":4,"str":{"pre":1,"str":"add"}}
+{"in":5,"str":{"pre":1,"str":"pow"}}
+{"in":6,"str":{"pre":0,"str":"Bool"}}
+{"in":7,"str":{"pre":6,"str":"false"}}
+{"in":8,"str":{"pre":6,"str":"true"}}
+{"in":9,"str":{"pre":0,"str":"Char"}}
+{"in":10,"str":{"pre":9,"str":"ofNat"}}
+{"in":11,"str":{"pre":0,"str":"List"}}
+{"in":12,"str":{"pre":11,"str":"nil"}}
+{"in":13,"str":{"pre":11,"str":"cons"}}
+{"in":14,"str":{"pre":0,"str":"String"}}
+{"in":15,"str":{"pre":14,"str":"ofList"}}
+{"in":16,"str":{"pre":0,"str":"opaqueNat"}}
+{"ie":0,"sort":0}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":5,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":6,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":7,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":8,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":9,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":10,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":11,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":12,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":13,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":14,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":15,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":16,"type":0}}
+"#;
+        let mut p = Program::decode(&src[..], src.len() as u64).unwrap();
+        // Mark Bool.false and Bool.true as constructors so boolean() accepts them.
+        for (i, name) in [7u32, 8u32].into_iter().enumerate() {
+            let idx = p.by_name[name as usize] as usize;
+            let cid = p.ctors.len() as u32;
+            p.ctors.push(Ctor {
+                induct: 6,
+                idx: i as u32,
+                params: 0,
+                fields: 0,
+            });
+            p.decls[idx].kind = Kind::Ctor(cid);
+        }
+        p
+    }
+
+    #[test]
+    fn all_binary_ops_agree_across_word_boundaries_and_evaluators() {
+        let p = bool_and_nat_program();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+
+        // Include zero, one, 32-bit/33-bit/63-bit/64-bit/65-bit/128-bit boundaries
+        // and lean-0017's 2^65 % (2^33 + 1) == 2^32 + 1.
+        let vals: Vec<BigUint> = vec![
+            BigUint::ZERO,
+            BigUint::ONE,
+            BigUint::from(2u32),
+            BigUint::from((1u64 << 31) - 1),
+            BigUint::from(1u64 << 32),
+            BigUint::from((1u64 << 32) + 1),
+            BigUint::from((1u64 << 33) + 1),
+            BigUint::from(1u64 << 63),
+            BigUint::from(u64::MAX),
+            BigUint::ONE << 64usize,
+            (BigUint::ONE << 64usize) + 1u32,
+            BigUint::ONE << 65usize,
+            (BigUint::ONE << 128usize) - 1u32,
+            BigUint::ONE << 128usize,
+        ];
+
+        // Explicit lean-0017 regression: 2^65 % (2^33 + 1) = 2^32 + 1.
+        let a65 = c.intern_big(BigUint::ONE << 65usize).unwrap();
+        let d33 = c.intern_big(BigUint::from((1u64 << 33) + 1)).unwrap();
+        let rem = c.binary(Mod, a65, d33).unwrap();
+        assert_eq!(c.as_big(rem), BigUint::from((1u64 << 32) + 1));
+
+        let ops = [
+            Add, Sub, Mul, Div, Mod, Gcd, Beq, Ble, And, Or, Xor, Shl, Shr, Pow,
+        ];
+        for x in &vals {
+            for y in &vals {
+                let vx = c.intern_big(x.clone()).unwrap();
+                let vy = c.intern_big(y.clone()).unwrap();
+                for &op in &ops {
+                    if matches!(op, Pow | Shl) && *y > BigUint::from(65u32) {
+                        continue;
+                    }
+                    let got_v = c.binary(op, vx, vy).unwrap();
+                    let mut m = compute::Machine::new(&c);
+                    let mx = m.bigint(x.clone()).unwrap();
+                    let my = m.bigint(y.clone()).unwrap();
+                    let got_m = m.op(op, mx, my).unwrap();
+                    match op {
+                        Beq | Ble => {
+                            let expected = if matches!(op, Beq) { x == y } else { x <= y };
+                            let want_name = if expected { c.prim.yes } else { c.prim.no };
+                            assert_eq!(c.node(got_v), Const(want_name, 0), "{op:?} {x} {y}");
+                            assert_eq!(got_m, compute::SYM | want_name, "{op:?} {x} {y}");
+                        }
+                        _ => {
+                            let bn = c.as_big(got_v);
+                            let mn = m.large(got_m).unwrap();
+                            assert_eq!(bn, mn, "general vs machine mismatch for {op:?}({x}, {y})");
+                            match op {
+                                Div => {
+                                    if y.is_zero() {
+                                        assert!(bn.is_zero());
+                                    } else {
+                                        let rv = c.binary(Mod, vx, vy).unwrap();
+                                        let r = c.as_big(rv);
+                                        assert!(r < *y);
+                                        assert_eq!(&bn * y + r, *x);
+                                    }
+                                }
+                                Mod if y.is_zero() => assert_eq!(bn, *x),
+                                Gcd => {
+                                    if y.is_zero() {
+                                        assert_eq!(bn, *x);
+                                    } else if x.is_zero() {
+                                        assert_eq!(bn, *y);
+                                    } else {
+                                        assert!((x % &bn).is_zero() && (y % &bn).is_zero());
+                                        let rev_v = c.binary(Gcd, vy, vx).unwrap();
+                                        let rev = c.as_big(rev_v);
+                                        assert_eq!(bn, rev);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduce_nat_handles_succ_overflow_partial_apps_and_non_literals() {
+        let p = bool_and_nat_program();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+
+        // Nat.succ Nat.zero -> 1; Nat.succ u64::MAX -> Big(2^64).
+        let succ = c.v(Const(c.prim.succ, 0));
+        let zero = c.v(Const(c.prim.zero, 0));
+        let one = c.app(succ, zero);
+        assert_eq!(c.reduce_nat(one).unwrap(), Some(c.v(Small(1))));
+
+        let max_u64 = c.v(Small(u64::MAX));
+        let wrap = c.app(succ, max_u64);
+        let next = c.reduce_nat(wrap).unwrap().unwrap();
+        assert_eq!(c.as_big(next), BigUint::ONE << 64usize);
+
+        // Partial application of Nat.add stays stuck.
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let three = c.v(Small(3));
+        let partial = c.app(add, three);
+        assert_eq!(c.reduce_nat(partial).unwrap(), None);
+
+        // Non-literal operand in Nat.pow stays stuck (lean-0022).
+        let pow = c.v(Const(p.names.lookup("Nat.pow").unwrap(), 0));
+        let sym = c.v(Const(p.names.lookup("opaqueNat").unwrap(), 0));
+        let two = c.v(Small(2));
+        let stuck_pow = c.apps(pow, &[sym, two]);
+        assert_eq!(c.reduce_nat(stuck_pow).unwrap(), None);
+
+        // validate_nat rejects a non-inductive Nat.
+        let err = c.validate_nat().unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+        assert!(
+            err.to_string()
+                .contains("literal requires the natural numbers")
+        );
+
+        // intern_big rejects numerals above MAX_BITS (lean-0015).
+        let too_big = BigUint::ONE << (arithmetic::MAX_BITS as usize);
+        let err = c.intern_big(too_big).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+        assert!(err.to_string().contains("numeral size limit"));
+    }
+
+    #[test]
+    fn expand_literal_handles_zero_small_big_and_utf8_strings() {
+        let mut p = bool_and_nat_program();
+        p.strings.push("".into());
+        p.strings.push("π🌱".into());
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+
+        // 0 -> Nat.zero; 5 -> Nat.succ 4; 2^64 -> Nat.succ u64::MAX.
+        let z = c.v(Small(0));
+        let want_z = c.v(Const(c.prim.zero, 0));
+        assert_eq!(c.expand_literal(z).unwrap(), want_z);
+        let five = c.v(Small(5));
+        let succ = c.v(Const(c.prim.succ, 0));
+        let four = c.v(Small(4));
+        let want_five = c.app(succ, four);
+        assert_eq!(c.expand_literal(five).unwrap(), want_five);
+        let two64 = c.intern_big(BigUint::ONE << 64usize).unwrap();
+        let max_u64 = c.v(Small(u64::MAX));
+        let want_two64 = c.app(succ, max_u64);
+        assert_eq!(c.expand_literal(two64).unwrap(), want_two64);
+
+        // Empty and multi-byte UTF-8 string expansion into String.ofList [Char.ofNat ...].
+        let s_empty = c.v(Str(0));
+        let expanded_empty = c.expand_literal(s_empty).unwrap();
+        let of_list = c.v(Const(p.names.lookup("String.ofList").unwrap(), 0));
+        assert_eq!(c.head(expanded_empty), of_list);
+
+        let s_utf8 = c.v(Str(1));
+        let expanded_utf8 = c.expand_literal(s_utf8).unwrap();
+        assert_eq!(c.head(expanded_utf8), of_list);
+        assert_ne!(expanded_empty, expanded_utf8);
+        // Inspect the two Unicode scalar values: 'π' = 960, '🌱' = 127793.
+        let list = c.slice(expanded_utf8)[0];
+        let cons = p.names.lookup("List.cons").unwrap();
+        assert!(matches!(c.node(c.head(list)), Const(k, _) if k == cons));
+        let first_char = c.slice(list)[1];
+        let first_val = c.slice(first_char)[0];
+        let want_pi = c.v(Small('π' as u64));
+        assert_eq!(first_val, want_pi);
+        let tail = c.slice(list)[2];
+        let second_char = c.slice(tail)[1];
+        let second_val = c.slice(second_char)[0];
+        let want_seedling = c.v(Small('🌱' as u64));
+        assert_eq!(second_val, want_seedling);
+    }
+}
