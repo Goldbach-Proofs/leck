@@ -4,11 +4,13 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 pub type E = u32;
-// The top bit denotes dependence on universe parameters. A saturated
-// low mask conservatively denotes an arbitrary set of bound variables.
+// OPEN_LEVELS marks universe parameters. HIGH represents all slots that
+// do not fit in the low bits. Passing a binder shifts HIGH into the low
+// mask as well as retaining it, so unknown dependencies are never lost.
 pub type Uses = u16;
 pub const OPEN_LEVELS:Uses = 1<<(Uses::BITS-1);
 pub const BVAR_MASK:Uses = OPEN_LEVELS-1;
+pub const HIGH:Uses = OPEN_LEVELS>>1;
 pub type Name = u32;
 pub type U = u32;
 pub type List = u32;

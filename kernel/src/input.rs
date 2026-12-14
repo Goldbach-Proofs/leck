@@ -62,7 +62,7 @@ impl Reader {
  #[inline(always)]
  fn add_expr(&mut self,i:u32,x:Expr)->R<()> {
     let join=|a:Uses,b:Uses|a|b;
-    let bind=|v:Uses|if v&BVAR_MASK==BVAR_MASK{v}else{(v&OPEN_LEVELS)|((v&BVAR_MASK)>>1)};
+    let bind=|v:Uses|(v&(OPEN_LEVELS|HIGH))|((v&BVAR_MASK)>>1);
     let usage=|v:E|self.p.uses[v as usize];
     let (a,b)=(x.a(),x.b());
     let usage=match x.tag(){
@@ -70,7 +70,7 @@ impl Reader {
         PI|LAM=>join(usage(a),bind(usage(b))),
         LET=>{let (ty,arg)=self.p.lets[a as usize];join(join(usage(ty),usage(arg)),bind(usage(b)))}
         PROJ=>usage(b),
-        BVAR=>if b<Uses::BITS-2{1<<b}else{BVAR_MASK},
+        BVAR=>if b<Uses::BITS-2{1<<b}else{HIGH},
         CONST=>Uses::from(self.p.lists.get(b).iter().any(|&l|self.p.level_open[l as usize]))*OPEN_LEVELS,
         SORT=>Uses::from(self.p.level_open[b as usize])*OPEN_LEVELS,
         _=>0

@@ -147,14 +147,14 @@ impl Machine<'_>{
             if matches!(op,Shl)&&y<=1<<31{
                 return self.digits(shift(x.as_words(),y as u32))
             }
-            if matches!(op,Mul)&&y>1&&let Ok(y)=Word::try_from(y){
-                return self.digits(times_word(x.as_words(),y))
+            if matches!(op,Mul)&&y>1{
+                return self.digits(times_word(x.as_words(),Word::try_from(y).ok()?))
             }
             return None
         }
         if matches!(op,Mul)&&let Some((y,0))=self.wide_ref(b)&&let Some(x)=self.small(a)
-            &&y.bit_len()>=2048&&x>1&&let Ok(x)=Word::try_from(x){
-            return self.digits(times_word(y.as_words(),x))
+            &&y.bit_len()>=2048&&x>1{
+            return self.digits(times_word(y.as_words(),Word::try_from(x).ok()?))
         }
         let (x,s)=self.wide_ref(a)?;
         let (y,t)=self.wide_ref(b)?;

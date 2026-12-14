@@ -67,7 +67,7 @@ impl Check<'_>{
  fn as_big(&self,n:V)->BigUint{
     match self.node(n){
         Small(x)=>x.into(),
-        Big(i)=>self.h.big[i as usize].clone(),
+        Big(i)=>self.big(i).clone(),
         _=>unreachable!()
     }
  }
@@ -151,7 +151,7 @@ impl Check<'_>{
     let pred=match self.node(v){
         Small(0)=>return Ok(self.v(Const(self.prim.zero,0))),
         Small(k)=>self.v(Small(k-1)),
-        Big(i)=>self.intern_big(&self.h.big[i as usize]-1u32)?,
+        Big(i)=>self.intern_big(self.big(i)-1u32)?,
         Str(i)=>{
             let ch=self.builtin("Char",0)?;
             let of_nat=self.builtin("Char.ofNat",0)?;

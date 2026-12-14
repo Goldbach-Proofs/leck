@@ -120,7 +120,7 @@ impl<'a> Machine<'a>{
  // the slots it reads, it need not retain the values of the other slots.
  // Union masks when closures share a tail before evacuating that tail.
  fn mask(&mut self,e:E,depth:u8)->u32{
-    if self.p.uses[e as usize]&BVAR_MASK!=BVAR_MASK{return (self.p.uses[e as usize]&BVAR_MASK)as u32}
+    if self.p.uses[e as usize]&HIGH==0{return (self.p.uses[e as usize]&BVAR_MASK)as u32}
     if depth==0{return u32::MAX}
     if let Some(&m)=self.mask_cache.get(&e){return m}
     let x=self.p.expr(e);
@@ -386,7 +386,8 @@ impl<'a> Machine<'a>{
     let r=match c.node(v){
         Str(i)=>self.string(i)?,
         Small(n)=>self.num(n),
-        Big(i)=>self.bigint(c.h.big[i as usize].clone())?,
+        Big(i) if i&ABS!=0=>self.alloc(Cell::Big(i)),
+        Big(i)=>self.bigint(c.big(i).clone())?,
         Const(n,_)=>SYM|n,
         App(f,..)=>{
             let mut t=self.input(c,f,cache,envs,depth+1)?;
@@ -453,7 +454,7 @@ impl<'a> Machine<'a>{
         CONST=>Some(SYM|term.a()),
         _ if self.p.uses[e as usize]==0=>Some(self.shared(e)),
         _ if self.p.uses[e as usize]&BVAR_MASK==0=>Some(self.alloc(Cell::Thunk(e,0))),
-        APP if self.p.uses[e as usize] & OPEN_LEVELS==0 && self.p.uses[e as usize].count_ones()<=3 => {
+        APP if self.p.uses[e as usize] & (OPEN_LEVELS|HIGH)==0 && self.p.uses[e as usize].count_ones()<=3 => {
             let mut key=[e,0,0,0];
             let mut mask=self.p.uses[e as usize];
             let mut k=1;

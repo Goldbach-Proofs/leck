@@ -27,7 +27,7 @@ impl Check<'_>{
         (Let(d,x,t),Let(e,y,u))=>self.same_syntax(d,e)?&&self.same_syntax(x,y)?&&self.same_syntax(t,u)?,
         (Proj(n,i,x),Proj(m,j,y))=>n==m&&i==j&&self.same_syntax(x,y)?,
         (Str(m),Str(n))=>self.p.strings[m as usize]==self.p.strings[n as usize],
-        (Big(m),Big(n))=>self.h.big[m as usize]==self.h.big[n as usize],
+        (Big(m),Big(n))=>self.big(m)==self.big(n),
         _=>false,
     };
     self.depth-=1;Ok(ok)
@@ -119,7 +119,7 @@ impl Check<'_>{
             (Sort(l),Sort(r))=>return self.h.levels.eq(l,r),
             (Pi(d,s),Pi(e,t))|(Lam(d,s),Lam(e,t))=>return self.eq_binders(d,s,e,t),
             (Small(i),Small(j))=>return Ok(i==j),
-            (Big(i),Big(j))=>return Ok(self.h.big[i as usize]==self.h.big[j as usize]),
+            (Big(i),Big(j))=>return Ok(self.big(i)==self.big(j)),
             (Str(i),Str(j))=>return Ok(self.p.strings[i as usize]==self.p.strings[j as usize]),
             // There is no competing unfolding for a common inductive
             // type constructor. A speculative check here would interrupt

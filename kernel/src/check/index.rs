@@ -1,6 +1,6 @@
 //! Small hash tables for one bounded-lived checker heap. Hashes and cache
 //! tags are lookup hints only. A hit always compares the full key.
-use super::{Binding,Val,V};
+use super::{Val,V};
 use super::Val::*;
 
 pub(super) trait Fingerprint: Eq{
@@ -17,11 +17,6 @@ pub(super) fn mix(x:u32,y:u32)->u32{
     fold(x,y).wrapping_mul(0x85eb_ca6b)
 }
 
-impl Fingerprint for Binding{
-    #[inline(always)]fn fingerprint(self)->u32{
-        mix(self.tail,self.slot.wrapping_add(self.sub.wrapping_mul(0xdaba_0b6b)))
-    }
-}
 impl Fingerprint for Val{
     #[inline(always)]fn fingerprint(self)->u32{
         let (x,y)=match self{

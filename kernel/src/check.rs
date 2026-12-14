@@ -39,7 +39,7 @@ enum Val {
 }
 use Val::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Binding {tail: Env, slot: V, sub:u32,jump:u32}
+struct Binding {tail: Env, slot: V, sub:u32,jump:u32, pad:Env, top:u32}
 
 #[derive(Clone,Copy,Debug,Default)]
 struct Memo {
@@ -56,9 +56,12 @@ struct Heap {
     memo:Vec<Memo>,
     ids:Index,
     env:Vec<Binding>,
-    env_top:Vec<u32>,
+
     roots:Vec<Env>,
-    free:Map<E,u128>,
+    // The free slot mask is a property of the raw expression alone, so
+    // this bounded table can survive a heap clear. Tag 0 means empty.
+    free:Vec<(E,u128)>,
+    free_budget:u32,
     eids:Index,
     eval:ValueCache,
     replaced:Map<(V,V,V),V>,
@@ -71,7 +74,7 @@ struct Heap {
 }
 impl Heap {
     fn new()->Self{
-        let mut s=Self{levels:Levels::new(),..Self::default()};
+        let mut s=Self{levels:Levels::new(),free:vec![(0,0);1<<15],..Self::default()};
         s.init();
         s
     }
@@ -82,8 +85,8 @@ impl Heap {
         s.ids.insert(&s.val,Sort(0));
         s.val.push(Sort(0));s.memo.push(Memo::default());
         s.roots.push(0);
-        s.env_top.push(0);
-        s.env.push(Binding{tail:0, slot:0, jump:0, sub:0});
+
+        s.env.push(Binding{tail:0, slot:0, jump:0, sub:0,pad:0,top:0});
     }
     fn clear(&mut self){
         // Reuse ordinary tables, but give back the large buffers after
@@ -92,10 +95,10 @@ impl Heap {
             *self=Self::new();
             return
         }
-        self.env_top.clear(); self.env.clear();
+         self.env.clear();
         self.val.clear(); self.memo.clear();
         self.ids.clear(); self.eids.clear(); self.eval.clear();
-        self.roots.clear(); self.args.clear(); self.free.clear(); self.replaced.clear();
+        self.roots.clear(); self.args.clear();  self.replaced.clear();
         self.big_bytes=0; self.big.clear(); self.equal.clear(); self.checked_binders.clear();
         self.levels=Levels::new(); self.unique=0;
         self.init();
@@ -204,6 +207,11 @@ impl Program {
 }
 
 impl Check<'_>{
+ // Big-index bit 31 selects a read-only numeral in the source arena.
+ // Computed numerals live in this worker and cannot cross a heap clear.
+ #[inline]fn big(&self,i:u32)->&BigUint{
+    if i&ABS!=0 {&self.p.big[(i&!ABS)as usize]}else{&self.h.big[i as usize]}
+ }
  #[inline]fn node(&self,v:V)->Val{self.h.val[v as usize]}
  #[inline]fn v(&mut self,t:Val)->V{
     if let Some(v)=self.h.ids.insert(&self.h.val,t){return v}
@@ -233,6 +241,10 @@ impl Check<'_>{
  // Applications carry their whole spine. Interning one call avoids
  // constructing and then immediately taking apart its partial applications.
  fn spine(&mut self,f:V,xs:&[V])->V{
+    self.reg(f,xs)
+ }
+ #[inline(always)]
+ fn reg(&mut self,f:V,xs:&[V])->V{
     let mut hash=f;
     for &x in xs{ hash=index::fold(hash,x); }
     let n=xs.len()as u32;
@@ -255,7 +267,7 @@ impl Check<'_>{
  }
  #[inline]fn top(&self,v:V)->u32 {self.h.memo[v as usize].top}
  #[inline]fn scope_top(&self,s:Scope)->u32{
-    if s.0&ABS!=0 {merge(self.top(s.1),self.top(s.0&!ABS))} else {self.h.env_top[s.1 as usize]}
+    if s.0&ABS!=0 {merge(self.top(s.1),self.top(s.0&!ABS))} else {self.h.env[s.1 as usize].top}
  }
  // A common fresh local must avoid both operands as well as the domain.
  #[inline]fn eigen(&mut self,domain:V,top:u32)->V{
@@ -275,14 +287,14 @@ impl Check<'_>{
  #[inline]
  fn binding(&mut self,b:Binding)->Env{
     let id=self.h.env.len() as Env;
-    self.h.env_top.push(merge(self.h.env_top[b.tail as usize],self.top(b.slot)));
+
     self.h.env.push(b);id
  }
  fn root(&mut self,params:List,us:List)->Env{
     if params==0&&us==0 {return 0}
     let sub=self.h.levels.bind(params,us);
     if self.h.roots.len()<=sub as usize{
-        let env=self.binding(Binding{tail:0,slot:0,jump:0,sub});
+        let env=self.binding(Binding{tail:0,slot:0,jump:0,sub,pad:0,top:0});
         self.h.roots.resize(sub as usize+1,0);
         self.h.roots[sub as usize]=env;
         return env
@@ -294,15 +306,22 @@ impl Check<'_>{
     (args,self.root(d.params,args))
  }
  #[inline]fn push(&mut self,env:Env,x:V)->Env{
+    // The placeholder extension is especially common. Keep its exact
+    // child on its parent instead of probing the general environment index.
+    if x==1{
+        let v=self.h.env[env as usize].pad;if v!=0{return v}
+    }else{
     let key=u64::from(x)|(u64::from(env)<<32);
     let hash=(key.wrapping_mul(0x9e3779b97f4a7c15)>>32)as u32;
     let nodes=&self.h.env;
     if let Some(id)=self.h.eids.register(nodes.len(),hash,|i|nodes[i].tail==env&&nodes[i].slot==x){return id}
+    }
     // Keep one four-binder skip link. Empty environments link to zero.
     let rows=&self.h.env;
     let parent=rows[env as usize];
     let jump=rows[rows[parent.tail as usize].tail as usize].tail;
-    let b=Binding{tail:env,slot:x,sub:parent.sub,jump};
+    let b=Binding{tail:env,slot:x,sub:parent.sub,jump,pad:0,top:merge(parent.top,self.top(x))};
+    if x==1{self.h.env[env as usize].pad=self.h.env.len()as u32;}
     self.binding(b)
  }
  #[inline]fn extend(&mut self,env:Env,x:V,body:E)->Env{
@@ -346,9 +365,16 @@ impl Check<'_>{
  }
  fn free_mask(&mut self,e:E,depth:u16)->u128{
     let small=self.p.uses[e as usize]&BVAR_MASK;
-    if small!=BVAR_MASK{return small as u128}
+    if small&HIGH==0{return small as u128}
     if depth==0{return u128::MAX}
-    if let Some(&m)=self.h.free.get(&e){return m}
+    // Collisions in a small direct-mapped table can turn an otherwise
+    // linear traversal of a DAG into repeated tree walks. Exhaustion just
+    // keeps the complete environment, never drops a necessary binding.
+    if self.h.free_budget==0{return u128::MAX}
+    self.h.free_budget-=1;
+    let bucket=(e&32767)as usize;
+    let (prior,m)=self.h.free[bucket];
+    if prior==e+1{return m}
     let node=self.p.expr(e);
     let (a,b)=(node.a(),node.b());
     let outer=|m|if m==u128::MAX{m}else{m>>1};
@@ -363,7 +389,7 @@ impl Check<'_>{
         }
         _=>0
     };
-    self.h.free.insert(e,mask);
+    self.h.free[bucket]=(e+1,mask);
     mask
  }
  fn capture(&mut self,e:E,env:Env)->R<Scope>{
@@ -373,7 +399,7 @@ impl Check<'_>{
     let sub=if needs>=OPEN_LEVELS{top.sub}else{0};
     let mut scope=self.h.roots[sub as usize];
     if top.slot==0||needs&BVAR_MASK<2{return Ok(Scope(e,scope))}
-    let mask=if needs&BVAR_MASK==BVAR_MASK{self.free_mask(e,192)}else{(needs&BVAR_MASK)as u128};
+    let mask=if needs&HIGH!=0{self.h.free_budget=4096;self.free_mask(e,192)}else{(needs&BVAR_MASK)as u128};
     if mask==u128::MAX{return Ok(Scope(e,env))}
     let mut fields=mask>>1;
     let mut old=env;
@@ -396,26 +422,29 @@ impl Check<'_>{
  }
  #[inline(always)]
  fn eval(&mut self,e:E,env:Env)->R<V>{
-    let usage=self.p.uses[e as usize];
     let node=self.p.expr(e);
     if node.tag()==BVAR{return self.slot(env,node.b())}
-    let key=if usage==0{0}else if usage==OPEN_LEVELS{self.h.env[env as usize].sub}
-        else if usage.is_power_of_two(){self.slot(env,usage.trailing_zeros())?}
-        else{env};
+    let usage=self.p.uses[e as usize];
+    let key=if usage&BVAR_MASK!=0{env}else if usage==0{0}else{self.h.env[env as usize].sub};
     let cache=self.h.eval.get(e,key);if cache!=0{return Ok(cache)}
     self.evaluate(e,env,key,node)
+ }
+ #[inline(always)]
+ fn fixed<const N:usize>(&mut self,f:V,xs:&[V;N])->V{
+    if let App(..)=self.node(f){return self.apps(f,xs)}
+    self.reg(f,xs)
  }
  fn eval_call(&mut self,mut call:Expr,env:Env)->R<V>{
     let last=self.eval(call.b(),env)?;
     let mut p=self.p.expr(call.a());
-    if p.tag()!=APP{let f=self.eval(call.a(),env)?;return Ok(self.app(f,last))}
+    if p.tag()!=APP{let f=self.eval(call.a(),env)?;return Ok(self.fixed(f,&[last]))}
     let b=self.eval(p.b(),env)?;
     let mut f=p.a();
     p=self.p.expr(f);
-    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.apps(head,&[b,last]))}
+    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.fixed(head,&[b,last]))}
     let c=self.eval(p.b(),env)?;
     f=p.a();p=self.p.expr(f);
-    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.apps(head,&[c,b,last]))}
+    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.fixed(head,&[c,b,last]))}
     let mut stack=[0;16];
     stack[15]=last;stack[14]=b;stack[13]=c;call=p;
     for at in (0..13).rev(){
@@ -472,10 +501,7 @@ impl Check<'_>{
         NAT=>{
             let n=&self.p.big[b as usize];
             if let Some(k)=num_traits::ToPrimitive::to_u64(n){Small(k)}else{
-                let id=self.h.big.len() as u32;
-                self.h.big_bytes+=n.bit_len().div_ceil(8);
-                self.h.big.push(n.clone());
-                Big(id)
+                Big(b|ABS)
             }
         }
         STR=>Str(b),

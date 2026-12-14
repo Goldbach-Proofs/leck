@@ -14,7 +14,14 @@ mod order;
 pub fn replay_worker(input:impl Read,count:usize,jobs:usize)->R<Vec<crate::WorkerSpan>>{
     let origin=std::time::Instant::now();
     let (p,start)=decode(input,count)?;
-    p.check_from(jobs,start,origin)
+    let ready=std::time::Instant::now();
+    let result=p.check_from(jobs,start,origin);
+    if std::env::var_os("LECK_KERNEL_STATS").is_some(){
+        use dashu_base::BitTest;
+        let bytes:usize=p.big.iter().map(|v|v.bit_len().div_ceil(8)).sum();
+        eprintln!("stream local={count} trusted={start} expressions={} literal_bytes={bytes} decode_ms={} check_ms={}",p.expressions(),ready.duration_since(origin).as_millis(),ready.elapsed().as_millis());
+    }
+    result
 }
 
 struct Wire<I>(I);
