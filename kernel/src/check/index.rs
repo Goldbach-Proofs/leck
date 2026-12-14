@@ -8,12 +8,12 @@ pub(super) trait Fingerprint: Eq{
 }
 
 #[inline(always)]
-fn fold(x:u32,y:u32)->u32{
+pub(super) fn fold(x:u32,y:u32)->u32{
     x.wrapping_mul(0x9e37_79b1).rotate_left(11)^y
 }
 
 #[inline(always)]
-fn mix(x:u32,y:u32)->u32{
+pub(super) fn mix(x:u32,y:u32)->u32{
     fold(x,y).wrapping_mul(0x85eb_ca6b)
 }
 
@@ -25,7 +25,7 @@ impl Fingerprint for Binding{
 impl Fingerprint for Val{
     #[inline(always)]fn fingerprint(self)->u32{
         let (x,y)=match self{
-            App(f,a)=>(f,a),
+            App(..)=>unreachable!(),
             Pi(d,s)=>(fold(d,s.0)^0x172d_7111,s.1),
             Lam(d,s)=>(fold(d,s.0)^0x537a_dc47,s.1),
             Let(d,x,b)=>(fold(d,x)^0xed4e_7789,b),
@@ -58,19 +58,24 @@ impl Index{
         self.shift=shift
     }
 
+    pub fn clear(&mut self){ self.entries.fill(0) }
+
     // Insert a reference to the next element, or return an existing one.
     #[inline]
     pub(super) fn insert<T:Fingerprint+Copy>(&mut self,keys:&[T],k:T)->Option<u32>{
-        if keys.len()*4>=self.entries.len()*3{self.grow()}
-        let hash=k.fingerprint();
+        self.register(keys.len(),k.fingerprint(),|id|keys[id]==k)
+    }
+    #[inline]
+    pub(super) fn register(&mut self,len:usize,hash:u32,same:impl Fn(usize)->bool)->Option<u32>{
+        if len*4>=self.entries.len()*3{self.grow()}
         let mut pos=(hash>>self.shift)as usize;
         loop{
             let slot=self.entries[pos];
             if slot==0{
-                self.entries[pos]=u64::from(hash)|((keys.len()as u64)<<32);
+                self.entries[pos]=u64::from(hash)|((len as u64)<<32);
                 return None
             }
-            if slot as u32==hash&&keys[(slot>>32)as usize]==k{return Some((slot>>32)as u32)}
+            if slot as u32==hash&&same((slot>>32)as usize){return Some((slot>>32)as u32)}
             pos=(pos+1)&(self.entries.len()-1)
         }
     }
@@ -96,5 +101,6 @@ impl ValueCache{
         self.writes+=1;
         self.slots[Self::pos(a,b)]=(a,b,v)
     }
+    pub fn clear(&mut self){ self.slots.fill((0,0,0));self.writes=0 }
     pub(super) fn len(&self)->usize{self.writes}
 }

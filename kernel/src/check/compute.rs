@@ -9,6 +9,34 @@
 use super::*;
 use super::primitive::Op;
 use num_traits::{Zero,ToPrimitive};
+use std::borrow::Cow;
+mod bits;
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+type Call=(Name,T,T);
+
+// This table belongs to one immutable Program. Only a closed *source*
+// expression can identify the second argument across workers. Value
+// numbers, hashes and addresses are not stable across declarations.
+#[derive(Default)]
+pub(super) struct Naturals {
+    active:AtomicBool,
+    store:Mutex<(usize,Map<Call,Arc<BigUint>>)>,
+}
+impl Naturals{
+    fn get(&self,key:Call)->Option<Arc<BigUint>>{
+        if key.2&KIND!=RAW||!self.active.load(Ordering::Relaxed){return None}
+        self.store.lock().ok()?.1.get(&key).cloned()
+    }
+    fn save(&self,key:Call,n:&BigUint){
+        if key.2&KIND!=RAW{return}
+        let Ok(mut store)=self.store.lock()else{return};
+        let len=n.bit_len().div_ceil(8);
+        if store.0+len>128<<20||store.1.contains_key(&key){return}
+        store.0+=len;
+        store.1.insert(key,Arc::new(n.clone()));
+        self.active.store(true,Ordering::Relaxed);
+    }
+}
 
 type T=u32;
 const KIND:u32=3<<30;
@@ -20,7 +48,7 @@ const RAW:u32=3<<30;
 #[derive(Clone,Copy,Debug)]
 enum Cell{
     Thunk(E,T), Lam(E,T), App(T,T), Proj(u32,T), Data(Name,T), Slot(T,T),
-    Wide(u64), Big(u32), Shifted(T,u32), Alias(T), Moved(T), Busy, Empty,
+    Wide(u64), Big(u32), Saved(u32), Shifted(T,u32), Power(u32), Ones(u32), Inverted(T,u32), Alias(T), Moved(T), Busy, Empty,
 }
 #[derive(Debug,Clone,Copy)]
 enum Control { Atom(T), Code(E,T) }
@@ -29,7 +57,7 @@ use Control::{Atom,Code};
 #[derive(Debug,Clone,Copy)]
 enum Need {
     // Operators strict in a single argument.
-    Memo, Succ, Left(Op), Right(Op,T), Project(u32), Rec(u32), Quot, KLeft, KRight(T),
+    Memo, Observe(Name,T,T), Succ, Left(Op), Right(Op,T), Project(u32), Rec(u32), Quot, KLeft, KRight(T),
 }
 struct Frame {
     need:Need,
@@ -46,7 +74,12 @@ struct Machine<'a>{
     limit:u32,
     cells:Vec<Cell>,
     wide:Vec<Option<BigUint>>,
+    bit_buffer:Vec<dashu_int::Word>,
+    origins:Map<T,E>,
+    saved:Vec<Arc<BigUint>>,
+    naturals:&'a Naturals,
     big_bytes:usize,
+    byte_target:usize,
     threshold:usize,
     args:Vec<T>,
     frames:Vec<Frame>,
@@ -57,6 +90,10 @@ struct Machine<'a>{
     mask_cache:Map<E,u32>,
     closed:Map<E,T>,
     captures:Map<(E,T),T>,
+    calls:Map<(Name,T,T),T>,
+    retained:usize,
+    worth_sharing: Map<Name,()>,
+    observing: bool,
     last:Control,
     symbol:Name,
 }
@@ -71,15 +108,15 @@ fn forward(src:&mut [Cell],dest:&mut Vec<Cell>,t:&mut T) {
 impl<'a> Machine<'a>{
  fn new(c:&'a Check<'_>)->Self{
     Self{p:c.p,prim:&c.prim,limit:c.limit,cells:vec![Cell::Empty],
-        wide:Vec::new(),big_bytes:0,threshold:1<<20,args:Vec::new(),
-        frames:Vec::new(),base:0,update:0,fuel:0,gc_count:0,closed:Map::default(),captures:Map::default(),mask_cache:Map::default(),last:Atom(0),symbol:0}
+        wide:Vec::new(),bit_buffer:Vec::new(),origins:Map::default(),saved:Vec::new(),naturals:c.naturals,big_bytes:0,byte_target:80<<20,threshold:1<<20,args:Vec::new(),
+        frames:Vec::new(),base:0,update:0,fuel:0,gc_count:0,calls:Map::default(),retained:0,worth_sharing:Map::default(),observing:false,closed:Map::default(),captures:Map::default(),mask_cache:Map::default(),last:Atom(0),symbol:0}
  }
 
  // Environments are persistent linked lists. While a thunk must retain
  // the slots it reads, it need not retain the values of the other slots.
  // Union masks when closures share a tail before evacuating that tail.
  fn mask(&mut self,e:E,depth:u8)->u32{
-    if self.p.uses[e as usize]&127!=127{return (self.p.uses[e as usize]&127)as u32}
+    if self.p.uses[e as usize]&BVAR_MASK!=BVAR_MASK{return (self.p.uses[e as usize]&BVAR_MASK)as u32}
     if depth==0{return u32::MAX}
     if let Some(&m)=self.mask_cache.get(&e){return m}
     let x=self.p.expr(e);
@@ -106,10 +143,12 @@ impl<'a> Machine<'a>{
     todo.extend(self.args.iter().map(|&t|(t,ALL)));
     for f in &self.frames{
         todo.push((f.update,ALL));
+        if let Need::Observe(_,x,y)=f.need{todo.push((x,ALL));todo.push((y,ALL))}
         if let Need::Right(_,t)|Need::KRight(t)=f.need{todo.push((t,ALL))}
     }
     todo.push((self.update,ALL));
     for &t in self.closed.values(){todo.push((t,ALL))}
+    for (&(_,x,y),&v) in &self.calls{todo.extend([(x,ALL),(y,ALL),(v,ALL)])}
     for (&(_,x),&t) in &self.captures{todo.push((x,ALL));todo.push((t,ALL))}
     while let Some((x,m))=todo.pop(){
         if x==0||x&KIND!=0||m==0{continue}
@@ -126,7 +165,7 @@ impl<'a> Machine<'a>{
                 let m=self.mask(e,128);
                 todo.push((env,if m==ALL{m}else{m>>1}))
             }
-            Cell::Data(_,env)|Cell::Proj(_,env)|Cell::Alias(env)|Cell::Shifted(env,_)=>todo.push((env,ALL)),
+            Cell::Data(_,env)|Cell::Proj(_,env)|Cell::Alias(env)|Cell::Shifted(env,_)|Cell::Inverted(env,_)=>todo.push((env,ALL)),
             Cell::App(f,a)=>{todo.push((f,ALL));todo.push((a,ALL))}
             _=>{}
         }
@@ -150,15 +189,25 @@ impl<'a> Machine<'a>{
     for t in &mut self.args {forward(old,&mut live,t)}
     for f in &mut self.frames{
         forward(old,&mut live,&mut f.update);
+        if let Need::Observe(_,ref mut x,ref mut y)=f.need{forward(old,&mut live,x);forward(old,&mut live,y)}
         if let Need::Right(_,ref mut t)|Need::KRight(ref mut t)=f.need{forward(old,&mut live,t)}
     }
     forward(old,&mut live,&mut self.update);
-    for t in self.closed.values_mut(){forward(old,&mut live,t)}
+    self.origins.clear();
+    for (&e,t) in &mut self.closed{forward(old,&mut live,t);self.origins.insert(*t,e);}
     let mut new=Map::default();
     for ((e,mut x),mut t) in self.captures.drain(){
         forward(old,&mut live,&mut x);forward(old,&mut live,&mut t);new.insert((e,x),t);
     }
     self.captures=new;
+    let mut calls=Map::default();
+    for ((k,mut x,mut y),mut v) in self.calls.drain(){
+        forward(old,&mut live,&mut x);
+        forward(old,&mut live,&mut y);
+        forward(old,&mut live,&mut v);
+        calls.insert((k,x,y),v);
+    }
+    self.calls=calls;
     let mut i=1;
     while i<live.len(){
         let mut node=live[i];
@@ -166,13 +215,13 @@ impl<'a> Machine<'a>{
             Cell::Slot(x,y)|Cell::App(x,y)=>{forward(old,&mut live,x);forward(old,&mut live,y)}
             Cell::Thunk(_,x)|Cell::Lam(_,x)|Cell::Proj(_,x)|Cell::Data(_,x)|Cell::Alias(x)=>forward(old,&mut live,x),
             Cell::Big(k) if *k&ABS!=0=>{}
-            Cell::Shifted(x,_)=>forward(old,&mut live,x),
+            Cell::Shifted(x,_)|Cell::Inverted(x,_)=>forward(old,&mut live,x),
             Cell::Big(k)=>{
                 let x=self.wide[*k as usize].take()?;
-                bytes+=x.bits().div_ceil(8) as usize;
+                bytes+=(x.bit_len() as u64).div_ceil(8) as usize;
                 *k=big.len()as u32;big.push(Some(x));
             }
-            Cell::Wide(_)|Cell::Busy=>{}
+            Cell::Wide(_)|Cell::Busy|Cell::Saved(_)|Cell::Power(_)|Cell::Ones(_)=>{}
             Cell::Empty|Cell::Moved(_)=>return None,
         }
         live[i]=node;i+=1
@@ -194,6 +243,7 @@ impl<'a> Machine<'a>{
     self.cells=live;
     self.wide=big;
     self.big_bytes=bytes;
+    self.byte_target=(bytes*2).max(bytes+(80<<20));
     self.gc_count+=1;
     Some(())
  }
@@ -205,9 +255,9 @@ impl<'a> Machine<'a>{
  }
  fn bigint(&mut self,n:BigUint)->Option<T>{
     if let Some(k)=n.to_u64(){return Some(self.num(k))}
-    if n.bits()>1<<31{return None}
+    if (n.bit_len() as u64)>1<<31{return None}
     let i=self.wide.len()as u32;
-    self.big_bytes+=n.bits().div_ceil(8)as usize;
+    self.big_bytes+=(n.bit_len() as u64).div_ceil(8)as usize;
     self.wide.push(Some(n));
     Some(self.alloc(Cell::Big(i)))
  }
@@ -216,15 +266,19 @@ impl<'a> Machine<'a>{
     if t&KIND==0&&let Cell::Wide(n)=self.cells[t as usize]{return Some(n)}
     None
  }
+ fn operand(&self,t:T)->Option<Cow<'_,BigUint>>{
+    if let Some(x)=self.small(t){return Some(Cow::Owned(x.into()))}
+    let Some((x,shift))=self.wide_ref(t)else{return self.materialize_bits(t).map(Cow::Owned)};
+    Some(if shift==0{Cow::Borrowed(x)}else{Cow::Owned(x>>(shift as usize))})
+ }
  fn large(&self,t:T)->Option<BigUint>{
-    if let Some(n)=self.small(t){return Some(n.into())}
-    if t&KIND==0&&let Some((x,shift))=self.wide_ref(t){return Some(x>>shift)}
-    None
+    self.operand(t).map(Cow::into_owned)
  }
  #[inline]
  fn wide_ref(&self,t:T)->Option<(&BigUint,u32)>{
     if t&KIND!=0{return None}
     let (v,shift)=match self.cells[t as usize]{Cell::Shifted(k,offset)=>(k,offset),_=>(t,0)};
+    if let Cell::Saved(i)=self.cells[v as usize]{return Some((&self.saved[i as usize],shift))}
     let Cell::Big(i)=self.cells[v as usize]else{return None};
     let n=if i&ABS!=0{&self.p.big[(i&!ABS)as usize]}else{self.wide[i as usize].as_ref()?};
     Some((n,shift))
@@ -233,9 +287,17 @@ impl<'a> Machine<'a>{
  // allocating a copy of all more significant digits.
  #[inline]
  fn word(n:&BigUint,at:u32)->u64{
-    let mut digits=n.iter_u64_digits();
-    let lo=digits.nth((at/64)as usize).unwrap_or(0);
-    if at&63==0 {lo}else{(lo>>(at&63))|(digits.next().unwrap_or(0)<<(64-(at&63)))}
+    let data=n.as_words();
+    let bits=std::mem::size_of_val(&data[0])*8;
+    let start=at as usize/bits;
+    let skip=at as usize%bits;
+    let mut out=0u128;
+    for i in 0..(64+skip).div_ceil(bits){
+        if let Some(&word)=data.get(start+i){
+            out|=(word as u128)<<(bits*i);
+        }
+    }
+    (out>>skip)as u64
  }
  fn boolean(&self,yes:bool)->Option<T>{
     let n=if yes{self.prim.yes}else{self.prim.no};
@@ -261,12 +323,13 @@ impl<'a> Machine<'a>{
  }
  #[cold]fn op_big(&mut self,op:Op,a:T,b:T)->Option<T>{
     use Op::*;
+    if let Some(v)=self.bit_op(op,a,b){return Some(v)}
     if let (Some((x,offset)),Some(y))=(self.wide_ref(a),self.small(b)){
         match op{
             Shr=>{
-                if y>=x.bits()-u64::from(offset){return Some(NUM)}
+                if y>=(x.bit_len() as u64)-u64::from(offset){return Some(NUM)}
                 let shift=offset.checked_add(u32::try_from(y).ok()?)?;
-                if x.bits()-u64::from(shift)<=64{return Some(self.num(Self::word(x,shift)))}
+                if (x.bit_len() as u64)-u64::from(shift)<=64{return Some(self.num(Self::word(x,shift)))}
                 let id=if let Cell::Shifted(k,_)=self.cells[a as usize]{k}else{a};
                 return Some(self.alloc(Cell::Shifted(id,shift)))
             }
@@ -296,19 +359,20 @@ impl<'a> Machine<'a>{
             _=>{}
         }
     }
-    let x=self.large(a)?;let y=self.large(b)?;
+    let left=self.operand(a)?;let right=self.operand(b)?;
+    let (x,y)=(&*left,&*right);
     let z=match op {
         Add=>x+y, Sub=>if x<y{BigUint::zero()}else{x-y},Mul=>x*y,
         Div=>if y.is_zero(){BigUint::zero()}else{x/y},
-        Mod=>if y.is_zero(){x}else{x%y},
+        Mod=>if y.is_zero(){return Some(a)}else{x%y},
         Pow if x.is_zero()=>BigUint::from(u8::from(y.is_zero())),
-        Pow if x.bits()==1=>x,
-        Pow=>{let k=y.to_u32()?;if x.bits().saturating_mul(k as u64)>1<<31{return None}x.pow(k)}
-        Gcd=>{let(mut x,mut y)=(x,y);while !y.is_zero(){let r=&x%&y;x=y;y=r}x}
+        Pow if x.bit_len()==1=>return Some(a),
+        Pow=>{let k=y.to_u32()?;if (x.bit_len() as u64).saturating_mul(k as u64)>1<<31{return None}x.pow(k as usize)}
+        Gcd=>{let(mut x,mut y)=(left.into_owned(),right.into_owned());while !y.is_zero(){let r=&x%&y;x=y;y=r}x}
         And=>x&y,Or=>x|y,Xor=>x^y,
-        Shl if x.is_zero()=>x,
-        Shl=>{let k=y.to_u32()?;if k>1<<31{return None} x<<k},
-        Shr=>if let Some(k)=y.to_u64().filter(|&k|k<x.bits()){x>>k}else{BigUint::zero()},
+        Shl if x.is_zero()=>return Some(NUM),
+        Shl=>{let k=y.to_u32()?;if k>1<<31{return None} x<<(k as usize)},
+        Shr=>if let Some(k)=y.to_u64().filter(|&k|k<(x.bit_len() as u64)){x>>(k as usize)}else{BigUint::zero()},
         Beq=>return self.boolean(x==y),Ble=>return self.boolean(x<=y),
     };
     self.bigint(z)
@@ -324,10 +388,13 @@ impl<'a> Machine<'a>{
         Small(n)=>self.num(n),
         Big(i)=>self.bigint(c.h.big[i as usize].clone())?,
         Const(n,_)=>SYM|n,
-        App(f,a)=>{
-            let f=self.input(c,f,cache,envs,depth+1)?;
-            let a=self.input(c,a,cache,envs,depth+1)?;
-            self.alloc(Cell::App(f,a))
+        App(f,..)=>{
+            let mut t=self.input(c,f,cache,envs,depth+1)?;
+            for &arg in c.slice(v){
+                let a=self.input(c,arg,cache,envs,depth+1)?;
+                t=self.alloc(Cell::App(t,a));
+            }
+            t
         }
         Proj(_,i,x)=>{
             let v=self.input(c,x,cache,envs,depth+1)?;
@@ -364,7 +431,7 @@ impl<'a> Machine<'a>{
  fn shared(&mut self,e:E)->T{
     if let Some(&t)=self.closed.get(&e){return t}
     let t=self.alloc(Cell::Thunk(e,0));
-    if self.closed.len()<16384{self.closed.insert(e,t);}
+    if self.closed.len()<16384{self.closed.insert(e,t);self.origins.insert(t,e);}
     t
  }
  #[inline(always)]
@@ -385,7 +452,7 @@ impl<'a> Machine<'a>{
         NAT if term.a()==0=>Some(self.num(term.b()as u64)),
         CONST=>Some(SYM|term.a()),
         _ if self.p.uses[e as usize]==0=>Some(self.shared(e)),
-        _ if self.p.uses[e as usize]&127==0=>Some(self.alloc(Cell::Thunk(e,0))),
+        _ if self.p.uses[e as usize]&BVAR_MASK==0=>Some(self.alloc(Cell::Thunk(e,0))),
         APP if self.p.uses[e as usize].is_power_of_two() => {
             let v=self.slot(env,self.p.uses[e as usize].trailing_zeros())?;
             if self.same_atom(v,v) {
@@ -426,8 +493,10 @@ impl<'a> Machine<'a>{
     }else if let Some(f)=self.fields(t){f}
     else {
         let n=self.large(t)?;
-        let a=self.bigint(n-1u32)?;
-        (self.prim.succ,self.alloc(Cell::Slot(a,0)))
+        if n.is_zero(){(self.prim.zero,0)}else{
+            let a=self.bigint(n-1u32)?;
+            (self.prim.succ,self.alloc(Cell::Slot(a,0)))
+        }
     };
     let rule=r.rules.iter().find(|rule|rule.ctor==ctor)?;
     let mut e=rule.rhs;
@@ -464,7 +533,7 @@ impl<'a> Machine<'a>{
         && n==m && matches!(self.p.get(n).map(|d|d.kind),Some(Kind::Quot(1))) {
         return self.same_atom(a,b)
     }
-    if let (Some(a),Some(b))=(self.large(x),self.large(y)){return a==b}
+    if let (Some(a),Some(b))=(self.operand(x),self.operand(y)){return a==b}
     false
  }
  fn string(&mut self,id:u32)->Option<T>{
@@ -494,12 +563,42 @@ impl<'a> Machine<'a>{
     if v==SYM|self.prim.no{return Some(Scalar::Bool(false))}
     self.large(v).map(Scalar::Big)
  }
+ // Keep a bounded number of wide results of monomorphic functions.
+ // A hit requires an exact machine integer and either one shared data
+ // cell or one closed source expression.
+ // Aliases are followed only to values already forced by reduction.
+ // Once a definition has returned a large value, do not also retain
+ // intermediate results while computing the same function again.
+ fn deref(&self,mut t:T)->T{
+    while t&KIND==0{
+        if let Cell::Alias(x)=self.cells[t as usize]{t=x}else{break}
+    }
+    t
+ }
+ fn call_key(&self,k:Name,x:T,y:T)->Option<(Name,T,T)>{
+    let x=self.deref(x);
+    if x&KIND==NUM&&let Some(&e)=self.origins.get(&y){return Some((k,x,RAW|e))}
+    let y=self.deref(y);
+    if x&KIND==NUM && y&KIND==0&&matches!(self.cells[y as usize],Cell::Data(..)){
+        Some((k,x,y))
+    }else{None}
+ }
+ fn recall(&mut self,key:Call)->Option<T>{
+    if let Some(&v)=self.calls.get(&key){return Some(v)}
+    let n=self.naturals.get(key)?;
+    let i=self.saved.len() as u32;
+    self.saved.push(n);
+    let id=self.alloc(Cell::Saved(i));
+    self.calls.insert(key,id);
+    self.worth_sharing.insert(key.0,());
+    Some(id)
+ }
  fn run(&mut self,start:T,path:&mut Args,probe:bool)->Option<Scalar>{
     let mut next=Atom(start);
     'run:loop{
         self.fuel+=1;self.last=next;
         if (probe && self.fuel>120_000_000)||self.fuel>4_000_000_000 || self.frames.len()>8_000_000 || self.args.len()>12_000_000{return None}
-        if self.cells.len()>self.threshold||self.big_bytes>384<<20 {self.collect(&mut next)?;}
+        if self.cells.len()>self.threshold||self.big_bytes>self.byte_target {self.collect(&mut next)?;}
         let mut value=match next {
             Code(e,env)=>{
                 let x=self.p.expr(e);
@@ -515,7 +614,7 @@ impl<'a> Machine<'a>{
                     LAM=>{
                         if self.args.len()==self.base{return None}
                         let arg=self.args.pop()?;
-                        let ext=if self.p.uses[b as usize]&127==0{0}else{self.alloc(Cell::Slot(arg,env))};
+                        let ext=if self.p.uses[b as usize]&BVAR_MASK==0{0}else{self.alloc(Cell::Slot(arg,env))};
                         Code(b,ext)
                     }
                     LET=>{
@@ -550,6 +649,22 @@ impl<'a> Machine<'a>{
                 }else {
                     match d.kind{
                         Kind::Def{rhs,..}=>{
+                            if arity==2 && d.params==0{
+                                let x=self.args[self.base+1];
+                                let y=self.args[self.base];
+                                if (x&KIND==0||x&KIND==NUM) && y&KIND==0&&y!=0{
+                                    if let Some(key)=self.call_key(n,x,y) && let Some(v)=self.recall(key){
+                                        self.args.truncate(self.base);
+                                        next=Atom(v);
+                                        continue
+                                    }
+                                    if self.retained<96<<20 && !self.observing {
+                                        self.observing=self.worth_sharing.contains_key(&n);
+                                        self.frames.push(Frame{need:Need::Observe(n,x,y),base:self.base,update:self.update});
+                                        self.update=0;
+                                    }
+                                }
+                            }
                             next=if arity==0 && self.p.uses[rhs as usize]==0{Atom(self.shared(rhs))}else{Code(rhs,0)};
                             continue
                         }
@@ -620,7 +735,7 @@ impl<'a> Machine<'a>{
                     continue
                 }
                 Cell::Alias(v)=>{next=Atom(v);continue}
-                Cell::Data(..)|Cell::Big(_)|Cell::Wide(_)|Cell::Shifted(..)=>t,
+                Cell::Data(..)|Cell::Big(_)|Cell::Saved(_)|Cell::Wide(_)|Cell::Shifted(..)|Cell::Power(_)|Cell::Ones(_)|Cell::Inverted(..)=>t,
                 _=>return None,
             }
         };
@@ -646,6 +761,18 @@ impl<'a> Machine<'a>{
             self.update=frame.update;self.base=frame.base;
             match frame.need{
                 Need::Memo=>{}
+                Need::Observe(k,x,y)=>{
+                    self.observing=false;
+                    if value&KIND==0&&matches!(self.cells[value as usize],Cell::Big(_))
+                        && let Some((n,_))=self.wide_ref(value)
+                        && n.bit_len()>=32768 && n.bit_len()<=(4<<23) && self.retained<96<<20
+                        && let Some(key)=self.call_key(k,x,y){
+                        self.naturals.save(key,n);
+                        self.retained+=n.bit_len().div_ceil(8);
+                        self.worth_sharing.insert(k,());
+                        self.calls.insert(key,value);
+                    }
+                }
                 Need::KLeft=>{
                     let y=self.args[self.args.len()-5];
                     self.need(Need::KRight(value));
@@ -688,7 +815,7 @@ impl Check<'_>{
         eprintln!("compute fail tag {:?} {} symbol {} args {} cont {:?} frames {} fuel {}",vm.last,detail,self.p.names.display(vm.symbol),vm.args.len()-vm.base,vm.frames.last().map(|f|f.need),vm.frames.len(),vm.fuel);
     }
     if vm.fuel>500_000 && std::env::var_os("LECK_KERNEL_STATS").is_some(){
-        eprintln!("compute {} steps {} collections {} slots {} success",vm.fuel,vm.gc_count,vm.cells.len(),value.is_some());
+        eprintln!("compute {} steps {} collections {} slots {} cached {} shared {} success",vm.fuel,vm.gc_count,vm.cells.len(),vm.calls.len(),vm.saved.len(),value.is_some());
     }
     let r=match value {
         Some(Scalar::Number(n))=>self.v(Small(n)),

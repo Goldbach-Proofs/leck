@@ -48,9 +48,10 @@ impl Check<'_>{
     Ok(())
  }
  pub(super) fn from_big(&mut self,n:BigUint)->R<V>{
-    if n.bits()>8*1024*1024*1024{return Err(Error::unsupported("numeral size"))}
+    if (n.bit_len() as u64)>8*1024*1024*1024{return Err(Error::unsupported("numeral size"))}
     if let Some(k)=n.to_u64(){return Ok(self.v(Small(k)))}
     let idx=self.h.big.len()as u32;
+    self.h.big_bytes+=n.bit_len().div_ceil(8);
     self.h.big.push(n);Ok(self.v(Big(idx)))
  }
  fn number(&mut self,x:V)->R<Option<V>>{
@@ -83,11 +84,11 @@ impl Check<'_>{
         Add=>x+y,Sub=>if x>y{x-y}else{BigUint::zero()},Mul=>x*y,
         Div=>if y.is_zero(){BigUint::zero()}else{x/y},Mod=>if y.is_zero(){x}else{x%y},
         Pow if x.is_zero()=>BigUint::from(u8::from(y.is_zero())),
-        Pow if x.bits()==1=>x,
+        Pow if (x.bit_len() as u64)==1=>x,
         Pow=>{
             let exp=y.to_u32().ok_or_else(||Error::unsupported("large exponent"))?;
-            if x.bits().saturating_mul(exp as u64)>8*1024*1024*1024{return Err(Error::unsupported("power size"))}
-            x.pow(exp)
+            if (x.bit_len() as u64).saturating_mul(exp as u64)>8*1024*1024*1024{return Err(Error::unsupported("power size"))}
+            x.pow(exp as usize)
         }
         Gcd=>{let(mut x,mut y)=(x,y);while !y.is_zero(){let r=&x%&y;x=y;y=r}x}
         And=>x&y,Or=>x|y,Xor=>x^y,
@@ -97,7 +98,7 @@ impl Check<'_>{
             if bits>8usize*1024*1024*1024{return Err(Error::unsupported("large shift"))}
             x<<bits
         }
-        Shr=>match y.to_usize(){Some(k) if (k as u64)<x.bits()=>x>>k,_=>BigUint::zero()},
+        Shr=>match y.to_usize(){Some(k) if (k as u64)<(x.bit_len() as u64)=>x>>k,_=>BigUint::zero()},
         Beq=>return self.boolean(x==y),
         Ble=>return self.boolean(x<=y),
     };
@@ -119,23 +120,20 @@ impl Check<'_>{
     if let Some(z)=r{Ok(self.v(Small(z)))}else{self.big_op(op,a,b)}
  }
  pub(super) fn numeric(&self,v:V)->bool{
-    let App(f,_)=self.node(v) else{return false};
-    match self.node(f){
-        Const(k,0)=>k==self.prim.succ,
-        App(g,_)=>matches!(self.node(g),Const(k,0) if self.prim.ops.contains_key(&k)),
-        _=>false
-    }
+    let App(f,_,n)=self.node(v) else{return false};
+    matches!(self.node(f),Const(k,0) if (n==1&&k==self.prim.succ)||(n==2&&self.prim.ops.contains_key(&k)))
  }
  pub(super) fn reduce_nat(&mut self,v:V)->R<Option<V>>{
-    let App(f,b)=self.node(v) else{return Ok(None)};
-    match self.node(f){
-        Const(n,0) if n==self.prim.succ=>{
+    let App(f,_,len)=self.node(v) else{return Ok(None)};
+    match (self.node(f),len){
+        (Const(n,0),1) if n==self.prim.succ=>{
+            let b=self.slice(v)[0];
             let Some(y)=self.number(b)?else{return Ok(None)};
             if let Small(k)=self.node(y) && k!=u64::MAX{return Ok(Some(self.v(Small(k+1))))}
             Ok(Some(self.from_big(self.as_big(y)+1u32)?))
         }
-        App(g,a)=>{
-            let Const(n,0)=self.node(g) else{return Ok(None)};
+        (Const(n,0),2)=>{
+            let a=self.slice(v)[0];let b=self.slice(v)[1];
             let Some(&op)=self.prim.ops.get(&n)else{return Ok(None)};
             let Some(x)=self.number(a)?else{return Ok(None)};
             let Some(y)=self.number(b)?else{return Ok(None)};

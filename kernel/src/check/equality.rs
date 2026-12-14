@@ -9,7 +9,13 @@ impl Check<'_>{
     let ok=match (self.node(a),self.node(b)){
         (Const(l,u),Const(r,v))=>l==r && self.h.levels.same_args(u,v)?,
         (Sort(l),Sort(r))=>self.h.levels.eq(l,r)?,
-        (App(f,x),App(g,y))=>self.same_syntax(f,g)? && self.same_syntax(x,y)?,
+        (App(f,_,n),App(g,_,m))=>{
+            let mut ok=n==m&&self.same_syntax(f,g)?;
+            if ok{for i in 0..n as usize{
+                if !self.same_syntax(self.slice(a)[i],self.slice(b)[i])?{ok=false;break}
+            }}
+            ok
+        }
         (Lam(d,s),Lam(e,t))|(Pi(d,s),Pi(e,t))=>{
             if !self.same_syntax(d,e)?{false}else{
                 let x=if s.0&ABS!=0 {s.0&!ABS} else if t.0&ABS!=0 {t.0&!ABS} else {self.local(d)};
@@ -78,31 +84,20 @@ impl Check<'_>{
     if matches!(self.node(ty),Sort(_)){return Ok(false)}
     self.prop(ty)
  }
- fn eq_args(&mut self,mut a:V,mut b:V)->R<bool>{
-    let mut args:SmallVec<[(V,V);8]>=SmallVec::new();
-    while a!=b {
-        match (self.node(a),self.node(b)) {
-            (App(f,x),App(g,y))=>{
-                if x!=y {args.push((x,y))}
-                a=f;b=g;
-            }
-            (Const(n,u),Const(m,v)) if n==m && self.h.levels.same_args(u,v)?=>break,
-            (Proj(n,i,x),Proj(m,j,y)) if n==m && i==j=>{
-                if !self.eq(x,y)?{return Ok(false)}
-                break
-            }
+ fn eq_args(&mut self,a:V,b:V)->R<bool>{
+    let f=self.head(a);let g=self.head(b);
+    let n=self.slice(a).len();
+    if n!=self.slice(b).len(){return Ok(false)}
+    if f!=g{
+        match (self.node(f),self.node(g)){
+            (Const(k,u),Const(l,v)) if k==l&&self.h.levels.same_args(u,v)?=>{}
+            (Proj(k,i,x),Proj(l,j,y)) if k==l&&i==j&&self.eq(x,y)?=>{}
             _=>return Ok(false),
         }
     }
-    if args.len()>1 && self.budget==u64::MAX {
-        for &(x,y) in &args{
-            if let (Const(n,_),Const(m,_))=(self.node(x),self.node(y))
-                && n!=m && self.p.ctor(n).is_some() && self.p.ctor(m).is_some()
-                && !self.proof_argument(x)? && !self.eq(x,y)?{return Ok(false)}
-        }
-    }
-    for &(x,y) in args.iter().rev(){
-        if self.proof_argument(x)?{continue}
+    for i in 0..n{
+        let x=self.slice(a)[i];let y=self.slice(b)[i];
+        if x==y||self.proof_argument(x)?{continue}
         if !self.eq(x,y)?{return Ok(false)}
     }
     Ok(true)
@@ -126,6 +121,11 @@ impl Check<'_>{
             (Small(i),Small(j))=>return Ok(i==j),
             (Big(i),Big(j))=>return Ok(self.h.big[i as usize]==self.h.big[j as usize]),
             (Str(i),Str(j))=>return Ok(self.p.strings[i as usize]==self.p.strings[j as usize]),
+            // There is no competing unfolding for a common inductive
+            // type constructor. A speculative check here would interrupt
+            // closed computations, then repeat them in the general path.
+            (App(f,..),App(g,..)) if f==g && self.budget==u64::MAX &&
+                matches!(self.node(f), Const(k,_) if self.p.ind(k).is_some()) => return self.eq_args(a,b),
             (App(..),App(..)) if self.head(a)==self.head(b) && !matches!(self.node(self.head(a)),Lam(..)|Let(..)) &&
                 self.speculate(a,b,true)?==Some(true)=>return Ok(true),
             (Proj(n,i,x),Proj(m,j,y)) if n==m && i==j && self.speculate(x,y,false)?==Some(true)=>return Ok(true),

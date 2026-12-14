@@ -3,7 +3,8 @@
 //! A group can use exactly the preceding groups, plus the parts of an inductive
 //! block that have already become available.
 use crate::{Error,R,level::Levels,syntax::*};
-use num_bigint::BigUint;
+use dashu_int::UBig as BigUint;
+use dashu_base::BitTest;
 use rustc_hash::FxHashMap as Map;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicUsize,Ordering};
@@ -30,7 +31,7 @@ struct Scope(u32,u32);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 enum Val {
     Sort(U), Local(u32,V), Const(Name,List),
-    App(V,V), Pi(V,Scope), Lam(V,Scope),
+    App(V,u32,u32), Pi(V,Scope), Lam(V,Scope),
     Let(V,V,V), Proj(Name,u32,V),
     Small(u64), Big(u32), Str(u32),
 }
@@ -43,34 +44,59 @@ struct Memo {
     ty:V,
     core:V,
     wh:V,
-    head:V,
+    delta:V,
     top:u32,
 }
 #[derive(Default)]
 struct Heap {
     val:Vec<Val>,
+    args:Vec<V>,
     memo:Vec<Memo>,
     ids:Index,
     env:Vec<Binding>,
     env_top:Vec<u32>,
+    roots:Vec<Env>,
     free:Map<E,u128>,
     eids:Index,
     eval:ValueCache,
     replaced:Map<(V,V,V),V>,
     big:Vec<BigUint>,
+    big_bytes:usize,
     equal:Map<(V,V),bool>,
     checked_binders:Map<V,V>,
-    known:Map<V,V>,
     levels:Levels,
     unique:u32,
 }
 impl Heap {
     fn new()->Self{
         let mut s=Self{levels:Levels::new(),..Self::default()};
+        s.init();
+        s
+    }
+    fn init(&mut self){
+        let s=self;
         s.val.push(Sort(0));s.memo.push(Memo::default());
+        // Canonical closed placeholder in an unused slot.
+        s.ids.insert(&s.val,Sort(0));
+        s.val.push(Sort(0));s.memo.push(Memo::default());
+        s.roots.push(0);
         s.env_top.push(0);
         s.env.push(Binding{tail:0, slot:0, sub:0});
-        s
+    }
+    fn clear(&mut self){
+        // Reuse ordinary tables, but give back the large buffers after
+        // an unusually large declaration. No cached judgments survive.
+        if self.val.len()>700_000 || self.env.len()>1_400_000 {
+            *self=Self::new();
+            return
+        }
+        self.env_top.clear(); self.env.clear();
+        self.val.clear(); self.memo.clear();
+        self.ids.clear(); self.eids.clear(); self.eval.clear();
+        self.roots.clear(); self.args.clear(); self.free.clear(); self.replaced.clear();
+        self.big_bytes=0; self.big.clear(); self.equal.clear(); self.checked_binders.clear();
+        self.levels=Levels::new(); self.unique=0;
+        self.init();
     }
 }
 
@@ -79,6 +105,7 @@ struct Check<'a> {
     h:Heap,
     limit:u32,
     prim:primitive::Primitives,
+    naturals:&'a compute::Naturals,
     depth:u32,
     steps:u64,
     budget:u64,
@@ -92,6 +119,7 @@ impl Program {
     let count=self.groups.len();
     let chunk=if count<4096{1}else{6};
     let workers=jobs.clamp(1,256).min((count/32).max(1));
+    let naturals=compute::Naturals::default();
     thread::scope(|scope| {
         let mut joins=Vec::new();
         let prim=primitive::Primitives::new(self);
@@ -100,12 +128,13 @@ impl Program {
         for worker in 0..workers {
             let next=&next;let debug=debug.clone();
             let prim=prim.clone();
+            let naturals=&naturals;
             let t=thread::Builder::new().name(format!("kernel-{worker}")).stack_size(192*1024*1024)
               .spawn_scoped(scope,move ||->R<()>{
                  let mut stats_values=([0usize;7],0u64);
                  let stats=std::env::var_os("LECK_KERNEL_STATS").is_some();
                  let mut total=0u64;
-                 let mut check=Check{p:self,h:Heap::new(),limit:0,prim,depth:0,steps:0,budget:u64::MAX,trace};
+                 let mut check=Check{p:self,h:Heap::new(),naturals,limit:0,prim,depth:0,steps:0,budget:u64::MAX,trace};
                  loop{
                      let lo=next.fetch_add(chunk,Ordering::Relaxed);
                      if lo>=count {break}
@@ -126,11 +155,11 @@ impl Program {
                          }
                          total+=check.steps;
                          if stats && check.steps>=125000 {eprintln!("ST {} {} {}",check.steps,check.h.val.len(),self.names.display(decl.name))}
-                         if check.h.val.len()>350_000 || check.h.eval.len()>700_000 {
+                         if check.h.val.len()>350_000 || check.h.eval.len()>700_000 || check.h.big_bytes>24<<20 {
                             if stats {let h=&check.h;stats_values.1+=1;
-                                for (s,n) in stats_values.0.iter_mut().zip([h.val.len(),h.env.len(),h.eval.len(),h.unique as usize,h.equal.len(),h.known.len(),h.replaced.len()]){*s+=n}
+                                for (s,n) in stats_values.0.iter_mut().zip([h.val.len(),h.env.len(),h.eval.len(),h.unique as usize,h.equal.len(),h.args.len(),h.replaced.len()]){*s+=n}
                             }
-                            check.h=Heap::new()
+                            check.h.clear()
                          }
                      }
                  }
@@ -154,21 +183,48 @@ impl Check<'_>{
  #[inline]fn v(&mut self,t:Val)->V{
     if let Some(v)=self.h.ids.insert(&self.h.val,t){return v}
     let i=self.h.val.len() as V;
-    let head=if let App(f,_)=t {self.h.memo[f as usize].head}else{i};
     let top=match t {
         Local(i,ty)=>self.top(ty).max(i&!ABS),
-        App(a,b)=>self.top(a).max(self.top(b)),
+        App(..)=>unreachable!(),
         Proj(_,_,x)=>self.top(x),
         Pi(d,s)|Lam(d,s)=>self.top(d).max(self.scope_top(s)),
         Let(d,x,b)=>self.top(d).max(self.top(x)).max(self.top(b)),
         _=>0
     };
-    self.h.memo.push(Memo{head,top,..Default::default()});
+    self.h.memo.push(Memo{top,..Default::default()});
     self.h.val.push(t);
     i
  }
- #[inline]fn app(&mut self,a:V,b:V)->V{self.v(App(a,b))}
- fn apps(&mut self,mut f:V,xs:&[V])->V {for &x in xs {f=self.app(f,x)} f}
+ #[inline]fn app(&mut self,a:V,b:V)->V{self.apps(a,&[b])}
+ #[inline]fn apps(&mut self,f:V,xs:&[V])->V{
+    if xs.is_empty(){return f}
+    if let App(g,..)=self.node(f){
+        let mut args=self.args(f);
+        args.extend_from_slice(xs);
+        return self.spine(g,&args)
+    }
+    self.spine(f,xs)
+ }
+ // Applications carry their whole spine. Interning one call avoids
+ // constructing and then immediately taking apart its partial applications.
+ fn spine(&mut self,f:V,xs:&[V])->V{
+    let mut hash=f;
+    for &x in xs{ hash=index::fold(hash,x); }
+    let n=xs.len()as u32;
+    let vals=&self.h.val;
+    let args=&self.h.args;
+    let id=vals.len();
+    if let Some(v)=self.h.ids.register(id,index::mix(hash,n),|j|{
+        matches!(vals[j],App(g,start,k) if f==g && n==k && *xs==args[start as usize..(start+k)as usize])
+    }){return v}
+    let mut top=self.top(f);
+    for &x in xs{top=top.max(self.top(x))}
+    let start=self.h.args.len() as u32;
+    self.h.args.extend_from_slice(xs);
+    self.h.val.push(App(f,start,n));
+    self.h.memo.push(Memo{top,..Default::default()});
+    id as V
+ }
  fn local(&mut self,t:V)->V{
     self.h.unique+=1;self.v(Local(ABS|self.h.unique,t))
  }
@@ -192,8 +248,8 @@ impl Check<'_>{
     let Local(_,ty)=self.node(x) else{unreachable!()};
     self.v(Lam(ty,Scope(ABS|x,b)))
  }
- #[inline]fn binding(&mut self,b:Binding)->Env {
-    if let Some(v)=self.h.eids.insert(&self.h.env,b){return v}
+ #[inline]
+ fn binding(&mut self,b:Binding)->Env{
     let id=self.h.env.len() as Env;
     self.h.env_top.push(self.h.env_top[b.tail as usize].max(self.top(b.slot)));
     self.h.env.push(b);id
@@ -201,31 +257,47 @@ impl Check<'_>{
  fn root(&mut self,params:List,us:List)->Env{
     if params==0&&us==0 {return 0}
     let sub=self.h.levels.bind(params,us);
-    self.binding(Binding{tail:0,slot:0,sub})
+    if self.h.roots.len()<=sub as usize{
+        let env=self.binding(Binding{tail:0,slot:0,sub});
+        self.h.roots.resize(sub as usize+1,0);
+        self.h.roots[sub as usize]=env;
+        return env
+    }
+    self.h.roots[sub as usize]
  }
  fn fresh(&mut self,d:Decl)->(List,Env){
     let args=self.h.levels.fresh(self.p,d.params);
     (args,self.root(d.params,args))
  }
  #[inline]fn push(&mut self,env:Env,x:V)->Env{
-    self.binding(Binding{tail:env,slot:x,sub:self.h.env[env as usize].sub})
+    let key=u64::from(x)|(u64::from(env)<<32);
+    let hash=(key.wrapping_mul(0x9e3779b97f4a7c15)>>32)as u32;
+    let nodes=&self.h.env;
+    if let Some(id)=self.h.eids.register(nodes.len(),hash,|i|nodes[i].tail==env&&nodes[i].slot==x){return id}
+    let b=Binding{tail:env,slot:x,sub:self.h.env[env as usize].sub};
+    self.binding(b)
+ }
+ #[inline]fn extend(&mut self,env:Env,x:V,body:E)->Env{
+    match self.p.uses[body as usize]&BVAR_MASK{
+        0=>self.h.roots[self.h.env[env as usize].sub as usize],
+        mask if mask&1==0=>self.push(env,1),
+        _=>self.push(env,x)
+    }
  }
  fn inst(&mut self,s:Scope,arg:V)->R<V>{
     if s.0&ABS!=0 {return self.replace(s.1,s.0&!ABS,arg)}
-    let env=self.push(s.1,arg);
+    let env=self.extend(s.1,arg,s.0);
     self.eval(s.0,env)
  }
- #[inline]fn head(&self,v:V)->V{self.h.memo[v as usize].head}
- fn args(&self,mut e:V)->Args{
-    let mut a=Args::new();
-    while let App(f,x)=self.node(e){a.push(x);e=f}
-    a.reverse();
-    a
+ #[inline(always)]fn head(&self,v:V)->V{if let App(f,..)=self.node(v){f}else{v}}
+ #[inline]fn slice(&self,v:V)->&[V]{
+    if let App(_,start,n)=self.node(v){&self.h.args[start as usize..(start+n) as usize]}else{&[]}
  }
+ #[inline]fn args(&self,v:V)->Args{Args::from_slice(self.slice(v))}
  fn start(&mut self)->R<()>{
     self.steps+=1;
     if self.steps>=self.budget {return Err(Error::unsupported("speculation budget"))}
-    if self.steps>800_000_000 || self.depth>=65536 || self.h.val.len()>12_000_000 {
+    if self.steps>800_000_000 || self.depth>=65536 || self.h.val.len()>12_000_000 || self.h.args.len()>100_000_000 {
         return Err(Error::unsupported(format!("kernel work limit ({} values, {} steps, {} deep)",self.h.val.len(),self.steps,self.depth)))
     }
     self.depth+=1;Ok(())
@@ -237,18 +309,15 @@ impl Check<'_>{
  }
  #[inline]
  fn slot(&self,mut env:Env,i:u32)->R<V>{
-    for _ in 0..i {
-        let row=self.h.env[env as usize];
-        require!(row.slot!=0,"loose bound variable {i}");
-        env=row.tail
-    }
+    if i>=env{invalid!("loose bound variable {i}")}
+    for _ in 0..i {env=self.h.env[env as usize].tail}
     let v=self.h.env[env as usize].slot;
     require!(v!=0,"loose bound variable {i}");
     Ok(v)
  }
  fn free_mask(&mut self,e:E,depth:u16)->u128{
-    let small=self.p.uses[e as usize]&127;
-    if small!=127{return small as u128}
+    let small=self.p.uses[e as usize]&BVAR_MASK;
+    if small!=BVAR_MASK{return small as u128}
     if depth==0{return u128::MAX}
     if let Some(&m)=self.h.free.get(&e){return m}
     let node=self.p.expr(e);
@@ -269,34 +338,83 @@ impl Check<'_>{
     mask
  }
  fn capture(&mut self,e:E,env:Env)->R<Scope>{
+    if env==0{return Ok(Scope(e,0))}
     let needs=self.p.uses[e as usize];
-    if env==0{return Ok(Scope(e,env))}
-    let mask=self.free_mask(e,192);
+    let top=self.h.env[env as usize];
+    let sub=if needs>=OPEN_LEVELS{top.sub}else{0};
+    let mut scope=self.h.roots[sub as usize];
+    if top.slot==0||needs&BVAR_MASK<2{return Ok(Scope(e,scope))}
+    let mask=if needs&BVAR_MASK==BVAR_MASK{self.free_mask(e,192)}else{(needs&BVAR_MASK)as u128};
     if mask==u128::MAX{return Ok(Scope(e,env))}
-    let sub=if needs>=128{self.h.env[env as usize].sub}else{0};
-    let mut scope=if sub==0{0}else{self.binding(Binding{tail:0,slot:0,sub})};
     let mut fields=mask>>1;
     let mut old=env;
     let mut xs=Args::new();
+    let mut last=0;
     while fields!=0{
         let row=self.h.env[old as usize];
         require!(row.slot!=0,"escaping bound variable");
-        xs.push(if fields&1==0{self.v(Sort(0))}else{row.slot});
+        let slot=if fields&1==0{1}else{row.slot};
+        xs.push(slot);
+        if slot!=row.slot{last=xs.len();scope=row.tail}
         old=row.tail;fields>>=1
     }
-    for &x in xs.iter().rev(){scope=self.push(scope,x)}
+    if old!=self.h.roots[sub as usize]{
+        last=xs.len();
+        scope=self.h.roots[sub as usize]
+    }else if last==0{return Ok(Scope(e,env))}
+    for &x in xs[..last].iter().rev(){scope=self.push(scope,x)}
     Ok(Scope(e,scope))
  }
+ #[inline(always)]
  fn eval(&mut self,e:E,env:Env)->R<V>{
     let usage=self.p.uses[e as usize];
     let node=self.p.expr(e);
-    let (a,b)=(node.a(),node.b());
-    if node.tag()==BVAR{return self.slot(env,b)}
-    let key=if usage==0{0}else if usage==128{self.h.env[env as usize].sub}
+    if node.tag()==BVAR{return self.slot(env,node.b())}
+    let key=if usage==0{0}else if usage==OPEN_LEVELS{self.h.env[env as usize].sub}
         else if usage.is_power_of_two(){self.slot(env,usage.trailing_zeros())?}
-        else if usage==127&&self.free_mask(e,192).is_power_of_two(){let ix=self.free_mask(e,192).trailing_zeros();self.slot(env,ix)?}
         else{env};
     let cache=self.h.eval.get(e,key);if cache!=0{return Ok(cache)}
+    self.evaluate(e,env,key,node)
+ }
+ fn eval_call(&mut self,mut call:Expr,env:Env)->R<V>{
+    let last=self.eval(call.b(),env)?;
+    let mut p=self.p.expr(call.a());
+    if p.tag()!=APP{let f=self.eval(call.a(),env)?;return Ok(self.app(f,last))}
+    let b=self.eval(p.b(),env)?;
+    let mut f=p.a();
+    p=self.p.expr(f);
+    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.apps(head,&[b,last]))}
+    let c=self.eval(p.b(),env)?;
+    f=p.a();p=self.p.expr(f);
+    if p.tag()!=APP{let head=self.eval(f,env)?;return Ok(self.apps(head,&[c,b,last]))}
+    let mut stack=[0;16];
+    stack[15]=last;stack[14]=b;stack[13]=c;call=p;
+    for at in (0..13).rev(){
+        stack[at]=self.eval(call.b(),env)?;
+        let f=call.a();
+        call=self.p.expr(f);
+        if call.tag()!=APP{
+            let head=self.eval(f,env)?;
+            return Ok(self.apps(head,&stack[at..]))
+        }
+    }
+    let mut tail=Args::from_slice(&stack);
+    tail.reverse();
+    loop{
+        tail.push(self.eval(call.b(),env)?);
+        let f=call.a();
+        call=self.p.expr(f);
+        if call.tag()!=APP{
+            let head=self.eval(f,env)?;
+            tail.reverse();
+            return Ok(self.apps(head,&tail))
+        }
+        if tail.len()>1_000_000{return Err(Error::unsupported("excessive application spine"))}
+    }
+ }
+ #[inline(never)]
+ fn evaluate(&mut self,e:E,env:Env,key:Env,node:Expr)->R<V>{
+    let (a,b)=(node.a(),node.b());
     self.start()?;
     let val=match node.tag(){
         CONST=>{
@@ -307,7 +425,12 @@ impl Check<'_>{
             Const(a,us)
         }
         SORT=>Sort(self.h.levels.instantiate(self.p,b,self.h.env[env as usize].sub)?),
-        APP=>App(self.eval(a,env)?,self.eval(b,env)?),
+        APP=>{
+            let v=self.eval_call(node,env)?;
+            self.depth-=1;
+            self.h.eval.put(e,key,v);
+            return Ok(v)
+        }
         LAM=>Lam(self.eval(a,env)?,self.capture(b,env)?),
         PI=>Pi(self.eval(a,env)?,self.capture(b,env)?),
         LET=>{
@@ -321,6 +444,7 @@ impl Check<'_>{
             let n=&self.p.big[b as usize];
             if let Some(k)=num_traits::ToPrimitive::to_u64(n){Small(k)}else{
                 let id=self.h.big.len() as u32;
+                self.h.big_bytes+=n.bit_len().div_ceil(8);
                 self.h.big.push(n.clone());
                 Big(id)
             }
@@ -342,7 +466,15 @@ impl Check<'_>{
     if let Some(&r)=self.h.replaced.get(&(v,local,arg)){return Ok(r)}
     self.start()?;
     let t=match self.node(v){
-        App(f,a)=>App(self.replace(f,local,arg)?,self.replace(a,local,arg)?),
+        App(f,..)=>{
+            let mut xs=self.args(v);
+            let g=self.replace(f,local,arg)?;
+            for x in &mut xs{*x=self.replace(*x,local,arg)?}
+            let r=self.apps(g,&xs);
+            self.depth-=1;
+            self.h.replaced.insert((v,local,arg),r);
+            return Ok(r)
+        }
         Proj(n,i,x)=>Proj(n,i,self.replace(x,local,arg)?),
         Lam(d,s)=>Lam(self.replace(d,local,arg)?,self.replace_scope(s,local,arg)?),
         Pi(d,s)=>Pi(self.replace(d,local,arg)?,self.replace_scope(s,local,arg)?),
@@ -366,7 +498,7 @@ impl Check<'_>{
         if t==y{return true}
         if t<y||!seen.insert(t){continue}
         match self.node(t){
-            App(f,a)=>todo.extend([f,a]),Proj(_,_,a)=>todo.push(a),
+            App(f,..)=>{todo.push(f);todo.extend_from_slice(self.slice(t))},Proj(_,_,a)=>todo.push(a),
             Let(d,x,b)=>todo.extend([d,x,b]),
             Lam(d,s)|Pi(d,s)=>{
                 todo.push(d);
@@ -412,7 +544,7 @@ impl Check<'_>{
     if depth==0{return format!("#{v}")}
     match self.node(v) {
         Const(n,_)=>self.p.names.display(n),
-        App(f,a)=>format!("({} {})",self.describe(f,depth-1),self.describe(a,depth-1)),
+        App(f,..)=>format!("({} {})",self.describe(f,depth-1),self.slice(v).iter().take(8).map(|&x|self.describe(x,depth-1)).collect::<Vec<_>>().join(" ")),
         Local(i,_)=>format!("x{i}"),
         Proj(n,i,x)=>format!("{}.{} {}",self.p.names.display(n),i,self.describe(x,depth-1)),
         Let(_,_,b)=>self.describe(b,depth-1),

@@ -1,9 +1,14 @@
 use std::{collections::HashMap,sync::Arc};
-use num_bigint::BigUint;
+use dashu_int::UBig as BigUint;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 pub type E = u32;
+// The top bit denotes dependence on universe parameters. A saturated
+// low mask conservatively denotes an arbitrary set of bound variables.
+pub type Uses = u16;
+pub const OPEN_LEVELS:Uses = 1<<(Uses::BITS-1);
+pub const BVAR_MASK:Uses = OPEN_LEVELS-1;
 pub type Name = u32;
 pub type U = u32;
 pub type List = u32;
@@ -162,7 +167,7 @@ pub struct Program {
     pub(crate) lists:Lists,
     pub(crate) exprs:Vec<Expr>,
     // Mask of free de Bruijn slots (saturated) and universe dependence.
-    pub(crate) uses:Vec<u8>,
+    pub(crate) uses:Vec<Uses>,
     pub(crate) level_open:Vec<bool>,
     pub(crate) lets:Vec<(E,E)>,
     pub(crate) projections:Vec<(Name,u32)>,

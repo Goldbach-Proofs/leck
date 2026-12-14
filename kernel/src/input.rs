@@ -1,7 +1,7 @@
 //! Streaming decoder for lean4export. Common expression records have an exact,
 //! allocation-free spelling. Other spellings go through the same checked writer.
 use crate::{Error, R, syntax::*};
-use num_bigint::BigUint;
+use dashu_int::UBig as BigUint;
 use serde_json::Value as Json;
 use std::io::{BufRead,BufReader,Read};
 use std::path::Path;
@@ -57,8 +57,8 @@ impl Reader {
  }
  #[inline(always)]
  fn add_expr(&mut self,i:u32,x:Expr)->R<()> {
-    let join=|a:u8,b:u8|a|b;
-    let bind=|v:u8|if v&127==127{v}else{(v&128)|((v&127)>>1)};
+    let join=|a:Uses,b:Uses|a|b;
+    let bind=|v:Uses|if v&BVAR_MASK==BVAR_MASK{v}else{(v&OPEN_LEVELS)|((v&BVAR_MASK)>>1)};
     let usage=|v:E|self.p.uses[v as usize];
     let (a,b)=(x.a(),x.b());
     let usage=match x.tag(){
@@ -66,9 +66,9 @@ impl Reader {
         PI|LAM=>join(usage(a),bind(usage(b))),
         LET=>{let (ty,arg)=self.p.lets[a as usize];join(join(usage(ty),usage(arg)),bind(usage(b)))}
         PROJ=>usage(b),
-        BVAR=>if b<6{1<<b}else{127},
-        CONST=>u8::from(self.p.lists.get(b).iter().any(|&l|self.p.level_open[l as usize]))<<7,
-        SORT=>u8::from(self.p.level_open[b as usize])<<7,
+        BVAR=>if b<Uses::BITS-2{1<<b}else{BVAR_MASK},
+        CONST=>Uses::from(self.p.lists.get(b).iter().any(|&l|self.p.level_open[l as usize]))*OPEN_LEVELS,
+        SORT=>Uses::from(self.p.level_open[b as usize])*OPEN_LEVELS,
         _=>0
     };
     if i as usize==self.p.exprs.len() && i<MAX {
@@ -169,16 +169,19 @@ impl Reader {
     self.add_expr(i,x)
  }
  fn head(&mut self,x:&Json,kind:Kind)->R<()>{
-    let name=self.name(get(x,"name")?)?;
     let params=numbers(x,"levelParams")?;
+    self.declare(get(x,"name")?,&params,get(x,"type")?,kind)
+ }
+ fn declare(&mut self,name:Name,params:&[Name],ty:E,kind:Kind)->R<()>{
+    let name=self.name(name)?;
     for (i,&n) in params.iter().enumerate(){
         self.name(n)?;
         require!(!params[..i].contains(&n),"duplicate universe parameter");
     }
-    let ty=self.expr(get(x,"type")?)?;
+    let ty=self.expr(ty)?;
     require!(self.p.by_name[name as usize]==NONE,"duplicate declaration {}",self.p.names.display(name));
     self.p.by_name[name as usize]=self.p.decls.len()as u32;
-    let params=self.p.lists.intern(&params);
+    let params=self.p.lists.intern(params);
     self.p.decls.push(Decl{name,params,ty,kind,group:self.p.groups.len()as u32});
     Ok(())
  }
@@ -251,6 +254,53 @@ impl Reader {
  }
  // The exporter emits keys in a fixed order. These cases replace JSON
  // allocation only. They use the same checked indices and constructors.
+ fn compact_decl(&mut self,s:&[u8])->Option<R<()>>{
+    let (first,mut p)=if let Some(mut p)=s.strip_prefix(br#"{"thm":{"all":["#){
+        let n=dec(&mut p)?;
+        ((n,None),p)
+    }else{
+        let mut p=s.strip_prefix(br#"{"def":{"all":["#)?;
+        let n=dec(&mut p)?;
+        let mut p=p.strip_prefix(br#"],"hints":"#)?;
+        let h=if let Some(mut r)=p.strip_prefix(br#"{"regular":"#){
+            let h=dec(&mut r)?;
+            p=r.strip_prefix(b"}")?;
+            h
+        }else{
+            p=p.strip_prefix(br#""abbrev""#)?;
+            u32::MAX
+        };
+        ((n,Some(h)),p)
+    };
+    let (n,h)=first;
+    if h.is_none(){p=p.strip_prefix(b"]")?}
+    let mut p=p.strip_prefix(br#","levelParams":["#)?;
+    let mut params=smallvec::SmallVec::<[Name;6]>::new();
+    if p.first()!=Some(&b']'){
+        loop{
+            params.push(dec(&mut p)?);
+            if p.first()!=Some(&b','){break}
+            p=&p[1..];
+        }
+    }
+    let mut p=p.strip_prefix(br#"],"name":"#)?;
+    let name=dec(&mut p)?;
+    if n!=name{return None}
+    if h.is_some(){p=p.strip_prefix(br#","safety":"safe""#)?}
+    let mut p=p.strip_prefix(br#","type":"#)?;
+    let ty=dec(&mut p)?;
+    let mut p=p.strip_prefix(br#","value":"#)?;
+    let rhs=dec(&mut p)?;
+    if p!=b"}}" {return None}
+    Some((||{
+        self.expr(rhs)?;
+        let first=self.p.decls.len()as u32;
+        let kind=if let Some(height)=h {Kind::Def{rhs,height}}else{Kind::Thm(rhs)};
+        self.declare(name,&params,ty,kind)?;
+        self.p.groups.push(Group{first,end:first+1});
+        Ok(())
+    })())
+ }
  fn compact(&mut self,s:&[u8])->Option<R<()>>{
     if let Some(mut p)=s.strip_prefix(br#"{"const":{"name":"#){
         let name=dec(&mut p)?;
@@ -329,6 +379,22 @@ impl Reader {
     }
     None
  }
+ #[inline(always)]
+ fn application(&mut self,s:&[u8])->Option<usize>{
+    let mut a=s.strip_prefix(br#"{"app":{"arg":"#)?;
+    let arg=dec(&mut a)?;
+    a=a.strip_prefix(br#","fn":"#)?;
+    let f=dec(&mut a)?;
+    a=a.strip_prefix(br#"},"ie":"#)?;
+    let i=dec(&mut a)?;
+    let rest=a.strip_prefix(b"}\n")?;
+    let x=f as usize;let y=arg as usize;
+    if i>=MAX || i as usize!=self.p.exprs.len()||
+        *self.p.exprs.get(x)?==Expr::BAD||*self.p.exprs.get(y)?==Expr::BAD{return None}
+    self.p.uses.push(self.p.uses[x]|self.p.uses[y]);
+    self.p.exprs.push(Expr::new(APP,f,arg));
+    Some(s.len()-rest.len())
+ }
  #[inline]
  fn line(&mut self,s:&[u8])->R<()>{
     if self.meta && let Some((id,tag,x,y))=fast(s) {
@@ -336,6 +402,7 @@ impl Reader {
         return self.add_expr(id,Expr::new(tag,x,y))
     }
     if self.meta && let Some(r)=self.compact(s){return r}
+    if self.meta && let Some(r)=self.compact_decl(s){return r}
     self.slow_line(s)
  }
 }
@@ -426,7 +493,13 @@ impl Program {
             let data=buf.fill_buf().map_err(|e|Error::unsupported(format!("reading export: {e}")))?;
             if data.is_empty(){break}
             let mut at=0;
-            for end in memchr::memchr_iter(b'\n',data){
+            while at<data.len(){
+                let line=&data[at..];
+                if decoder.meta && scratch.is_empty() && let Some(n)=decoder.application(line){
+                    at+=n;line_num+=1;continue
+                }
+                let Some(off)=memchr::memchr(b'\n',line)else{break};
+                let end=at+off;
                 line_num+=1;
                 let slice=&data[at..end];
                 let line=if scratch.is_empty(){slice}else{scratch.extend_from_slice(slice);&scratch[..]};

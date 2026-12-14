@@ -31,18 +31,13 @@ impl Check<'_> {
  // supplies the type checker with evidence of well-typedness.
  pub(super) fn known_type(&mut self,v:V)->R<V>{
     let ty=self.h.memo[v as usize].ty;
-    if ty!=0{return Ok(ty)}
-    if let Some(&ty)=self.h.known.get(&v){return Ok(ty)}
+    if ty!=0{return Ok(ty&!ABS)}
     self.start()?;
     let t=match self.node(v){
         Local(_,ty)=>ty,
         Sort(l)=>{let up=self.h.levels.succ(l);self.v(Sort(up))}
         Const(n,us)=>self.const_type(n,us)?,
-        App(f,a)=>{
-            let ft=self.known_type(f)?;
-            let (_,s)=self.pi(ft)?;
-            self.inst(s,a)?
-        }
+        App(..)=>self.infer_app::<false>(v)?,
         Pi(d,s)=>{
             let x=self.eigen(d,self.top(v));
             let b=self.inst(s,x)?;
@@ -63,7 +58,9 @@ impl Check<'_> {
         Str(_)=>self.v(Const(self.prim.string,0)),
     };
     self.depth-=1;
-    self.h.known.insert(v,t);
+    // The high bit marks a type computed only for conversion purposes.
+    // It can never bypass checking any part of a declaration.
+    self.h.memo[v as usize].ty=t|ABS;
     Ok(t)
  }
  fn known_sort(&mut self,v:V)->R<U>{
@@ -78,7 +75,7 @@ impl Check<'_> {
     Ok(matches!(self.node(w),Sort(0)))
  }
  pub(super) fn check(&mut self,v:V,t:V)->R<()> {
-    if self.h.memo[v as usize].ty==0 {
+    if !matches!(self.h.memo[v as usize].ty,1..ABS) {
         if matches!(self.node(v),Lam(..)|Let(..)) {
             if let Some(&prev)=self.h.checked_binders.get(&v) {
                 if self.eq(prev,t)?{return Ok(())}
@@ -136,30 +133,31 @@ impl Check<'_> {
  // telescope as syntax plus a substitution and allocate just its result.
  // The expressions passed over here were checked when their declaration
  // entered the environment. Every argument is still checked in order.
- fn infer_app(&mut self,mut f:V)->R<V>{
-    let mut args=Args::new();
-    while let App(g,x)=self.node(f){
-        args.push(x);f=g;
-        if self.h.memo[f as usize].ty!=0 {break}
-    }
-    let mut ty=self.infer(f)?;
-    while let Some(arg)=args.pop(){
+ fn infer_app<const VERIFY:bool>(&mut self,v:V)->R<V>{
+    let App(f,start,n)=self.node(v) else{unreachable!()};
+    let mut i=start as usize;
+    let end=i+n as usize;
+    let mut ty=if VERIFY{self.infer(f)?}else{self.known_type(f)?};
+    while i<end{
+        let arg=self.h.args[i];i+=1;
         let (domain,scope)=self.pi(ty)?;
-        self.check(arg,domain)?;
+        if VERIFY{self.check(arg,domain)?;}
         if scope.0&ABS!=0 {
             ty=self.inst(scope,arg)?;
             continue
         }
         let mut e=scope.0;
-        let mut env=self.push(scope.1,arg);
-        while !args.is_empty(){
+        let mut env=self.extend(scope.1,arg,e);
+        while i<end{
             let pi=self.p.expr(e);
             if pi.tag()!=PI{break}
-            let d=self.eval(pi.a(),env)?;
-            let x=args.pop().unwrap();
-            self.check(x,d)?;
-            env=self.push(env,x);
+            let x=self.h.args[i];i+=1;
+            if VERIFY{
+                let d=self.eval(pi.a(),env)?;
+                self.check(x,d)?;
+            }
             e=pi.b();
+            env=self.extend(env,x,e);
         }
         ty=self.eval(e,env)?;
     }
@@ -167,13 +165,13 @@ impl Check<'_> {
  }
  pub(super) fn infer(&mut self,v:V)->R<V>{
     let m=self.h.memo[v as usize].ty;
-    if m!=0{return Ok(m)}
+    if m!=0&&m&ABS==0{return Ok(m)}
     self.start()?;
     let ty=match self.node(v){
         Local(_,ty)=>ty,
         Sort(l)=>{let up=self.h.levels.succ(l);self.v(Sort(up))}
         Const(n,us)=>self.const_type(n,us)?,
-        App(..)=>self.infer_app(v)?,
+        App(..)=>self.infer_app::<true>(v)?,
         Pi(domain,s)=>{
             let u=self.sort(domain)?;
             let x=self.eigen(domain,self.top(v));

@@ -8,7 +8,7 @@ impl Check<'_> {
     while i<args.len(){
         let raw=self.p.expr(e);
         if raw.tag()!=LAM{break}
-        env=self.push(env,args[i]);
+        env=self.extend(env,args[i],raw.b());
         e=raw.b(); i+=1;
     }
     let body=self.eval(e,env)?;
@@ -20,7 +20,7 @@ impl Check<'_> {
     for &arg in prefix.iter().chain(fields){
         let raw=self.p.expr(rhs);
         require!(raw.tag()==LAM,"unabstracted recursor equation");
-        env=self.push(env,arg);
+        env=self.extend(env,arg,raw.b());
         rhs=raw.b()
     }
     let result=self.apply_source(rhs,env,tail)?;
@@ -68,7 +68,7 @@ impl Check<'_> {
                     let q=self.whnf(xs[pos])?;
                     if let Const(name,_)=self.node(self.head(q))
                         && matches!(self.decl(name)?.kind,Kind::Quot(1))
-                        && let App(_,a)=self.node(q) {
+                        && let Some(&a)=self.slice(q).last() {
                         let f=self.app(xs[3],a);
                         let r=self.apps(f,&xs[pos+1..]);
                         self.core(r)
@@ -83,6 +83,11 @@ impl Check<'_> {
             for (i,&x) in xs.iter().enumerate(){
                 f=self.core(f)?;
                 match self.node(f){
+                    Lam(_,s) if s.0&ABS==0=>{
+                        let env=self.extend(s.1,x,s.0);
+                        let y=self.apply_source(s.0,env,&xs[i+1..])?;
+                        return self.core(y)
+                    }
                     Lam(_,s)=>f=self.inst(s,x)?,
                     _=>{
                         let r=self.apps(f,&xs[i..]);
@@ -163,12 +168,16 @@ impl Check<'_> {
     match self.p.get(n)?.kind {Kind::Def{height,..}=>Some(height),_=>None}
  }
  pub(super) fn delta(&mut self,t:V)->R<V>{
+    let cached=self.h.memo[t as usize].delta;
+    if cached!=0{return Ok(cached)}
     let Const(n,us)=self.node(self.head(t))else{return Ok(t)};
     let d=self.decl(n)?;
     if let Kind::Def{rhs,..}=d.kind {
         let root=self.root(d.params,us);
         let args=self.args(t);
-        self.apply_source(rhs,root,&args)
+        let r=self.apply_source(rhs,root,&args)?;
+        self.h.memo[t as usize].delta=r;
+        Ok(r)
     }else{Ok(t)}
  }
  pub(super) fn whnf(&mut self,t:V)->R<V> {
