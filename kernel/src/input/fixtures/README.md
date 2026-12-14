@@ -39,6 +39,12 @@ inductive Node : Type where | leaf | mk (children : PairF (fun p => Fiber Node p
 
 ## Conversion
 
+`open-arithmetic.ndjson` compares `Nat.succ x` with `x + 1` where `x` is an open computation. Reducing the shared operand first used to exhaust the recursion stack. Generate it with `leanexport Step -- s`.
+
+```lean
+theorem s (n : Nat) : Nat.succ (Nat.add n (nat_lit 1000000000000)) = Nat.add (Nat.add n (nat_lit 1000000000000)) (nat_lit 1) := rfl
+```
+
 The positive examples are exported directly. The negative cases keep the proof and replace only the declared type, with the type of `hi` or `swap` respectively.
 
 `successor-chain.ndjson` uses `leanexport Grow -- hi keep`. The mismatch used to hit the conversion depth limit.

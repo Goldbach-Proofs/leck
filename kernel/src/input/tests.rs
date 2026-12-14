@@ -98,6 +98,17 @@ fn all_claimed_chunks_finish_even_after_the_queue_is_empty() {
 }
 
 #[test]
+fn open_congruence_does_not_evaluate_the_shared_operand() {
+    const SOURCE: &str = include_str!("fixtures/open-arithmetic.ndjson");
+    accepts(&example(SOURCE.as_bytes()));
+    // A small common offset lets the mismatch finish by ordinary reduction.
+    let wrong = SOURCE
+        .replace(r#""natVal":"1000000000000""#, r#""natVal":"5""#)
+        .replace(r#""natVal":"1""#, r#""natVal":"2""#);
+    rejects(&example(wrong.as_bytes()), "s: type mismatch");
+}
+
+#[test]
 fn large_elimination_does_not_license_prop_eta() {
     // Lean 4.36, leanexport Eta -- stuck reduced valid
     // inductive BoxP (a : Prop) : Prop where | mk (p : a)

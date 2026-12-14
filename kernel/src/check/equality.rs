@@ -372,7 +372,13 @@ impl Check<'_> {
                 a = self.delta(a)?;
                 continue;
             }
+            // As in Lean's lazy delta loop, only try literal evaluation when
+            // both terms are closed. To compare succ x with x + 1 it suffices
+            // to unfold addition once. Forcing x can expand a large recursor
+            // whose result still depends on a local variable.
+            let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             if na
+                && closed
                 && let Some(v) = self.reduce_nat(a)?
                 && v != a
             {
@@ -380,6 +386,7 @@ impl Check<'_> {
                 continue;
             }
             if nb
+                && closed
                 && let Some(v) = self.reduce_nat(b)?
                 && v != b
             {
