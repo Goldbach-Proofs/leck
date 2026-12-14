@@ -158,8 +158,14 @@ impl Check<'_> {
             }
             return self.apply_rule(rule, us, d, &xs[..pos], &fields, &xs[pos + 1..]);
         }
-        let mut major = self.whnf(item)?;
-        major = self.expand_literal(major)?;
+        // K checks the type before forcing its proof. Unfolding first
+        // can expand an arbitrarily long chain of otherwise trivial casts.
+        let mut major = if r.k {
+            item
+        } else {
+            let major = self.whnf(item)?;
+            self.expand_literal(major)?
+        };
         if r.rules.len() == 1
             && (r.k
                 || !matches!(self.node(self.head(major)),Const(n,_) if self.p.ctor(n).is_some()))
@@ -196,6 +202,9 @@ impl Check<'_> {
                     }
                 }
             }
+        }
+        if r.k && major == item {
+            major = self.whnf(item)?;
         }
         let Const(k, _) = self.node(self.head(major)) else {
             return Ok(t);
