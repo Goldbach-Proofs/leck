@@ -47,15 +47,27 @@ private def blob (bytes : ByteArray) : Emit Unit := do
   u32 bytes.size
   append fun b => b ++ bytes
 
-/-- Split the number in halves. Shifting the entire numeral once per limb
-    would make the transport quadratic on large arithmetic certificates. -/
-private partial def limbs (b : ByteArray) (x words : Nat) : ByteArray :=
-  if words ≤ 1 then word b x.toUInt32
+/-- Emit little-endian UInt64 limbs. Split large numbers only down to short
+    runs. Shifting a very large number once per limb is quadratic, while
+    recursively splitting every word forces many GMP allocations. -/
+@[inline] private def word64 (b : ByteArray) (x : UInt64) : ByteArray :=
+  word (word b x.toUInt32) (x >>> 32).toUInt32
+
+private def shortLimbs (b : ByteArray) (x count : Nat) : ByteArray := Id.run do
+  let mut y := x
+  let mut buf := b
+  for _ in [:count - 1] do
+    buf := word64 buf y.toUInt64
+    y := y >>> 64
+  return word64 buf y.toUInt64
+
+private partial def limbs (b : ByteArray) (x count : Nat) : ByteArray :=
+  if count ≤ 48 then shortLimbs b x count
   else
-    let n := words / 2
-    let shift := n * 32
-    let lower := x &&& ((1 <<< shift) - 1)
-    limbs (limbs b lower n) (x >>> shift) (words - n)
+    let low := count / 2
+    let shift := low * 64
+    let smaller := x &&& ((1 <<< shift) - 1)
+    limbs (limbs b smaller low) (x >>> shift) (count - low)
 
 private def need (n : Name) : Emit Unit := do
   unless (← get).seen.contains n do
@@ -135,7 +147,9 @@ private partial def termId (e : Expr) : Emit Nat := do
     if n < 2^32 then append fun b => word (b.push 26) n.toUInt32
     else
       append (·.push 23)
-      blob (limbs .empty n (n.log2 / 32 + 1))
+      let count := n.log2 / 64 + 1
+      if count > 16 * 1024 * 1024 then throw <| IO.userError "worker literal limit"
+      blob (limbs (ByteArray.emptyWithCapacity (count * 8)) n count)
   | .lit (.strVal s) =>
     for n in [`String, `String.ofList, `Char, `Char.ofNat, `List.nil, `List.cons] do need n
     append (·.push 24)
