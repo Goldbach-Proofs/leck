@@ -108,7 +108,8 @@ artifact records individual verdicts, timings and input digests.
   [public archive](https://arena.lean-lang.org/), plus Init and Mathlib.
   Select **Run workflow → full** to include the remaining 38 tests.
 - The Mathlib job trains a profile on Init, then measures both exports in new
-  processes. Decoding and replay count towards the result. Building Leck,
+  processes. The other jobs use the release build without profile training.
+  Decoding and replay count towards the result. Building Leck,
   generating exports, checking their hashes and training are outside the timer.
 - [Arena](https://github.com/leanprover/lean-kernel-arena/blob/70b7ebefec28caa8aa742a028c67b3c5a0c69a74/lka.py#L2703)
   divides retired instructions by 6 billion per second. Peak RSS comes from
@@ -118,7 +119,7 @@ artifact records individual verdicts, timings and input digests.
 - An `either` case permits acceptance or rejection. Timeouts, crashes,
   unsupported inputs and missing cases fail the run.
 
-To reproduce the Mathlib job on x86-64 Linux with AVX2, install Python 3.10+,
+To reproduce the Mathlib job on x86-64-v3 Linux, install Python 3.12+,
 GNU time, `perf` and Rust with `llvm-tools-preview`. The generator uses
 `venv` and Git and installs Elan if needed. Pick an empty directory for the
 Arena checkout. A VM without hardware counters also needs Valgrind.
