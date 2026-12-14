@@ -575,7 +575,7 @@ impl<'a> Machine<'a> {
                 let mut env = s.1;
                 while c.h.env[env as usize].slot != 0 && !envs.contains_key(&env) {
                     pending.push(env);
-                    env = c.h.env[env as usize].tail
+                    env = c.h.env[env as usize].jump[1]
                 }
                 let mut top = *envs.get(&env).unwrap_or(&0);
                 for &e in pending.iter().rev() {

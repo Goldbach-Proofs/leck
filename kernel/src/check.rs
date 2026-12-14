@@ -62,10 +62,11 @@ enum Val {
 use Val::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Binding {
-    tail: Env,
     slot: V,
     sub: u32,
-    jump: u32,
+    // jump[0] is this row, jump[1] its parent. Roots link to themselves
+    // at every distance and retain their universe substitution.
+    jump: [Env; 9],
     pad: Env,
     top: u32,
 }
@@ -122,9 +123,8 @@ impl Heap {
         s.roots.push(0);
 
         s.env.push(Binding {
-            tail: 0,
             slot: 0,
-            jump: 0,
+            jump: [0; 9],
             sub: 0,
             pad: 0,
             top: 0,
@@ -510,9 +510,8 @@ impl Check<'_> {
             // substitution must survive even when no value slots remain.
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
-                tail: id,
                 slot: 0,
-                jump: id,
+                jump: [id; 9],
                 sub,
                 pad: 0,
                 top: 0,
@@ -541,17 +540,27 @@ impl Check<'_> {
             let hash = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32;
             let nodes = &self.h.env;
             if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
-                nodes[i].tail == env && nodes[i].slot == x
+                nodes[i].jump[1] == env && nodes[i].slot == x
             }) {
                 return id;
             }
         }
-        // Keep one four-binder skip link. Each empty root links to itself.
+        // Most lookups fall within eight binders. Copy the parent's
+        // prefix once on insertion instead of chasing links at each use.
         let rows = &self.h.env;
         let parent = rows[env as usize];
-        let jump = rows[rows[parent.tail as usize].tail as usize].tail;
+        let jump = [
+            rows.len() as u32,
+            env,
+            parent.jump[1],
+            parent.jump[2],
+            parent.jump[3],
+            parent.jump[4],
+            parent.jump[5],
+            parent.jump[6],
+            parent.jump[7],
+        ];
         let b = Binding {
-            tail: env,
             slot: x,
             sub: parent.sub,
             jump,
@@ -618,15 +627,14 @@ impl Check<'_> {
     }
     #[inline]
     fn outer(&self, mut env: Env, i: u32) -> Env {
-        for _ in 0..i / 4 {
-            env = self.h.env[env as usize].jump
+        let mut n = i;
+        while n >= 8 {
+            env = self.h.env[env as usize].jump[8];
+            n -= 8
         }
-        for _ in 0..i % 4 {
-            env = self.h.env[env as usize].tail
-        }
-        env
+        self.h.env[env as usize].jump[(n & 7) as usize]
     }
-    #[inline]
+    #[inline(always)]
     fn slot(&self, env: Env, i: u32) -> R<V> {
         if i >= env {
             invalid!("loose bound variable {i}")
@@ -688,7 +696,7 @@ impl Check<'_> {
         let needs = self.p.uses[e as usize];
         let top = self.h.env[env as usize];
         let sub = if needs >= OPEN_LEVELS { top.sub } else { 0 };
-        let mut scope = self.h.roots[sub as usize];
+        let scope = self.h.roots[sub as usize];
         if top.slot == 0 || needs & BVAR_MASK < 2 {
             return Ok(Scope(e, scope));
         }
@@ -701,9 +709,24 @@ impl Check<'_> {
         if mask == u128::MAX {
             return Ok(Scope(e, env));
         }
-        let mut fields = mask >> 1;
+        // Drop the new binder. A nonsaturated mask fits in 13 slots,
+        // so small closures do not need the full scratch array.
+        if mask < u128::from(HIGH) {
+            self.capture_mask::<{ Uses::BITS as usize - 3 }>(e, env, scope, mask >> 1)
+        } else {
+            self.capture_mask::<127>(e, env, scope, mask >> 1)
+        }
+    }
+    fn capture_mask<const N: usize>(
+        &mut self,
+        e: E,
+        env: Env,
+        root: Env,
+        mut fields: u128,
+    ) -> R<Scope> {
+        let mut scope = root;
         let mut old = env;
-        let mut xs = [0u32; 127];
+        let mut xs = [0u32; N];
         let mut len = 0;
         let mut last = 0;
         while fields != 0 {
@@ -714,14 +737,14 @@ impl Check<'_> {
             len += 1;
             if slot != row.slot {
                 last = len;
-                scope = row.tail
+                scope = row.jump[1]
             }
-            old = row.tail;
+            old = row.jump[1];
             fields >>= 1
         }
-        if old != self.h.roots[sub as usize] {
+        if old != root {
             last = len;
-            scope = self.h.roots[sub as usize]
+            scope = root
         } else if last == 0 {
             return Ok(Scope(e, env));
         }
@@ -740,7 +763,11 @@ impl Check<'_> {
         let key = if usage & BVAR_MASK != 0 {
             // All slots before the first set bit are unused. Compare the
             // exact remaining environment, not a hash or a sampled value.
-            self.outer(env, usage.trailing_zeros())
+            if usage & 1 != 0 {
+                env
+            } else {
+                self.outer(env, usage.trailing_zeros())
+            }
         } else if usage == 0 {
             0
         } else {
@@ -795,12 +822,20 @@ impl Check<'_> {
             let head = self.eval(f, env)?;
             return Ok(self.fixed(head, &[c, b, last]));
         }
+        let d = self.eval(p.b(), env)?;
+        f = p.a();
+        p = self.p.expr(f);
+        if p.tag() != APP {
+            let head = self.eval(f, env)?;
+            return Ok(self.fixed(head, &[d, c, b, last]));
+        }
         let mut stack = [0; 16];
         stack[15] = last;
         stack[14] = b;
         stack[13] = c;
+        stack[12] = d;
         call = p;
-        for at in (0..13).rev() {
+        for at in (0..12).rev() {
             stack[at] = self.eval(call.b(), env)?;
             let f = call.a();
             call = self.p.expr(f);
@@ -964,7 +999,7 @@ impl Check<'_> {
                         while self.h.env[env as usize].slot != 0 {
                             let e = self.h.env[env as usize];
                             todo.push(e.slot);
-                            env = e.tail
+                            env = e.jump[1]
                         }
                     }
                 }
@@ -998,7 +1033,7 @@ impl Check<'_> {
         while self.h.env[env as usize].slot != 0 {
             let e = self.h.env[env as usize];
             args.push(self.replace(e.slot, x, a)?);
-            env = e.tail;
+            env = e.jump[1];
         }
         for &k in args.iter().rev() {
             env = self.push(env, k)
@@ -1037,6 +1072,68 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ancestor_lookups_match_a_linear_scope_across_jump_boundaries() {
+        let mut p = Program::default();
+        p.levels.extend([Level::Zero, Level::Param(1)]);
+        p.lists.intern(&[]);
+        let params = p.lists.intern(&[1]);
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let us = c.h.levels.lists.intern(&[0]);
+        for root in [0, c.root(params, us)] {
+            let mut slots = Vec::new();
+            let mut envs = vec![root];
+            let mut env = root;
+            for depth in 0usize..=135 {
+                for distance in 0..=depth + 2 {
+                    let expected = envs[depth.saturating_sub(distance)];
+                    assert_eq!(c.outer(env, distance as u32), expected);
+                    let actual = c.slot(env, distance as u32);
+                    if distance < depth {
+                        assert_eq!(actual.unwrap(), slots[depth - 1 - distance]);
+                    } else {
+                        assert!(actual.is_err());
+                    }
+                }
+                let x = if depth % 5 == 0 {
+                    1
+                } else {
+                    c.v(Small(depth as u64))
+                };
+                let next = c.push(env, x);
+                assert_eq!(c.push(env, x), next);
+                slots.push(x);
+                envs.push(next);
+                env = next;
+            }
+        }
+    }
+
+    #[test]
+    fn closure_capture_preserves_slots_on_both_sides_of_the_short_mask() {
+        let mut p = Program::default();
+        for n in 1..=128 {
+            p.exprs.push(Expr::new(BVAR, 0, n));
+            p.uses.push(if n < HIGH.trailing_zeros() {
+                1 << n
+            } else {
+                HIGH
+            });
+        }
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let outer = c.v(Small(43));
+        let inner = c.v(Small(47));
+        let bound = c.v(Small(51));
+        let mut env = c.push(0, outer);
+        for e in 0..128 {
+            let scope = c.capture(e, env).unwrap();
+            assert_eq!(c.inst(scope, bound).unwrap(), outer);
+            env = c.push(env, inner);
+        }
+    }
 
     #[test]
     fn evaluation_keys_keep_all_observable_slots() {
