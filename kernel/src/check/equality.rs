@@ -325,6 +325,11 @@ impl Check<'_> {
                     return self.eq(t, s);
                 }
             }
+            if (self.delta_height(a).is_some() && self.literal_eta(b, a)?)
+                || (self.delta_height(b).is_some() && self.literal_eta(a, b)?)
+            {
+                return Ok(true);
+            }
             let left = self.core(a)?;
             let right = self.core(b)?;
             if left != a || right != b {
@@ -340,6 +345,25 @@ impl Check<'_> {
             let (ha, hb) = (self.delta_height(a), self.delta_height(b));
             let na = self.numeric(a);
             let nb = self.numeric(b);
+            if na
+                && nb
+                && !observed
+                && self.steps >= 3072
+                && self.budget == u64::MAX
+                && self.top(a) == 0
+                && self.top(b) == 0
+            {
+                observed = true;
+                if let Some(x) = self.compute(a)?
+                    && self.scalar(x)
+                    && let Some(y) = self.compute(b)?
+                    && self.scalar(y)
+                {
+                    a = x;
+                    b = y;
+                    continue;
+                }
+            }
             if na && !nb && hb.is_some() {
                 b = self.delta(b)?;
                 continue;
@@ -423,6 +447,40 @@ impl Check<'_> {
         let a = self.inst(s, x)?;
         let b = self.app(v, x);
         self.eq(a, b)
+    }
+    // Recognize a structure built back from the projections of the
+    // other term before unfolding that term. The projection wrappers can
+    // take one delta step. Never force the projected object here.
+    fn literal_eta(&mut self, v: V, x: V) -> R<bool> {
+        let Const(n, _) = self.node(self.head(v)) else {
+            return Ok(false);
+        };
+        let Some(c) = self.p.ctor(n) else {
+            return Ok(false);
+        };
+        let owner = c.induct;
+        if c.fields == 0
+            || self.structure(owner).is_none()
+            || self.slice(v).len() != (c.params + c.fields) as usize
+        {
+            return Ok(false);
+        }
+        for i in 0..c.fields {
+            let field = self.slice(v)[(c.params + i) as usize];
+            let r = if matches!(self.node(field), Proj(..)) {
+                field
+            } else if self.slice(field).last() == Some(&x) {
+                self.delta(field)?
+            } else {
+                return Ok(false);
+            };
+            if !matches!(self.node(r),Proj(k,j,t) if k==owner && j==i && t==x) {
+                return Ok(false);
+            }
+        }
+        let t = self.known_type(v)?;
+        let s = self.known_type(x)?;
+        self.same_syntax(t, s)
     }
     fn struct_eta(&mut self, v: V, x: V) -> R<bool> {
         let Const(n, _) = self.node(self.head(v)) else {

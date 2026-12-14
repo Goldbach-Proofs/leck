@@ -31,3 +31,34 @@ inductive Node : Type where | leaf | mk (children : PairF (fun p => Fiber Node p
 ```
 
 The two LeanBugs cases were exported from in-memory declarations with Lean 4.36.0, limited to the relevant predicate and its dependencies, with example names changed. LeanBugs copyright 2026 the leanbugs contributors, [Apache-2.0](https://github.com/sflean/leanbugs/blob/a92a71e9f924a882097054d4437f6de8fe2f3331/LICENSE).
+
+## Conversion
+
+The positive examples are exported directly. The negative cases keep the proof and replace only the declared type, with the type of `hi` or `swap` respectively.
+
+`successor-chain.ndjson` uses `leanexport Grow -- hi keep`. The mismatch used to hit the conversion depth limit.
+
+```lean
+set_option autoImplicit false
+def grow (n i : Nat) : Nat := @Nat.rec (fun _ => Nat → Nat) (fun a => Nat.succ a) (fun _ k a => k (k a)) n i
+axiom Tag : Nat → Prop
+axiom lo : Tag (grow 18 0)
+axiom hi : Tag (grow 18 1)
+theorem keep : Tag (grow 18 0) := lo
+```
+
+`pair-eta.ndjson` uses `leanexport PairCase -- swap same`. Rebuilding an object from projections in order is valid. Swapping projections is not.
+
+```lean
+set_option autoImplicit false
+structure Pair where
+  a : Prop
+  b : Prop
+axiom P : Prop
+axiom Q : Prop
+def obj : Pair := ⟨P, Q⟩
+axiom Mark : Pair → Prop
+axiom orig : Mark obj
+theorem same : Mark ⟨obj.a, obj.b⟩ := orig
+axiom swap : Mark ⟨obj.b, obj.a⟩
+```

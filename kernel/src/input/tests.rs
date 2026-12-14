@@ -294,3 +294,38 @@ fn validate_binder_names_before_erasure() {
         read(&stream.replace("\"name\":2", "\"name\":0")).unwrap();
     }
 }
+#[test]
+fn declaration_group_members_are_real_names() {
+    const SOURCE: &str = r#"{"in":1,"str":{"pre":0,"str":"D"}}
+{"in":2,"str":{"pre":0,"str":"E"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"def":{"all":[1],"hints":"abbrev","levelParams":[],"name":1,"safety":"safe","type":1,"value":0}}"#;
+    read(SOURCE).unwrap().check(1).unwrap();
+    for group in ["[]", "[2]", "[1,1]", "[1,3]", "[3]"] {
+        assert!(read(&SOURCE.replace("[1]", group)).is_err());
+    }
+}
+#[test]
+fn recover_costly_conversions_without_masking_a_difference() {
+    for (bytes, original, other) in [
+        (
+            &include_bytes!("fixtures/successor-chain.ndjson")[..],
+            "keep",
+            "hi",
+        ),
+        (
+            &include_bytes!("fixtures/pair-eta.ndjson")[..],
+            "same",
+            "swap",
+        ),
+    ] {
+        let mut p = example(bytes);
+        p.check(1).unwrap();
+        let name = p.names.lookup(original).unwrap();
+        let wrong = p.get(p.names.lookup(other).unwrap()).unwrap().ty;
+        p.decls[p.by_name[name as usize] as usize].ty = wrong;
+        rejects(&p, &format!("{original}: type mismatch"));
+    }
+}

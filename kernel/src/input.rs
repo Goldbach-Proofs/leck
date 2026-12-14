@@ -351,7 +351,19 @@ impl Reader {
     }
     fn head(&mut self, x: &Json, kind: Kind) -> R<()> {
         let params = self.names(x, "levelParams")?;
-        self.declare(get(x, "name")?, &params, get(x, "type")?, kind)
+        let name = self.name(get(x, "name")?)?;
+        if matches!(kind, Kind::Def { .. } | Kind::Thm(_) | Kind::Opaque(_)) {
+            // The compact path matches exactly [name]. Validate references
+            // on the fallback path, including mutual declaration metadata.
+            let all = self.names(x, "all")?;
+            require!(all.contains(&name), "declaration missing from its group");
+            let mut seen = rustc_hash::FxHashSet::default();
+            require!(
+                all.iter().all(|n| seen.insert(*n)),
+                "duplicate declaration in group"
+            );
+        }
+        self.declare(name, &params, get(x, "type")?, kind)
     }
     fn declare(&mut self, name: Name, params: &[Name], ty: E, kind: Kind) -> R<()> {
         let name = self.name(name)?;
