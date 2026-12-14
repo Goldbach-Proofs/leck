@@ -24,8 +24,10 @@ def check_source_bundle(package_dir: Path, scratch: Path) -> None:
     with tarfile.open(package_dir / "source.tar.gz", "r:gz") as bundle:
         bundle.extractall(scratch, filter="data")
     source = scratch / "source"
+    assert not list((source / "lean").rglob(".lake"))
     assert (source / "Cargo.lock").read_bytes() == (ROOT / "Cargo.lock").read_bytes()
-    for file in ("src/main.rs", "kernel/src/lib.rs", "kernel/src/check/arithmetic.rs"):
+    for file in ("src/main.rs", "kernel/src/lib.rs", "kernel/src/check/arithmetic.rs",
+                 "lean/native/lakefile.lean", "lean/native/lake-manifest.json", "lean/native/nat_bytes.c"):
         assert (source / file).read_bytes() == (ROOT / file).read_bytes()
     args = ["cargo", "metadata", "--offline", "--features", "malachite", "--format-version", "1"]
     locked = json.loads(subprocess.check_output([*args, "--locked"], cwd=source))

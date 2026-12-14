@@ -94,12 +94,16 @@ def archive_sources(tree: Path, crates: dict[str, str]):
     source.mkdir()
     for name in ("Cargo.lock", "Cargo.toml", "kernel/Cargo.lock", "kernel/Cargo.toml",
                  "LICENSE", "README.md", "lean-toolchain", "lakefile.toml", "lake-manifest.json",
-                 "scripts/dist.py", "scripts/test-dist.py", "docs/redistribution.md"):
+                 "lean/native/lake-manifest.json", "lean/native/nat_bytes.c",
+                 "scripts/dist.py", "scripts/test-dist.py", "docs/redistribution.md",
+                 "docs/independent-kernel.md"):
         dst = source / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, dst)
     for folder, pattern in (("src", "*.rs"), ("kernel/src", "*.rs"), ("lean", "*.lean")):
         for src in (ROOT / folder).rglob(pattern):
+            if ".lake" in src.relative_to(ROOT).parts:
+                continue
             dst = source / src.relative_to(ROOT)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)

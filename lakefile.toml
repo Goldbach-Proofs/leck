@@ -3,8 +3,13 @@ version = "0.4.0"
 srcDir = "lean"
 defaultTargets = ["Leck", "leck-worker"]
 
+[[require]]
+name = "leck_native"
+path = "lean/native"
+
 [[lean_lib]]
 name = "Leck"
+moreLinkObjs = ["@leck_native/natBytes"]
 
 [[lean_exe]]
 name = "leck-worker"

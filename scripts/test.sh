@@ -11,6 +11,7 @@ cargo test --locked --manifest-path kernel/Cargo.toml --features worker
 cargo test --locked --manifest-path kernel/Cargo.toml --features worker,malachite
 cargo build --locked --bins --example judge
 lake build leck-worker Leck:shared
+sh scripts/test-nat-export.sh
 export LECK_BIN="$root/target/debug/leck" LECK_WORKER="$root/.lake/build/bin/leck-worker"
 cargo test --locked --test session -- --ignored
 python3 tests/integration.py

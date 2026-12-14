@@ -128,6 +128,8 @@ The example reports setup once and a verdict for each request. Exit status is 0 
 
 The Rust driver resolves Lake's import graph or accepts a controller's digest-bound compiled inputs. A native worker replays declarations with the pinned Lean kernel. Successful module records name their inputs, verified dependencies and content-addressed objects. When an input changes, its dependants acquire new keys. A resident session can also keep a checked import graph in memory across submissions. [Pinned imports and worker rotation](docs/pinned-imports.md)
 
+An [experimental Rust kernel](docs/independent-kernel.md) can replay the same declarations or check a Lean export directly. It has a separate cache identity. The official Lean kernel remains the default.
+
 ## Compatibility and development
 
 Upgrading from v0.2.0 requires explicit subcommands and a matching worker for theorem queries. Existing compatible module records can be reused. The migration guide covers goals, Rust callers, custom policies and report consumers. Run `./scripts/test.sh` for the full GitHub Actions suite. Run `bash scripts/test-dist.sh` for just the downloadable archive and its bundled examples. The heavyweight platform comparisons have a separate offline harness. [v0.3.0 migration](docs/migration-v0.3.md) · [16 offline reference judgments](https://github.com/Goldbach-Proofs/leck/blob/v0.3.1/tests/compat/goldbach/README.md#v031-results)

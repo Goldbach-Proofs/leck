@@ -45,7 +45,14 @@ private def send (payload : ByteArray) : IO Unit := do
 private def blob (bytes : ByteArray) : Emit Unit := do
   if bytes.size > 128 * 1024 * 1024 then throw <| IO.userError "worker literal limit"
   u32 bytes.size
-  append fun b => b ++ bytes
+  -- Keep large payloads in their own block. A zero-length block ends
+  -- the whole stream, so only flush a nonempty prefix.
+  if bytes.size >= 262144 then
+    let pending ← modifyGet fun s : Encoding => (s.buffer, {s with buffer := .empty})
+    unless pending.isEmpty do send pending
+    send bytes
+  else
+    append fun b => b ++ bytes
 
 /-- Emit little-endian UInt64 limbs. Split large numbers only down to short
     runs. Shifting a very large number once per limb is quadratic, while
@@ -68,6 +75,17 @@ private partial def limbs (b : ByteArray) (x count : Nat) : ByteArray :=
     let shift := low * 64
     let smaller := x &&& ((1 <<< shift) - 1)
     limbs (limbs b smaller low) (x >>> shift) (count - low)
+
+-- An empty result selects the portable implementation. The byte count is
+-- derived independently here and in the native encoder.
+@[extern "leck_nat_limbs"]
+private opaque nativeLimbs (n : @& Nat) : ByteArray
+
+private def encodeNat (n count : Nat) : ByteArray := Id.run do
+  if count >= 64 then
+    let bytes := nativeLimbs n
+    if bytes.size == count * 8 then return bytes
+  return limbs (ByteArray.emptyWithCapacity (count * 8)) n count
 
 private def need (n : Name) : Emit Unit := do
   unless (← get).seen.contains n do
@@ -149,7 +167,7 @@ private partial def termId (e : Expr) : Emit Nat := do
       append (·.push 23)
       let count := n.log2 / 64 + 1
       if count > 16 * 1024 * 1024 then throw <| IO.userError "worker literal limit"
-      blob (limbs (ByteArray.emptyWithCapacity (count * 8)) n count)
+      blob (encodeNat n count)
   | .lit (.strVal s) =>
     for n in [`String, `String.ofList, `Char, `Char.ofNat, `List.nil, `List.cons] do need n
     append (·.push 24)
