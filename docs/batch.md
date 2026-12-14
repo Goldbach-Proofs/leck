@@ -1,6 +1,25 @@
 # Independent requests in one session
 
-Use the Rust `Session` API in an application that receives already compiled modules. The `judge` Cargo example is a serial reader for JSON Lines and a practical starting point for a controller. Build it from the source checkout. The release archive contains the standalone `leck` CLI and worker. [Runnable setup](../README.md#process-several-requests) · [Example source](../examples/judge.rs)
+Use the Rust `Session` API in an application that receives already compiled modules. The `judge` Cargo example is a serial reader for JSON Lines and a practical starting point for a controller. Build it from the source checkout. The release archive contains the standalone `leck` CLI and worker. [Example source](../examples/judge.rs)
+
+## Run the example
+
+Start in the repository root with Rust and the pinned Lean toolchain installed.
+
+```sh
+cargo build --release --locked --example judge
+lake build leck-worker
+export LECK_WORKER="$PWD/.lake/build/bin/leck-worker"
+judge="$PWD/target/release/examples/judge"
+cd examples/specification
+lake build +Lab.Proof:olean
+python3 prepare.py
+"$judge" --pin-imports library.json ./store --requests requests.jsonl
+```
+
+The example reports setup once and a verdict for each request. It exits with
+0 for success, 1 for a completed refusal and 2 for incomplete work. The
+highest status among the requests determines the batch exit code.
 
 ## Input
 

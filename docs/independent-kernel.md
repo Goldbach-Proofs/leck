@@ -46,6 +46,57 @@ process has no successful result. The export checker cannot establish which
 problem the author intended to solve. Use `leck match` with an independent
 specification when that matters.
 
+## How the Rust kernel checks an export
+
+1. **Decode once.** The reader resolves references between names, universe
+   levels, expressions and declarations. Worker threads share this immutable
+   representation.
+2. **Check the declarations.** Workers take groups of declarations. A group
+   can use preceding declarations in the export. Mutually defined inductives
+   stay together. The checker validates the whole export before returning
+   success, even when a later group finishes first.
+3. **Compare types.** A proof's inferred type must agree with its declared
+   type under definitional equality. For example, `n + 0` reduces to `n`.
+   A specialized evaluator handles computations over natural numbers and
+   Booleans, including many proofs by `decide +kernel`. It evaluates only
+   the operands needed for a result. Other terms use general conversion.
+4. **Reclaim temporary values.** Each thread keeps its own working state.
+   During long computations the evaluator follows live values from pending
+   operations and reclaims unreachable intermediate terms.
+
+Shortcuts for operations such as `List.length` and `List.get` require the
+standard library definitions they were checked against. A matching name alone
+cannot enable a shortcut. [Measurements on a list-heavy proof](benchmarks.md#a-128-module-submission)
+
+An export can contain axioms. Acceptance establishes type correctness relative
+to the declarations in the export. It does not authenticate the exporter or
+bind the proof to an external problem. For those checks, supply trusted inputs,
+[match a theorem](theorems-and-goals.md) and [apply an axiom policy](integration.md#attach-a-host-policy).
+
+## Rust API
+
+Use `leck-kernel = { path = "../leck/kernel" }` in a sibling project's
+`[dependencies]`. The library name in Rust is `leck_kernel`.
+
+```rust
+use leck_kernel::Program;
+use std::path::Path;
+
+fn main() -> Result<(), leck_kernel::Error> {
+    let program = Program::read(Path::new("prelude.ndjson"))?;
+    program.check(4)?;
+    println!("Checked {} declarations", program.declarations());
+    Ok(())
+}
+```
+
+`Program::decode(reader, estimated_bytes)` accepts a `std::io::Read` source.
+Reading or decoding prepares the input. Call `check` to obtain a verdict.
+The library reports `ErrorKind::Invalid`, `Unsupported` or `Internal` on failure.
+Only `Ok(())` from `check` means the whole export passed.
+
+For compiled Lean modules or resident judging, use the [project SDK](integration.md).
+
 ## Lean Kernel Arena
 
 The [Arena workflow](../.github/workflows/arena.yml) checks the standalone
