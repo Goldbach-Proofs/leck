@@ -4,6 +4,9 @@ use crate::{Error, R, syntax::*};
 use rustc_hash::FxHashMap as Map;
 use smallvec::SmallVec;
 
+// Exceeds the maximum finite offset at the comparison depth limit (8192).
+const HIGH_VALUE: u32 = 1 << 16;
+
 #[derive(Default)]
 pub struct Levels {
     nodes: Vec<Level>,
@@ -214,8 +217,6 @@ impl Levels {
         let mut right = Form::default();
         let mut seen = Map::default();
         self.flatten(a, 0, known, &mut left, &mut need, fuel, &mut seen)?;
-        seen.clear();
-        self.flatten(b, 0, known, &mut right, &mut need, fuel, &mut seen)?;
         if need != 0 {
             known.push((need, false));
             let zero = self.decide(a, b, known, fuel)?;
@@ -228,11 +229,76 @@ impl Levels {
             known.pop();
             return Ok(pos);
         }
+        seen.clear();
+        self.flatten(b, 0, known, &mut right, &mut need, fuel, &mut seen)?;
+        if need != 0 {
+            // Left is a flat maximum. Its constant lower bound is hardest
+            // to cover at the least assignment allowed by the guards.
+            // For each x + k also check x above every finite offset, with
+            // all other variables minimal. A right-hand term reaching this
+            // large value must itself contain x with sufficient offset. Its
+            // guards stay true when other variables grow. When x is zero
+            // the constant check already covers k.
+            //
+            // Splitting on unrelated right-hand guards instead creates an
+            // exponential search even for a sum of independent maxima.
+            seen.clear();
+            if self.at(b, known, NONE, fuel, &mut seen)? < left.min {
+                return Ok(false);
+            }
+            for (n, k) in left.args {
+                seen.clear();
+                if self.at(b, known, n, fuel, &mut seen)? < HIGH_VALUE + k {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         Ok(left.min <= right.min
             && left
                 .args
                 .iter()
                 .all(|(x, k)| right.args.iter().any(|(y, j)| x == y && j >= k)))
+    }
+    // Evaluate the right side at a least assignment, optionally adding
+    // HIGH_VALUE to one free variable. A known-positive variable denotes
+    // a fresh natural plus one in the corresponding flattened left term.
+    fn at(
+        &self,
+        a: U,
+        known: &[(Name, bool)],
+        high: Name,
+        fuel: &mut usize,
+        seen: &mut Map<U, u32>,
+    ) -> R<u32> {
+        if let Some(&n) = seen.get(&a) {
+            return Ok(n);
+        }
+        if *fuel == 0 {
+            return Err(Error::unsupported("level evaluation budget"));
+        }
+        *fuel -= 1;
+        let v = match self.nodes[a as usize] {
+            Level::Zero => 0,
+            Level::Param(n) => {
+                u32::from(known.contains(&(n, true))) + if n == high { HIGH_VALUE } else { 0 }
+            }
+            Level::Succ(x) => self.at(x, known, high, fuel, seen)? + 1,
+            Level::Max(x, y) => self
+                .at(x, known, high, fuel, seen)?
+                .max(self.at(y, known, high, fuel, seen)?),
+            Level::IMax(x, y) => {
+                let r = self.at(y, known, high, fuel, seen)?;
+                if r == 0 {
+                    0
+                } else {
+                    r.max(self.at(x, known, high, fuel, seen)?)
+                }
+            }
+            Level::Absent => unreachable!(),
+        };
+        seen.insert(a, v);
+        Ok(v)
     }
     // 0: forced zero, NONE: positive, other: undecided parameter.
     fn positive(
@@ -339,6 +405,82 @@ struct Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_imax_guards_do_not_need_a_cartesian_product() {
+        let mut l = Levels::new();
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        for i in 0..20 {
+            let x = l.param(3 * i + 1);
+            let y = l.param(3 * i + 2);
+            let z = l.param(3 * i + 3);
+            let yz = l.max(y, z);
+            let u = l.imax(x, yz);
+            let xy = l.imax(x, y);
+            let xz = l.imax(x, z);
+            let v = l.max(xy, xz);
+            a = l.max(a, u);
+            b = l.max(b, v);
+            c = l.max(c, if i == 19 { xy } else { v });
+        }
+        assert!(l.eq(a, b).unwrap());
+        assert!(!l.eq(a, c).unwrap());
+    }
+
+    #[test]
+    fn compare_guarded_levels_against_concrete_assignments() {
+        // Build the value table independently of the symbolic evaluator.
+        // Check every pair on a grid including zero, one and separated large values.
+        let mut l = Levels::new();
+        let a = l.param(1);
+        let b = l.param(2);
+        let c = l.param(3);
+        let grid = [0, 1, 2, 3, 4, 5, 6, 7, 8, 64];
+        let mut rows = vec![Vec::new(); 4];
+        for x in grid {
+            for y in grid {
+                for z in grid {
+                    for (r, v) in rows.iter_mut().zip([0, x, y, z]) {
+                        r.push(v);
+                    }
+                }
+            }
+        }
+        let mut levels: Vec<_> = [0, a, b, c].into_iter().zip(rows).collect();
+        let mut seed = 1u32;
+        let mut pick = |n| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as usize >> 8) % n
+        };
+        for _ in 0..6 {
+            let n = levels.len();
+            for _ in 0..18 {
+                let (x, v) = &levels[pick(n)];
+                let (y, w) = &levels[pick(n)];
+                let pair = match pick(4) {
+                    0 => (l.succ(*x), v.iter().map(|a| a + 1).collect()),
+                    1 => (
+                        l.max(*x, *y),
+                        v.iter().zip(w).map(|(&a, &b)| a.max(b)).collect(),
+                    ),
+                    _ => (
+                        l.imax(*x, *y),
+                        v.iter()
+                            .zip(w)
+                            .map(|(&a, &b)| if b == 0 { 0 } else { a.max(b) })
+                            .collect(),
+                    ),
+                };
+                levels.push(pair);
+            }
+        }
+        for (a, x) in &levels {
+            for (b, y) in &levels {
+                let expected = x.iter().zip(y).all(|(a, b)| a <= b);
+                assert_eq!(l.leq(*a, *b).unwrap(), expected, "{a} <= {b}");
+            }
+        }
+    }
+
     #[test]
     fn guarded_levels() {
         let mut l = Levels::new();
