@@ -104,7 +104,7 @@ impl Check<'_>{
     };
     self.intern_big(n)
  }
- fn binary(&mut self,op:Op,a:V,b:V)->R<V>{
+ pub(super) fn binary(&mut self,op:Op,a:V,b:V)->R<V>{
     let (Small(x),Small(y))=(self.node(a),self.node(b))else{return self.big_op(op,a,b)};
     let r=match op{
         Add=>x.checked_add(y),Sub=>Some(x.saturating_sub(y)),Mul=>x.checked_mul(y),

@@ -26,7 +26,8 @@ impl Kernel {
     pub(crate) fn schema(self)->&'static str{
         match self{
             Self::Official=>"leck.kernel.v1",
-            Self::Independent=>"leck.kernel.independent.v1",
+            // v1 could have used dashu-int before its NTT carry fix.
+            Self::Independent=>"leck.kernel.independent.v2",
         }
     }
     pub(crate) fn require(self,supported:u32)->Result<()>{

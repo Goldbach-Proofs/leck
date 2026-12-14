@@ -848,3 +848,40 @@ impl Check<'_>{
         matches!(self.node(v),Const(k,0) if k==self.prim.yes||k==self.prim.no||k==self.prim.zero)
  }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // A sparse, hand-expandable square. At 4001 64-bit limbs the NTT
+    // implementation in dashu-int 0.6.2 dropped a carry worth 2^192.
+    // The reference only needs a two-limb product and shifts.
+    #[test]
+    fn sparse_products_keep_the_top_carry() {
+        let p=Program::default();
+        let naturals=Naturals::default();
+        let mut c=Check{p:&p,prim:primitive::Primitives::new(&p),naturals:&naturals,
+            h:Heap::new(),depth:0,limit:0,steps:0,budget:u64::MAX,trace:false};
+        let lo=(BigUint::from((1u64<<63)+1)<<64usize)+(u64::MAX-1);
+        for shift in [3999usize*64,4000*64,4096*64] {
+            let x=(BigUint::ONE<<shift)+&lo;
+            let expected=(BigUint::ONE<<(shift*2))+(&lo<<(shift+1))+&lo*&lo;
+            let wrong=&expected-(BigUint::ONE<<192usize);
+            let a=c.intern_big(x.clone()).unwrap();
+            let two=c.v(Small(2));
+            let want=c.intern_big(expected.clone()).unwrap();
+            let defect=c.intern_big(wrong.clone()).unwrap();
+            for (op,b) in [(Op::Mul,a),(Op::Pow,two)] {
+                let r=c.binary(op,a,b).unwrap();
+                assert!(c.eq(want,r).unwrap());
+                assert!(!c.eq(defect,r).unwrap());
+                let mut machine=Machine::new(&c);
+                let v=machine.bigint(x.clone()).unwrap();
+                let arg=if matches!(op,Op::Pow){NUM|2}else{v};
+                let actual=machine.op(op,v,arg).unwrap();
+                let n=machine.large(actual).unwrap();
+                assert!(n==expected);
+                assert!(n!=wrong);
+            }
+        }
+    }
+}
