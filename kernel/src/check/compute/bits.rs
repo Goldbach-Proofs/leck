@@ -29,8 +29,9 @@ impl Machine<'_> {
     pub(super) fn bit_op(&mut self, op: Op, a: T, b: T) -> Option<T> {
         if matches!(op, Op::Shl) && a == NUM | 1 {
             let n = self.small(b)?;
-            if (4096..arithmetic::VM_BITS).contains(&n) {
-                return Some(self.alloc(Cell::Power(n as u32)));
+            if n >= 4096 {
+                let k = arithmetic::shift_count(1, n)?;
+                return Some(self.alloc(Cell::Power(k)));
             }
         }
         if a & KIND != 0 {

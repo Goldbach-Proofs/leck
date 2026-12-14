@@ -6,20 +6,26 @@ use dashu_base::{BitTest, PowerOfTwo};
 #[cfg(feature = "malachite")]
 use malachite_base::num::arithmetic::traits::{Pow, Square};
 
-// The fast evaluator can decline an observation and return control to
-// ordinary conversion. Enforce each path's result limit *before* allocating.
-pub(super) const VM_BITS: u64 = 1 << 31;
-pub(super) const MAX_BITS: u64 = 1 << 33;
+// Match Lean 4.36's default LEAN_NAT_MAX_SIZE on the pinned 64-bit
+// toolchain. Both the scalar evaluator and regular conversion use these
+// bounds. Lean counts 64-bit limbs, with at least one for a scalar.
+const MAX_BYTES: u64 = 128 << 20;
+pub(super) const MAX_BITS: u64 = 8 * MAX_BYTES;
 
-pub(super) fn shift_count(bits: usize, count: u64, limit: u64) -> Option<u32> {
+fn size_bytes(bits: usize) -> u64 {
+    (bits as u64).div_ceil(64).max(1) * 8
+}
+
+pub(super) fn shift_count(bits: usize, count: u64) -> Option<u32> {
     if bits == 0 {
         return Some(0);
     }
-    let result = (bits as u64).checked_add(count)?;
-    if result > limit || result > usize::MAX as u64 {
-        return None;
-    }
-    u32::try_from(count).ok()
+    let k = u32::try_from(count).ok()?;
+    (size_bytes(bits) + count / 8 < MAX_BYTES).then_some(k)
+}
+
+pub(super) fn power_count(bits: usize, count: u32) -> Option<u32> {
+    (bits <= 1 || count == 0 || size_bytes(bits) <= MAX_BYTES / u64::from(count)).then_some(count)
 }
 
 #[cfg(feature = "malachite")]
@@ -77,19 +83,20 @@ mod tests {
     use super::*;
     #[test]
     fn shifts_bound_the_result_before_allocating() {
-        for limit in [VM_BITS, MAX_BITS] {
-            assert_eq!(shift_count(0, u64::MAX, limit), Some(0));
-            assert_eq!(shift_count(1, u64::MAX, limit), None);
-            assert_eq!(shift_count(4096, limit, limit), None);
-        }
+        assert_eq!(shift_count(0, u64::MAX), Some(0));
+        assert_eq!(shift_count(1, u64::MAX), None);
+        assert_eq!(shift_count(1, 1 << 32), None);
+        assert_eq!(shift_count(1, 256 << 23), None);
         assert_eq!(
-            shift_count(4096, VM_BITS - 4096, VM_BITS),
-            Some((VM_BITS - 4096) as u32)
+            shift_count(4096, MAX_BITS - 4096 - 1),
+            Some((MAX_BITS - 4097) as u32)
         );
-        assert_eq!(shift_count(4096, VM_BITS - 4095, VM_BITS), None);
-        assert_eq!(shift_count(1, 1 << 32, MAX_BITS), None);
-        // Lean uses a 32-bit count for a nonzero left operand.
-        assert_eq!(shift_count(32, 64, MAX_BITS), Some(64));
+        assert_eq!(shift_count(4096, MAX_BITS - 4096), None);
+        assert_eq!(shift_count(32, 64), Some(64));
+        assert_eq!(power_count(1, u32::MAX), Some(u32::MAX));
+        assert_eq!(power_count(2, 1 << 24), Some(1 << 24));
+        assert_eq!(power_count(2, (1 << 24) + 1), None);
+        assert_eq!(power_count(65, (1 << 23) + 1), None);
     }
 
     #[cfg(feature = "malachite")]

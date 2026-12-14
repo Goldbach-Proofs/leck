@@ -421,7 +421,7 @@ impl<'a> Machine<'a> {
         if let Some(k) = n.to_u64() {
             return Some(self.num(k));
         }
-        if (n.bit_len() as u64) > arithmetic::VM_BITS {
+        if (n.bit_len() as u64) > arithmetic::MAX_BITS {
             return None;
         }
         self.adopt(Wide::Natural(n))
@@ -655,12 +655,13 @@ impl<'a> Machine<'a> {
                     x % y
                 }
             }
-            Pow if x.is_zero() => BigUint::from(u8::from(y.is_zero())),
-            Pow if x.bit_len() == 1 => return Some(a),
             Pow => {
-                let k = y.to_u32()?;
-                if (x.bit_len() as u64).saturating_mul(k as u64) > arithmetic::VM_BITS {
-                    return None;
+                let k = arithmetic::power_count(x.bit_len(), y.to_u32()?)?;
+                if x.is_zero() {
+                    return Some(NUM | T::from(k == 0));
+                }
+                if x.bit_len() == 1 {
+                    return Some(a);
                 }
                 arithmetic::power(x, k)
             }
@@ -678,7 +679,7 @@ impl<'a> Machine<'a> {
             Xor => x ^ y,
             Shl if x.is_zero() => return Some(NUM),
             Shl => {
-                let k = arithmetic::shift_count(x.bit_len(), y.to_u64()?, arithmetic::VM_BITS)?;
+                let k = arithmetic::shift_count(x.bit_len(), y.to_u64()?)?;
                 x << (k as usize)
             }
             Shr => {
@@ -1499,6 +1500,36 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_counts_are_checked_in_both_evaluators() {
+        let p = Program::default();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let one = c.v(Small(1));
+        for (op, count) in [
+            (Op::Pow, 1u64 << 32),
+            (Op::Shl, 1 << 32),
+            (Op::Shl, 256 << 23),
+        ] {
+            let b = c.v(Small(count));
+            assert_eq!(
+                c.binary(op, one, b).unwrap_err().kind(),
+                crate::ErrorKind::Invalid
+            );
+            let mut machine = Machine::new(&c);
+            let n = machine.num(count);
+            assert_eq!(machine.op(op, NUM | 1, n), None);
+        }
+        let zero = c.v(Small(0));
+        let huge = c.v(Small(1 << 32));
+        assert_eq!(c.binary(Op::Shl, zero, huge).unwrap(), zero);
+        assert!(c.binary(Op::Pow, zero, huge).is_err());
+        let mut machine = Machine::new(&c);
+        let n = machine.num(1 << 32);
+        assert_eq!(machine.op(Op::Shl, NUM, n), Some(NUM));
+        assert_eq!(machine.op(Op::Pow, NUM, n), None);
+    }
+
     // A sparse, hand-expandable square. At 4001 64-bit limbs the NTT
     // implementation in dashu-int 0.6.2 dropped a carry worth 2^192.
     // The reference only needs a two-limb product and shifts.

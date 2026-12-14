@@ -178,7 +178,7 @@ impl Machine<'_> {
                 .fold(0u64, |acc, (i, &w)| acc | ((w as u64) << (i * W as usize)));
             return Some(self.num(n));
         }
-        if bits > arithmetic::VM_BITS {
+        if bits > arithmetic::MAX_BITS {
             return None;
         }
         self.adopt(Wide::Digits(ws))
@@ -195,7 +195,7 @@ impl Machine<'_> {
                 return None;
             }
             if matches!(op, Shl) {
-                let k = arithmetic::shift_count(x.bit_len(), y, arithmetic::VM_BITS)?;
+                let k = arithmetic::shift_count(x.bit_len(), y)?;
                 return self.digits(shift(x.as_words(), k));
             }
             if matches!(op, Mul) && y > 1 {

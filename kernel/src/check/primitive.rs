@@ -108,7 +108,7 @@ impl Check<'_> {
     }
     pub(super) fn intern_big(&mut self, n: BigUint) -> R<V> {
         if (n.bit_len() as u64) > arithmetic::MAX_BITS {
-            return Err(Error::unsupported("numeral size"));
+            invalid!("numeral size limit");
         }
         if let Some(k) = n.to_u64() {
             return Ok(self.v(Small(k)));
@@ -176,16 +176,19 @@ impl Check<'_> {
                     x % y
                 }
             }
-            Pow if x.is_zero() => BigUint::from(u8::from(y.is_zero())),
-            Pow if (x.bit_len() as u64) == 1 => x,
             Pow => {
+                // The count must fit even when the base is 0 or 1.
                 let exp = y
                     .to_u32()
-                    .ok_or_else(|| Error::unsupported("large exponent"))?;
-                if (x.bit_len() as u64).saturating_mul(exp as u64) > arithmetic::MAX_BITS {
-                    return Err(Error::unsupported("power size"));
+                    .and_then(|k| arithmetic::power_count(x.bit_len(), k))
+                    .ok_or_else(|| Error::invalid("Nat.pow limit"))?;
+                if x.is_zero() {
+                    BigUint::from(u8::from(exp == 0))
+                } else if x.bit_len() == 1 {
+                    x
+                } else {
+                    arithmetic::power(&x, exp)
                 }
-                arithmetic::power(&x, exp)
             }
             Gcd => {
                 let (mut x, mut y) = (x, y);
@@ -203,8 +206,8 @@ impl Check<'_> {
             Shl => {
                 let bits = y
                     .to_u64()
-                    .and_then(|k| arithmetic::shift_count(x.bit_len(), k, arithmetic::MAX_BITS))
-                    .ok_or_else(|| Error::unsupported("large shift"))?;
+                    .and_then(|k| arithmetic::shift_count(x.bit_len(), k))
+                    .ok_or_else(|| Error::invalid("Nat.shiftLeft limit"))?;
                 x << (bits as usize)
             }
             Shr => match y.to_usize() {
