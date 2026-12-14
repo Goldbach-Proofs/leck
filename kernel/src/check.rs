@@ -216,14 +216,16 @@ impl Program {
         let remaining = self.decls.len() - self.groups[first].first as usize;
         let next = AtomicUsize::new(first);
         let cancelled = AtomicBool::new(false);
+        let workers = jobs.clamp(1, 256).min(count - first);
         let chunk = if count - first < 4096 {
             1
         } else if count - first < 80_000 {
             12
         } else {
-            256
+            // Adjacent declarations share environments and evaluated terms.
+            // Leave enough ranges per worker to redistribute uneven loads.
+            ((count - first) / (workers * 32)).clamp(256, 8192)
         };
-        let workers = jobs.clamp(1, 256).min(count - first);
         let naturals = compute::Naturals::default();
         thread::scope(|scope| {
             let mut joins = Vec::new();
@@ -503,10 +505,14 @@ impl Check<'_> {
         }
         let sub = self.h.levels.bind(params, us);
         if self.h.roots.len() <= sub as usize {
+            // Skipping a conservative prefix can reach an empty environment
+            // (HIGH over-approximates distant dependencies). Its universe
+            // substitution must survive even when no value slots remain.
+            let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
-                tail: 0,
+                tail: id,
                 slot: 0,
-                jump: 0,
+                jump: id,
                 sub,
                 pad: 0,
                 top: 0,
@@ -540,7 +546,7 @@ impl Check<'_> {
                 return id;
             }
         }
-        // Keep one four-binder skip link. Empty environments link to zero.
+        // Keep one four-binder skip link. Each empty root links to itself.
         let rows = &self.h.env;
         let parent = rows[env as usize];
         let jump = rows[rows[parent.tail as usize].tail as usize].tail;
@@ -611,16 +617,21 @@ impl Check<'_> {
         Ok(self.p.decls[ix as usize])
     }
     #[inline]
-    fn slot(&self, mut env: Env, i: u32) -> R<V> {
-        if i >= env {
-            invalid!("loose bound variable {i}")
-        }
+    fn outer(&self, mut env: Env, i: u32) -> Env {
         for _ in 0..i / 4 {
             env = self.h.env[env as usize].jump
         }
         for _ in 0..i % 4 {
             env = self.h.env[env as usize].tail
         }
+        env
+    }
+    #[inline]
+    fn slot(&self, env: Env, i: u32) -> R<V> {
+        if i >= env {
+            invalid!("loose bound variable {i}")
+        }
+        let env = self.outer(env, i);
         let v = self.h.env[env as usize].slot;
         require!(v != 0, "loose bound variable {i}");
         Ok(v)
@@ -727,7 +738,9 @@ impl Check<'_> {
         }
         let usage = self.p.uses[e as usize];
         let key = if usage & BVAR_MASK != 0 {
-            env
+            // All slots before the first set bit are unused. Compare the
+            // exact remaining environment, not a hash or a sampled value.
+            self.outer(env, usage.trailing_zeros())
         } else if usage == 0 {
             0
         } else {
@@ -737,7 +750,11 @@ impl Check<'_> {
         if cache != 0 {
             return Ok(cache);
         }
-        self.evaluate(e, env, key, node)
+        if node.tag() == APP {
+            self.eval_app(e, env, key, node)
+        } else {
+            self.evaluate(e, env, key, node)
+        }
     }
     #[inline(always)]
     fn fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
@@ -746,6 +763,17 @@ impl Check<'_> {
         }
         self.reg(f, xs)
     }
+    // Keep the application spine walk independent of the larger evaluator
+    // frame. It is the most frequent cache miss on large libraries.
+    #[inline(never)]
+    fn eval_app(&mut self, e: E, env: Env, key: Env, node: Expr) -> R<V> {
+        self.start()?;
+        let v = self.eval_call(node, env)?;
+        self.depth -= 1;
+        self.h.eval.put(e, key, v);
+        Ok(v)
+    }
+    #[inline(always)]
     fn eval_call(&mut self, mut call: Expr, env: Env) -> R<V> {
         let last = self.eval(call.b(), env)?;
         let mut p = self.p.expr(call.a());
@@ -815,12 +843,6 @@ impl Check<'_> {
                     .levels
                     .instantiate(self.p, b, self.h.env[env as usize].sub)?,
             ),
-            APP => {
-                let v = self.eval_call(node, env)?;
-                self.depth -= 1;
-                self.h.eval.put(e, key, v);
-                return Ok(v);
-            }
             LAM => Lam(self.eval(a, env)?, self.capture(b, env)?),
             PI => Pi(self.eval(a, env)?, self.capture(b, env)?),
             LET => {
@@ -1015,6 +1037,55 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evaluation_keys_keep_all_observable_slots() {
+        let mut p = Program::default();
+        p.exprs.extend([
+            Expr::new(BVAR, 0, 5),
+            Expr::new(NAT, 0, 7),
+            Expr::new(APP, 0, 1),
+        ]);
+        p.uses.extend([32, 0, 32]);
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let a = c.v(Small(21));
+        let b = c.v(Small(22));
+        let mut run = |used, unused| {
+            let mut env = c.push(0, used);
+            for _ in 0..5 {
+                env = c.push(env, unused);
+            }
+            let v = c.eval(2, env).unwrap();
+            (c.head(v), c.h.eval.len())
+        };
+        let (v, writes) = run(a, a);
+        assert_eq!(v, a);
+        assert_eq!(run(a, b), (a, writes));
+        assert_eq!(run(b, a).0, b);
+        assert!(c.eval(2, 0).is_err());
+    }
+
+    #[test]
+    fn a_conservative_free_slot_mask_cannot_erase_universe_substitution() {
+        let mut p = Program::default();
+        p.levels.extend([Level::Zero, Level::Param(1)]);
+        p.lists.intern(&[]);
+        let params = p.lists.intern(&[1]);
+        p.exprs.push(Expr::new(SORT, 0, 1));
+        // Simulate a saturated mask after discharging the actual binder.
+        p.uses.push(OPEN_LEVELS | HIGH);
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        for u in [0, 1, 0] {
+            let us = c.h.levels.lists.intern(&[u]);
+            let root = c.root(params, us);
+            let env = c.push(root, 1);
+            let v = c.eval(0, env).unwrap();
+            assert_eq!(c.node(v), Sort(u));
+            assert!(c.slot(env, 1).is_err());
+        }
+    }
 
     #[test]
     fn cumulative_steps_are_statistics_except_during_speculation() {
