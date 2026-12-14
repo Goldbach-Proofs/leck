@@ -1004,3 +1004,35 @@ impl Check<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_avoiding_substitution_alpha_renames_bound_local() {
+        let p = Program::default();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+
+        let prop = c.v(Sort(0));
+        let x = c.local(prop);
+        let y = c.local(prop);
+        // Build `fun (y : Prop) => (x y)` as an abstracted Lam over y.
+        let body = c.app(x, y);
+        let lam = c.abstract_lam(y, body);
+        // Substitute x := y into `fun (y : Prop) => x y`.
+        // Without alpha-renaming, this would capture y and become `fun y => y y`.
+        // With capture-avoidance, applying the result to z must yield `y z`, not `z z`.
+        let substituted = c.replace(lam, x, y).unwrap();
+        let Lam(_, scope) = c.node(substituted) else {
+            unreachable!()
+        };
+        let z = c.local(prop);
+        let applied = c.inst(scope, z).unwrap();
+        let expected = c.app(y, z);
+        let captured = c.app(z, z);
+        assert_eq!(applied, expected);
+        assert_ne!(applied, captured);
+    }
+}

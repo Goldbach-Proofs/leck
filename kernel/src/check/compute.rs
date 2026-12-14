@@ -51,7 +51,7 @@ impl Naturals {
 type T = u32;
 const KIND: u32 = 3 << 30;
 const ID: u32 = !KIND;
-const SYM: u32 = 1 << 30;
+pub(super) const SYM: u32 = 1 << 30;
 const NUM: u32 = 2 << 30;
 const RAW: u32 = 3 << 30;
 
@@ -117,7 +117,7 @@ enum Scalar {
     Bool(bool),
 }
 
-struct Machine<'a> {
+pub(super) struct Machine<'a> {
     p: &'a Program,
     prim: &'a primitive::Primitives,
     limit: u32,
@@ -174,7 +174,7 @@ fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
     dest.push(std::mem::replace(&mut src[old], Cell::Moved(*t)));
 }
 impl<'a> Machine<'a> {
-    fn new(c: &'a Check<'_>) -> Self {
+    pub(super) fn new(c: &'a Check<'_>) -> Self {
         Self::empty(c.p, &c.prim, c.limit, c.naturals)
     }
     fn empty(
@@ -465,7 +465,7 @@ impl<'a> Machine<'a> {
             self.alloc(Cell::Wide(n))
         }
     }
-    fn bigint(&mut self, n: BigUint) -> Option<T> {
+    pub(super) fn bigint(&mut self, n: BigUint) -> Option<T> {
         if let Some(k) = n.to_u64() {
             return Some(self.num(k));
         }
@@ -540,7 +540,7 @@ impl<'a> Machine<'a> {
             Cow::Owned(x.shift_right(shift))
         })
     }
-    fn large(&self, t: T) -> Option<BigUint> {
+    pub(super) fn large(&self, t: T) -> Option<BigUint> {
         self.operand(t).map(Cow::into_owned)
     }
     #[inline]
@@ -587,7 +587,7 @@ impl<'a> Machine<'a> {
             .then_some(SYM | n)
     }
     #[inline]
-    fn op(&mut self, op: Op, a: T, b: T) -> Option<T> {
+    pub(super) fn op(&mut self, op: Op, a: T, b: T) -> Option<T> {
         use Op::*;
         if let (Some(x), Some(y)) = (self.small(a), self.small(b)) {
             let z = match op {
@@ -2218,5 +2218,72 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn word_ops_above_2048_bits_match_exact_naturals_and_gc() {
+        let p = Program::default();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let a_val = (BigUint::ONE << 2500usize) + (BigUint::ONE << 1000usize) + 0x1234_5678u64;
+        let b_val = (BigUint::ONE << 2300usize) + (BigUint::ONE << 64usize) + 0x9abc_def0u64;
+
+        let ops = [
+            (Op::Add, &a_val + &b_val),
+            (Op::Sub, &a_val - &b_val),
+            (Op::Or, &a_val | &b_val),
+            (Op::Xor, &a_val ^ &b_val),
+            (Op::And, &a_val & &b_val),
+        ];
+
+        // Direct word_op paths (>= 2048 bits): Add, Sub, Or, Xor, And, Shl, Mul (wide*small & small*wide).
+        {
+            let mut m = Machine::new(&c);
+            let a = m.bigint(a_val.clone()).unwrap();
+            let b = m.bigint(b_val.clone()).unwrap();
+
+            for (op, expected) in &ops {
+                let r = m.op(*op, a, b).unwrap();
+                assert_eq!(m.large(r).unwrap(), *expected, "{op:?}");
+            }
+            // Saturating Sub when left < right.
+            assert_eq!(m.op(Op::Sub, b, a), Some(NUM));
+
+            // Wide * small and small * wide, plus wide << k.
+            let factor = 37u64;
+            let f_num = m.num(factor);
+            let r1 = m.op(Op::Mul, a, f_num).unwrap();
+            let r2 = m.op(Op::Mul, f_num, a).unwrap();
+            assert_eq!(m.large(r1).unwrap(), &a_val * factor);
+            assert_eq!(m.large(r2).unwrap(), &a_val * factor);
+
+            let s131 = m.num(131);
+            let shl = m.op(Op::Shl, a, s131).unwrap();
+            assert_eq!(m.large(shl).unwrap(), &a_val << 131usize);
+
+            // Shifted AND on both sides: a & (b >> 73) and (b >> 73) & a.
+            let s73 = m.num(73);
+            let b_shr = m.op(Op::Shr, b, s73).unwrap();
+            let and_r = m.op(Op::And, a, b_shr).unwrap();
+            let and_l = m.op(Op::And, b_shr, a).unwrap();
+            let want_and = &a_val & (&b_val >> 73usize);
+            assert_eq!(m.large(and_r).unwrap(), want_and);
+            assert_eq!(m.large(and_l).unwrap(), want_and);
+
+            // Verify Wide::Digits survives GC intact.
+            let mut control = Atom(shl);
+            m.collect(&mut control).unwrap();
+            let Atom(moved) = control else { unreachable!() };
+            assert_eq!(m.large(moved).unwrap(), &a_val << 131usize);
+        }
+
+        // Also compare against Check::binary.
+        let ca = c.intern_big(a_val).unwrap();
+        let cb = c.intern_big(b_val).unwrap();
+        for (op, expected) in ops {
+            let cr = c.binary(op, ca, cb).unwrap();
+            let want = c.intern_big(expected).unwrap();
+            assert!(c.eq(cr, want).unwrap());
+        }
     }
 }

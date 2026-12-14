@@ -107,4 +107,74 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn compact_bit_ops_and_gc_match_exact_naturals() {
+        let p = Program::default();
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+
+        // 1 << 4096 -> Cell::Power(4096)
+        let pow = m.bit_op(Op::Shl, NUM | 1, NUM | 4096).unwrap();
+        assert!(matches!(m.cells[pow as usize], Cell::Power(4096)));
+        assert_eq!(m.materialize_bits(pow).unwrap(), BigUint::ONE << 4096usize);
+
+        // (1 << 4096) - 1 -> Cell::Ones(4096)
+        let ones = m.bit_op(Op::Sub, pow, NUM | 1).unwrap();
+        assert!(matches!(m.cells[ones as usize], Cell::Ones(4096)));
+        assert_eq!(m.materialize_bits(ones).unwrap(), mask(4096));
+
+        // Mask XOR wide -> Cell::Inverted(y, 4096)
+        let y_val = (BigUint::ONE << 3000usize) + (BigUint::ONE << 127usize) + 0xdead_beefu64;
+        let y_cell = m.bigint(y_val.clone()).unwrap();
+        let inv = m.bit_op(Op::Xor, ones, y_cell).unwrap();
+        assert!(matches!(m.cells[inv as usize], Cell::Inverted(_, 4096)));
+        assert_eq!(m.materialize_bits(inv).unwrap(), mask(4096) ^ &y_val);
+
+        // Overflowing y (> 4096 bits) declines Cell::Inverted.
+        let y_too_wide = m.bigint(BigUint::ONE << 4096usize).unwrap();
+        assert_eq!(m.bit_op(Op::Xor, ones, y_too_wide), None);
+
+        // Shifting Inverted by s >= n returns 0 (NUM).
+        assert_eq!(m.bit_op(Op::Shr, inv, NUM | 4096), Some(NUM));
+        assert_eq!(m.bit_op(Op::Shr, inv, NUM | 5000), Some(NUM));
+
+        // Shifting Inverted by s < n produces Cell::Shifted(inv, s).
+        let s = 131u32;
+        let shifted = m.bit_op(Op::Shr, inv, NUM | s).unwrap();
+        assert!(matches!(m.cells[shifted as usize], Cell::Shifted(_, 131)));
+        let want_shifted = (mask(4096) ^ &y_val) >> (s as usize);
+        assert_eq!(m.materialize_bits(shifted).unwrap(), want_shifted);
+
+        // AND with x fitting within (n - s) bits uses fast path; wider x returns None and falls back.
+        let x_fit = mask(4096 - s);
+        let x_fit_cell = m.bigint(x_fit.clone()).unwrap();
+        let fast = m.bit_op(Op::And, x_fit_cell, shifted).unwrap();
+        assert_eq!(m.large(fast).unwrap(), &x_fit & &want_shifted);
+
+        // Unshifted AND with Inverted.
+        let x_small = (BigUint::ONE << 4095usize) + 99u32;
+        let x_small_cell = m.bigint(x_small.clone()).unwrap();
+        let fast0 = m.bit_op(Op::And, x_small_cell, inv).unwrap();
+        assert_eq!(m.large(fast0).unwrap(), &x_small & (mask(4096) ^ &y_val));
+
+        // x wider than (n - s) declines bit_op, so op_big falls back to materialize_bits.
+        let x_over = BigUint::ONE << ((4096 - s) as usize);
+        let x_over_cell = m.bigint(x_over.clone()).unwrap();
+        assert_eq!(m.bit_op(Op::And, x_over_cell, shifted), None);
+        let fallback = m.op(Op::And, x_over_cell, shifted).unwrap();
+        assert_eq!(m.large(fallback).unwrap(), &x_over & &want_shifted);
+
+        // Inverted value equal to zero (mask ^ mask == 0) materializes to zero.
+        let full_cell = m.bigint(mask(4096)).unwrap();
+        let zero_inv = m.bit_op(Op::Xor, ones, full_cell).unwrap();
+        assert_eq!(m.materialize_bits(zero_inv).unwrap(), BigUint::ZERO);
+
+        // Trigger GC with a live shifted inverted cell and verify exact value survives movement.
+        let mut control = Atom(shifted);
+        m.collect(&mut control).unwrap();
+        let Atom(moved) = control else { unreachable!() };
+        assert_eq!(m.materialize_bits(moved).unwrap(), want_shifted);
+    }
 }

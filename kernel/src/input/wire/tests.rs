@@ -307,3 +307,73 @@ fn inductive_flags_are_checked_as_booleans_and_against_the_block() {
         token([36, 37, 38], 13, flags).fails(3, Invalid, "incorrect induction flags");
     }
 }
+
+#[test]
+fn worker_reordering_preserves_verdicts_across_threads() {
+    // Chain: P : Prop, Q : Prop, h : P, f : P -> Q := fun _ => q (where q : Q),
+    // thm : Q := f h. Emit declarations in multiple permutations and check both
+    // valid and ill-typed batches across 1, 2, and 4 worker threads.
+    let build = |order: &[usize], bad_body: bool| -> Stream {
+        let mut s = Stream::symbols(&["P", "Q", "q", "h", "f", "thm"]);
+        // exprs:
+        // 0: Sort 0 (Prop)
+        // 1: Const P
+        // 2: Const Q
+        // 3: Const q
+        // 4: Const h
+        // 5: Pi P Q
+        // 6: Lam P q
+        // 7: Const f
+        // 8: App f h
+        s.record(21, &[0])
+            .record(22, &[1, 0])
+            .record(22, &[2, 0])
+            .record(22, &[3, 0])
+            .record(22, &[4, 0])
+            .record(17, &[1, 2])
+            .record(18, &[1, 3])
+            .record(22, &[5, 0])
+            .record(16, &[7, 4]);
+        for &idx in order {
+            match idx {
+                0 => s.record(32, &[1, 0, 0]),       // axiom P : Prop
+                1 => s.record(32, &[2, 0, 0]),       // axiom Q : Prop
+                2 => s.record(32, &[3, 0, 2]),       // axiom q : Q
+                3 => s.record(32, &[4, 0, 1]),       // axiom h : P
+                4 => s.record(33, &[5, 0, 5, 6, 1]), // def f : P -> Q := fun _ => q
+                5 => s.record(34, &[6, 0, 2, if bad_body { 4 } else { 8 }]), // thm : Q := f h (or h)
+                _ => unreachable!(),
+            };
+        }
+        s
+    };
+
+    for order in [
+        [0, 1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1, 0],
+        [4, 2, 5, 0, 3, 1],
+        [3, 5, 1, 4, 0, 2],
+    ] {
+        let good = build(&order, false).finish();
+        let bad = build(&order, true).finish();
+        for jobs in [1, 2, 4] {
+            let spans = replay_worker(&good[..], 6, jobs).unwrap();
+            assert_eq!(spans.iter().map(|s| s.count).sum::<usize>(), 6);
+            let err = replay_worker(&bad[..], 6, jobs).unwrap_err();
+            assert_eq!(err.kind(), Invalid, "{err}");
+            assert!(err.to_string().contains("thm: type mismatch"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn worker_rejects_forged_primitives_in_local_declarations() {
+    for (ns, item) in [("Nat", "add"), ("Nat", "gcd"), ("Char", "ofNat")] {
+        let mut s = Stream::default();
+        s.blob(1, &[0], ns.as_bytes())
+            .blob(1, &[1], item.as_bytes())
+            .record(21, &[0])
+            .record(32, &[2, 0, 0]);
+        s.fails(1, Invalid, &format!("incompatible primitive {ns}.{item}"));
+    }
+}
