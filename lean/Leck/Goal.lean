@@ -150,13 +150,135 @@ unsafe def prepareGoal (env : Environment) (text : String) (limits : GoalLimits 
       throw <| IO.Error.resourceExhausted none 0 msg
     | _ => throw <| IO.userError msg
 
+private def sortLevel? (leanEnv : Environment) (lctx : LocalContext) (ty : Expr) : Option Level :=
+  match Kernel.check leanEnv lctx ty with
+  | .ok sort =>
+    match Kernel.whnf leanEnv lctx sort with
+    | .ok (.sort u) => some u
+    | _ => none
+  | .error _ => none
+
+private def isDefEqOk (leanEnv : Environment) (lctx : LocalContext) (a b : Expr) : Bool :=
+  match Kernel.isDefEq leanEnv lctx a b with
+  | .ok true => true
+  | _ => false
+
+/-- Turn a multi-argument beta-redex `(fun x₁ ... xₖ => body) a₁ ... aₖ` (such as mutual `let rec`)
+    into nested single-argument beta-redexes `(fun x₁ => ... (fun xₖ => body) aₖ ... ) a₁`
+    when the later domains do not depend on earlier binders. -/
+private def curryRedex? (e : Expr) : Option Expr := do
+  let fn := e.getAppFn
+  let args := e.getAppArgs
+  if args.size < 2 || !fn.isLambda then none
+  let mut cur := fn
+  let mut binders : Array (Name × Expr × BinderInfo) := #[]
+  for i in [:args.size] do
+    let .lam n d b bi := cur | none
+    if i > 0 && d.hasLooseBVars then none
+    binders := binders.push (n, d, bi)
+    cur := b
+  let mut res := cur
+  for idx in [:args.size] do
+    let i := args.size - 1 - idx
+    let (n, d, bi) := binders[i]!
+    let arg := args[i]!.liftLooseBVars 0 i
+    res := .app (.lam n d res bi) arg
+  return res
+
+/-- Build a kernel-checkable transport term `proof : actual` → `expected` that rewrites mismatched
+    beta-redex arguments (notably lifted `let rec` auxiliaries vs. their expanded portable bodies)
+    using `@Eq.ndrec` + `@Eq.refl` at function type, avoiding beta-reducing a recursive function
+    onto large constants inside the kernel. Returns `none` when no redex rewrite applies. -/
+private partial def buildTransport? (leanEnv : Environment) (lctx : LocalContext)
+    (actual expected proof : Expr) : StateM Nat (Option Expr) := do
+  if let (some a', some e') := (curryRedex? actual, curryRedex? expected) then
+    return ← buildTransport? leanEnv lctx a' e' proof
+  let freshFVar : StateM Nat FVarId := do
+    let n ← get
+    set (n + 1)
+    return ⟨Name.mkNum `_leck_w n⟩
+  match actual, expected with
+  | .app (.lam _ d₁ b₁ _) arg₁, .app (.lam n₂ d₂ b₂ bi₂) arg₂ =>
+    let needRewrite := arg₁ != arg₂ && (b₁.hasLooseBVar 0 || b₂.hasLooseBVar 0)
+    if needRewrite && !(isDefEqOk leanEnv lctx d₁ d₂ && isDefEqOk leanEnv lctx arg₁ arg₂) then
+      return none
+    let xId ← freshFVar
+    let x := Expr.fvar xId
+    let lctx' := lctx.mkLocalDecl xId n₂ d₂ bi₂
+    let hId ← freshFVar
+    let hx := Expr.fvar hId
+    let b₁x := b₁.instantiate1 x
+    let b₂x := b₂.instantiate1 x
+    let lctx'' := lctx'.mkLocalDecl hId `_h b₁x
+    let inner? ← buildTransport? leanEnv lctx'' b₁x b₂x hx
+    if !needRewrite && inner?.isNone then
+      return none
+    let step1 := match inner? with
+      | some inner =>
+        mkApp2 (Expr.lam n₂ d₂ (Expr.lam `_h b₁ (inner.abstract #[x, hx]) .default) bi₂) arg₁ proof
+      | none => proof
+    if !needRewrite then
+      return some step1
+    let some u := sortLevel? leanEnv lctx d₂ | return none
+    let motive := Expr.lam n₂ d₂ b₂ bi₂
+    let refl := mkApp2 (mkConst ``Eq.refl [u]) d₂ arg₁
+    return some (mkAppN (mkConst ``Eq.ndrec [Level.zero, u]) #[d₂, arg₁, motive, step1, arg₂, refl])
+  | .letE _ t₁ v₁ b₁ _, .letE n₂ t₂ v₂ b₂ nd₂ =>
+    if v₁ == v₂ then
+      let xId ← freshFVar
+      let x := Expr.fvar xId
+      let lctx' := lctx.mkLetDecl xId n₂ t₂ v₂ nd₂
+      let some inner ← buildTransport? leanEnv lctx' (b₁.instantiate1 x) (b₂.instantiate1 x) proof
+        | return none
+      return some (Expr.letE n₂ t₂ v₂ (inner.abstract #[x]) nd₂)
+    else
+      let motive := Expr.lam n₂ t₂ b₂ .default
+      match Kernel.check leanEnv lctx motive with
+      | .error _ => return none
+      | .ok _ =>
+        buildTransport? leanEnv lctx
+          (.app (.lam n₂ t₁ b₁ .default) v₁)
+          (.app motive v₂)
+          proof
+  | .forallE _ _ b₁ _, .forallE n₂ d₂ b₂ bi₂ =>
+    let xId ← freshFVar
+    let x := Expr.fvar xId
+    let lctx' := lctx.mkLocalDecl xId n₂ d₂ bi₂
+    let some inner ← buildTransport? leanEnv lctx' (b₁.instantiate1 x) (b₂.instantiate1 x) (mkApp proof x)
+      | return none
+    return some (Expr.lam n₂ d₂ (inner.abstract #[x]) bi₂)
+  | .app (.const ``Not []) a₁, .app (.const ``Not []) a₂ =>
+    let hId ← freshFVar
+    let h := Expr.fvar hId
+    let lctx' := lctx.mkLocalDecl hId `_h a₂
+    let some ha₁ ← buildTransport? leanEnv lctx' a₂ a₁ h | return none
+    return some (Expr.lam `_h a₂ ((mkApp proof ha₁).abstract #[h]) .default)
+  | .app (.app (.const ``And []) a₁) b₁, .app (.app (.const ``And []) a₂) b₂ =>
+    let pL := mkApp3 (mkConst ``And.left) a₁ b₁ proof
+    let pR := mkApp3 (mkConst ``And.right) a₁ b₁ proof
+    let l? ← buildTransport? leanEnv lctx a₁ a₂ pL
+    let r? ← buildTransport? leanEnv lctx b₁ b₂ pR
+    if l?.isNone && r?.isNone then return none
+    return some (mkApp4 (mkConst ``And.intro) a₂ b₂ (l?.getD pL) (r?.getD pR))
+  | _, _ => return none
+
 private def checkWitness (env : Kernel.Environment) (thm : TheoremVal) (goal : Goal)
     (order : List Name) : Except Kernel.Exception Bool := do
   let levels := thm.levelParams.map mkLevelParam
   let expected := goal.type.instantiateLevelParams order levels
+  let directProof := mkConst thm.name levels
+  let leanEnv := Lean.Environment.ofKernelEnv env
+  if let some transported := (buildTransport? leanEnv {} thm.type expected directProof).run' 0 then
+    let witness := Declaration.thmDecl {
+      name := unusedName env `Leck.witness, levelParams := thm.levelParams,
+      type := expected, value := transported }
+    match env.addDeclCore 0 0 witness (cancelTk? := none) with
+    | .ok _ => return true
+    | .error (.declTypeMismatch ..) | .error (.appTypeMismatch ..) => return false
+    | .error e => throw e
   let witness := Declaration.thmDecl {
     name := unusedName env `Leck.witness, levelParams := thm.levelParams,
-    type := expected, value := mkConst thm.name levels }
+    type := expected, value := directProof }
   match env.addDeclCore 0 0 witness (cancelTk? := none) with
   | .ok _ => return true
   | .error (.declTypeMismatch ..) => return false
