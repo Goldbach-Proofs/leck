@@ -10,6 +10,7 @@ use super::primitive::Op;
 use super::*;
 use num_traits::{ToPrimitive, Zero};
 use std::borrow::Cow;
+mod answers;
 mod bits;
 mod digits;
 mod gc;
@@ -218,6 +219,7 @@ pub(super) struct Machine<'a> {
     mask_cache: Map<E, u32>,
     closed: Map<E, T>,
     calls: Map<(Name, T, T), T>,
+    answers: Option<Box<answers::Answers>>,
     retained: usize,
     worth_sharing: Map<Name, ()>,
     observing: bool,
@@ -277,6 +279,7 @@ impl<'a> Machine<'a> {
             fuel: 0,
             gc_count: 0,
             calls: Map::default(),
+            answers: None,
             retained: 0,
             worth_sharing: Map::default(),
             observing: false,
@@ -1117,6 +1120,9 @@ impl<'a> Machine<'a> {
                     .then_some((x, 0))
             }
             [y, x] if matches!(x & KIND, 0 | NUM) && y & KIND == 0 && y != 0 => Some((x, y)),
+            [y, x] if y & KIND == SYM && self.deref(x) & KIND == NUM && self.same_atom(y, y) => {
+                Some((x, y))
+            }
             _ => None,
         }
     }
@@ -1671,6 +1677,11 @@ impl<'a> Machine<'a> {
                         } else {
                             return None;
                         };
+                        if let Some(answer) = self.branch_answer() {
+                            self.args.truncate(self.base);
+                            value = answer;
+                            continue;
+                        }
                         if let Some(p) = proof {
                             self.args.push(p);
                         }
@@ -1680,6 +1691,9 @@ impl<'a> Machine<'a> {
                     Need::Memo => {}
                     Need::Observe(k, x, y) => {
                         self.observing = false;
+                        if value & KIND == NUM {
+                            self.remember_answer(k, x, y, value);
+                        }
                         if value & KIND == 0
                             && matches!(self.cells[value as usize], Cell::Big(_))
                             && let Some((n, _)) = self.wide_ref(value)
@@ -1971,6 +1985,57 @@ mod tests {
             fields: 1,
         });
         p
+    }
+
+    #[test]
+    fn a_tail_branch_shares_only_fully_observed_naturals() {
+        // Model a recursive call with one small index and one wide input.
+        // Its guard has just forced the input. Count reductions of the
+        // selected branch to distinguish a hit from a fresh computation.
+        let mut p = two_symbols();
+        p.decls[0].kind = Kind::Ctor(0);
+        p.ctors.push(Ctor {
+            induct: 3,
+            idx: 0,
+            params: 0,
+            fields: 0,
+        });
+        let wide = (BigUint::ONE << 2048usize) + 7u32;
+        p.big.push(crate::literal::Literal::Inline(wide.clone()));
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.yes = 1;
+        c.prim.ops.insert(2, Op::Add);
+        let mut m = Machine::new(&c);
+        let run = |m: &mut Machine<'_>, x, y, pending| {
+            let start = m.fuel;
+            let branch = m.alloc(Cell::Apply2(SYM | 2, NUM | 5, NUM | 7));
+            m.need(Need::Observe(9, x, y));
+            m.update = pending;
+            m.args.extend([NUM | 99, branch]);
+            m.need(Need::Branch(false));
+            assert!(m.run(SYM | 1, &mut Args::new(), false) == Some(Scalar::Number(12)));
+            m.fuel - start
+        };
+        let literal = m.alloc(Cell::Big(ABS));
+        let cold = run(&mut m, NUM, literal, 0);
+        m.collect(&mut Atom(NUM)).unwrap();
+        assert_eq!(m.cells.len(), 1);
+        let y = m.bigint(wide.clone()).unwrap();
+        let alias = m.alloc(Cell::Alias(y));
+        assert!(run(&mut m, NUM, alias, 0) < cold);
+        assert_eq!(run(&mut m, NUM | 1, y, 0), cold);
+        let different = m.bigint(wide + (BigUint::ONE << 1024usize)).unwrap();
+        assert_eq!(run(&mut m, NUM, different, 0), cold);
+        let pending = m.alloc(Cell::Busy);
+        assert_eq!(run(&mut m, NUM, y, pending), cold);
+        assert_eq!(m.deref(pending), NUM | 12);
+        let lazy = m.alloc(Cell::Thunk(0, 0));
+        assert_eq!(run(&mut m, NUM, lazy, 0), cold);
+        assert!(matches!(m.cells[lazy as usize], Cell::Thunk(..)));
+        m.answers = None;
+        assert_eq!(run(&mut m, NUM, y, 0), cold);
     }
 
     #[test]
