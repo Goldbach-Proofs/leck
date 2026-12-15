@@ -793,6 +793,23 @@ impl<'a> Machine<'a> {
         Some(self.field_link(z))
     }
     #[inline(always)]
+    fn nullary(&self, x: T) -> bool {
+        x & KIND == SYM
+            && self.same_atom(x, x)
+            && self
+                .p
+                .ctor(x & ID)
+                .is_some_and(|c| c.params == 0 && c.fields == 0)
+    }
+    // A closed flag can select a whole table. Building it can allocate
+    // many temporary integers between collections, even if the table is
+    // small. A flag cannot keep another graph alive through the key.
+    // The entry limit and the live cell limit still apply to its result.
+    fn keep_capture(&self, x: T) -> bool {
+        self.threshold <= 1 << 20
+            && (self.big_bytes < 1 << 20 || (self.big_bytes < 128 << 20 && self.nullary(x)))
+    }
+    #[inline(always)]
     fn suspend(&mut self, e: E, env: T) -> Option<T> {
         if self.threshold > 1 << 20
             && let Some(t) = self.fields_for(e, env)
@@ -839,13 +856,14 @@ impl<'a> Machine<'a> {
                     mask &= mask - 1
                 }
                 if k == 2 {
+                    let value = self.deref(key[1]);
+                    if value != key[1] && self.nullary(value) {
+                        key[1] = value;
+                    }
                     if let Some(&t) = self.captured.get(&(e, key[1])) {
                         return Some(t);
                     }
-                    if self.captured.len() < 512
-                        && self.big_bytes < 1 << 20
-                        && self.threshold <= 1 << 20
-                    {
+                    if self.captured.len() < 512 && self.keep_capture(key[1]) {
                         let t = self.alloc(Cell::Thunk(e, env));
                         self.captured.insert((e, key[1]), t);
                         return Some(t);
@@ -1119,8 +1137,8 @@ impl<'a> Machine<'a> {
         self.large(v).map(Scalar::Big)
     }
     // Keep a bounded number of wide results of monomorphic functions.
-    // A key is either a nullary constructor, or an exact machine integer
-    // paired with a shared data cell or a closed source expression.
+    // Unary keys are nullary constructors or exact small naturals.
+    // Binary keys pair an integer with a shared cell or closed expression.
     // Aliases are followed only to values already forced by reduction.
     // Once a definition has returned a large value, do not also retain
     // intermediate results while computing the same function again.
@@ -1142,13 +1160,10 @@ impl<'a> Machine<'a> {
         match self.args[self.base..] {
             [arg] => {
                 let x = self.deref(arg);
-                if x & KIND != SYM {
-                    return None;
+                if self.nullary(x) {
+                    return Some((x, 0));
                 }
-                let name = x & ID;
-                let ctor = self.p.ctor(name)?;
-                (ctor.params == 0 && ctor.fields == 0 && self.p.get(name)?.params == 0)
-                    .then_some((x, 0))
+                self.ready_index(x).map(|i| (NUM | i, 0))
             }
             [y, x] if matches!(x & KIND, 0 | NUM) && y & KIND == 0 && y != 0 => Some((x, y)),
             [y, x] if y & KIND == SYM && self.deref(x) & KIND == NUM && self.same_atom(y, y) => {
@@ -1161,7 +1176,7 @@ impl<'a> Machine<'a> {
         // Zero denotes the absent second argument. Binary calls never
         // use it, and only keys with a RAW argument can leave this machine.
         if y == 0 {
-            debug_assert_eq!(x & KIND, SYM);
+            debug_assert!(matches!(x & KIND, NUM | SYM));
             return Some((k, x, 0));
         }
         let x = self.deref(x);
@@ -1733,10 +1748,14 @@ impl<'a> Machine<'a> {
                         if value & KIND == NUM {
                             self.remember_answer(k, x, y, value);
                         }
+                        // A table indexed by a small natural often has many
+                        // modest entries. Do not suppress nested sharing on
+                        // a miss: adjacent indices can share the same work.
+                        let indexed = y == 0 && x & KIND == NUM;
                         if value & KIND == 0
                             && matches!(self.cells[value as usize], Cell::Big(_))
                             && let Some((n, _)) = self.wide_ref(value)
-                            && n.bit_len() >= 32768
+                            && (n.bit_len() >= 32768 || (indexed && self.calls.len() < 2048))
                             && n.bit_len() <= (4 << 23)
                             && self.retained < 96 << 20
                             && let Some(key) = self.call_key(k, x, y)
@@ -1745,7 +1764,9 @@ impl<'a> Machine<'a> {
                                 self.naturals.save(key, &n.number())
                             }
                             self.retained += n.bit_len().div_ceil(8);
-                            self.worth_sharing.insert(k, ());
+                            if !indexed {
+                                self.worth_sharing.insert(k, ());
+                            }
                             self.calls.insert(key, value);
                         }
                     }
@@ -2134,6 +2155,83 @@ mod tests {
         assert_eq!(run(&mut m, lazy), cost);
         assert!(matches!(m.cells[lazy as usize], Cell::Thunk(..)));
         assert_eq!(m.calls.len(), 2);
+        assert!(naturals.store.lock().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn only_a_closed_flag_keeps_a_table_across_temporary_allocation_pressure() {
+        let mut p = two_symbols();
+        for (i, d) in p.decls.iter_mut().enumerate() {
+            d.kind = Kind::Ctor(i as u32);
+            p.ctors.push(Ctor {
+                induct: 3,
+                idx: i as u32,
+                params: 0,
+                fields: 0,
+            });
+        }
+        p.exprs
+            .extend([Expr::new(BVAR, 0, 0), Expr::new(APP, 0, 0)]);
+        p.uses.extend([1, 1]);
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        let flag = SYM | 1;
+        let other = SYM | 2;
+        let alias = m.alloc(Cell::Alias(flag));
+        let env = m.alloc(Cell::Slot(alias, 0));
+        let first = m.suspend(1, env).unwrap();
+        m.cells[first as usize] = Cell::Alias(NUM | 9);
+        let ordinary = m.alloc(Cell::Slot(NUM | 7, 0));
+        m.suspend(1, ordinary).unwrap();
+        assert_eq!(m.captured.len(), 2);
+        m.big_bytes = 80 << 20;
+        m.collect(&mut Atom(NUM)).unwrap();
+        assert_eq!(m.captured.len(), 1);
+        let env = m.alloc(Cell::Slot(flag, 0));
+        let moved = m.suspend(1, env).unwrap();
+        assert_eq!(m.deref(moved), NUM | 9);
+        let env = m.alloc(Cell::Slot(other, 0));
+        assert_ne!(m.suspend(1, env), Some(moved));
+        m.big_bytes = 128 << 20;
+        m.collect(&mut Atom(NUM)).unwrap();
+        assert!(m.captured.is_empty());
+        assert_eq!(m.cells.len(), 1);
+    }
+
+    #[test]
+    fn a_unary_table_shares_distinct_entries_without_suppressing_inner_calls() {
+        // f i = 3^i, small enough to miss the ordinary wide-result cache.
+        let mut p = two_symbols();
+        p.decls[0].kind = Kind::Def { rhs: 0, height: 1 };
+        p.decls[1].kind = Kind::Def { rhs: 5, height: 1 };
+        p.exprs.extend([
+            Expr::new(CONST, 1, 0),
+            Expr::new(NAT, 0, 3),
+            Expr::new(BVAR, 0, 0),
+            Expr::new(APP, 0, 1),
+            Expr::new(APP, 3, 2),
+            Expr::new(LAM, 0, 4),
+        ]);
+        p.uses.extend([0, 0, 1, 0, 1, 0]);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.ops.insert(1, Op::Pow);
+        let mut m = Machine::new(&c);
+        let run = |m: &mut Machine<'_>, i: u32| {
+            let start = m.fuel;
+            m.args.push(NUM | i);
+            let result = m.run(SYM | 2, &mut Args::new(), false);
+            assert!(result == Some(Scalar::Big(BigUint::from(3u32).pow(i as usize))));
+            m.fuel - start
+        };
+        let cold = run(&mut m, 100);
+        m.collect(&mut Atom(NUM)).unwrap();
+        assert_eq!(run(&mut m, 101), cold);
+        assert!(run(&mut m, 100) < cold);
+        assert_eq!(m.calls.len(), 2);
+        assert!(!m.worth_sharing.contains_key(&2));
         assert!(naturals.store.lock().unwrap().1.is_empty());
     }
 

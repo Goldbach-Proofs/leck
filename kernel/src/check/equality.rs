@@ -141,6 +141,26 @@ impl Check<'_> {
             _ => false,
         }
     }
+    // When probing under a binder, an early argument may contain an
+    // arbitrarily expensive computation. A later pair of distinct literals
+    // or constructors suggests trying reduction first. In particular,
+    // elaborated numerals have a common head with a literal argument.
+    // Neither that head nor the enclosing function need be injective.
+    fn different_tags(&self, x: V, y: V) -> bool {
+        if x == y || self.top(x) != 0 || self.top(y) != 0 {
+            return false;
+        }
+        match (self.node(self.head(x)), self.node(self.head(y))) {
+            (Small(i), Small(j)) => i != j,
+            (Const(f, _), Const(g, _)) if f != g => {
+                self.p.ctor(f).is_some() && self.p.ctor(g).is_some()
+            }
+            (Const(..), Const(..)) => self.slice(x).iter().zip(self.slice(y)).any(|(&l, &r)| {
+                l != r && matches!((self.node(l), self.node(r)), (Small(_), Small(_)))
+            }),
+            _ => false,
+        }
+    }
     // Try a potentially costly congruence step, then change direction if it
     // did not settle quickly. Interrupted comparisons are never memoized.
     fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
@@ -171,6 +191,13 @@ impl Check<'_> {
             // ordinary higher-order calls, however, comparing predicates
             // first can avoid evaluating a whole collection.
             if !congr
+                || (self.top(a) != 0
+                    && self.top(b) != 0
+                    && self
+                        .slice(a)
+                        .iter()
+                        .zip(self.slice(b))
+                        .any(|(&x, &y)| self.different_tags(x, y)))
                 || (self.slice(a).iter().zip(self.slice(b)).any(|(&x, &y)| {
                     x != y && (matches!(self.node(x), Lam(..)) || matches!(self.node(y), Lam(..)))
                 }) && self.case_split(a))
@@ -593,6 +620,51 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_addition_can_meet_without_forcing_the_common_prefix() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let y = c.local(nat);
+        let motive = c.abstract_lam(x, nat);
+        let step = c.lams(&[x, y], y);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        let count = c.v(Small(160));
+        let prefix = c.apps(rec, &[motive, x, step, count]);
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let succ = c.v(Const(c.prim.succ, 0));
+        let zero = c.v(Small(0));
+        let one = c.v(Small(1));
+        let two = c.v(Small(2));
+        let first = c.apps(add, &[prefix, one]);
+        let a = c.apps(add, &[first, one]);
+        let b = c.apps(add, &[prefix, two]);
+        let left = c.app(succ, a);
+        let right = c.app(succ, b);
+        assert_eq!(c.speculate(left, right, true).unwrap(), Some(true));
+        assert_eq!(c.h.memo[prefix as usize].wh, 0);
+        assert!(
+            c.steps < 512,
+            "expanded the common prefix in {} steps",
+            c.steps
+        );
+
+        // Different literal parameters can still give the same result.
+        let a = c.apps(add, &[one, zero]);
+        let b = c.apps(add, &[zero, one]);
+        assert!(c.different_tags(a, b));
+        let left = c.apps(add, &[x, a]);
+        let right = c.apps(add, &[x, b]);
+        assert!(c.eq(left, right).unwrap());
+        let wrong = c.apps(add, &[x, two]);
+        assert!(!c.eq(left, wrong).unwrap());
+    }
 
     #[test]
     fn a_shared_projection_survives_asymmetric_unfolding() {

@@ -138,9 +138,6 @@ impl Machine<'_> {
         self.weak.clear();
         self.applications.clear();
         self.lengths.clear();
-        if self.big_bytes > 1 << 20 || self.threshold > 1 << 20 {
-            self.captured.clear();
-        }
         self.intern.clear();
         let mut live = Vec::with_capacity(self.threshold / 2);
         let mut big = Vec::new();
@@ -177,7 +174,10 @@ impl Machine<'_> {
             self.origins.insert(*t, e);
         }
         let mut cap = Map::default();
-        for ((e, mut x), mut t) in self.captured.drain() {
+        for ((e, mut x), mut t) in std::mem::take(&mut self.captured) {
+            if !self.keep_capture(x) {
+                continue;
+            }
             forward(old, &mut live, &mut x);
             forward(old, &mut live, &mut t);
             cap.insert((e, x), t);
