@@ -4,7 +4,14 @@ impl Check<'_> {
     /// Alpha comparison for generated types. No unfolding and no proof
     /// irrelevance: projection fields and recursor rules must match exactly.
     pub(super) fn same_syntax(&mut self, a: V, b: V) -> R<bool> {
-        if a == b {
+        self.compare_syntax(&mut rustc_hash::FxHashSet::default(), a, b)
+    }
+
+    // A pair can recur on many paths through a shared constructor type.
+    // Remember only completed successes within this comparison. A result of
+    // definitional equality (which may use proof irrelevance) is insufficient.
+    fn compare_syntax(&mut self, seen: &mut rustc_hash::FxHashSet<(V, V)>, a: V, b: V) -> R<bool> {
+        if a == b || seen.contains(&(a, b)) {
             return Ok(true);
         }
         self.start()?;
@@ -12,10 +19,10 @@ impl Check<'_> {
             (Const(l, u), Const(r, v)) => l == r && self.h.levels.same_args(u, v)?,
             (Sort(l), Sort(r)) => self.h.levels.eq(l, r)?,
             (App(f, _, n), App(g, _, m)) => {
-                let mut ok = n == m && self.same_syntax(f, g)?;
+                let mut ok = n == m && self.compare_syntax(seen, f, g)?;
                 if ok {
                     for i in 0..n as usize {
-                        if !self.same_syntax(self.slice(a)[i], self.slice(b)[i])? {
+                        if !self.compare_syntax(seen, self.slice(a)[i], self.slice(b)[i])? {
                             ok = false;
                             break;
                         }
@@ -24,7 +31,7 @@ impl Check<'_> {
                 ok
             }
             (Lam(d, s), Lam(e, t)) | (Pi(d, s), Pi(e, t)) => {
-                if !self.same_syntax(d, e)? {
+                if !self.compare_syntax(seen, d, e)? {
                     false
                 } else {
                     let x = if s.0 & ABS != 0 {
@@ -36,18 +43,30 @@ impl Check<'_> {
                     };
                     let l = self.inst(s, x)?;
                     let r = self.inst(t, x)?;
-                    self.same_syntax(l, r)?
+                    self.compare_syntax(seen, l, r)?
                 }
             }
             (Let(d, x, t), Let(e, y, u)) => {
-                self.same_syntax(d, e)? && self.same_syntax(x, y)? && self.same_syntax(t, u)?
+                self.compare_syntax(seen, d, e)?
+                    && self.compare_syntax(seen, x, y)?
+                    && self.compare_syntax(seen, t, u)?
             }
-            (Proj(n, i, x), Proj(m, j, y)) => n == m && i == j && self.same_syntax(x, y)?,
+            (Proj(n, i, x), Proj(m, j, y)) => {
+                n == m && i == j && self.compare_syntax(seen, x, y)?
+            }
             (Str(m), Str(n)) => self.p.strings[m as usize] == self.p.strings[n as usize],
             (Big(m), Big(n)) => self.big(m) == self.big(n),
             _ => false,
         };
         self.depth -= 1;
+        if ok
+            && matches!(
+                self.node(a),
+                App(..) | Pi(..) | Lam(..) | Let(..) | Proj(..)
+            )
+        {
+            seen.insert((a, b));
+        }
         Ok(ok)
     }
     #[inline]
@@ -526,6 +545,27 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_comparison_visits_shared_pairs_once_and_checks_late_differences() {
+        let mut p = Program::default();
+        p.strings
+            .extend(["same".into(), "same".into(), "other".into()]);
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let f = c.v(Const(1, 0));
+        let mut a = c.v(Str(0));
+        let mut b = c.v(Str(1));
+        let mut different = c.v(Str(2));
+        for _ in 0..16 {
+            different = c.apps(f, &[b, different]);
+            a = c.apps(f, &[a, a]);
+            b = c.apps(f, &[b, b]);
+        }
+        assert!(c.same_syntax(a, b).unwrap());
+        assert!(!c.same_syntax(a, different).unwrap());
+        assert!(c.steps < 128, "{} steps", c.steps);
+    }
 
     #[test]
     fn local_calls_compare_once_and_preserve_proof_irrelevance() {

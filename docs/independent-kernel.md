@@ -89,6 +89,14 @@ diagram illustrates what happens during longer reductions.
    During long computations the evaluator follows live values from pending
    operations and reclaims unreachable intermediate terms.
 
+Deeply nested proofs can use the same expression in many local contexts.
+For example, `fun x => x + a` captures `a`. Changing an unrelated hypothesis
+leaves that closure unchanged. For distant variables the checker computes
+the occupied slots on demand, preserving their positions and any universe
+substitution the expression uses. When comparing generated types for exact
+structure, it can also reuse pairs already proved equal within that comparison.
+Both optimizations are local to the worker and require no on-disk cache.
+
 Shortcuts for operations such as `List.length` and `List.get` require the
 standard library definitions they were checked against. A matching name alone
 cannot enable a shortcut. [Measurements on a list-heavy proof](benchmarks.md#a-128-module-submission)

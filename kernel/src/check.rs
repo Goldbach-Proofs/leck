@@ -27,6 +27,7 @@ mod equality;
 mod index;
 use index::{Index, ValueCache};
 mod arithmetic;
+mod capture;
 mod compute;
 mod inductive;
 mod infer;
@@ -88,10 +89,7 @@ struct Heap {
     env: Vec<Binding>,
 
     roots: Vec<Env>,
-    // The free slot mask is a property of the raw expression alone, so
-    // this bounded table can survive a heap clear. Tag 0 means empty.
-    free: Vec<(E, u128)>,
-    free_budget: u32,
+    captures: capture::Captures,
     eids: Index,
     eval: ValueCache,
     replaced: Map<(V, V, V), V>,
@@ -106,7 +104,6 @@ impl Heap {
     fn new() -> Self {
         let mut s = Self {
             levels: Levels::new(),
-            free: vec![(0, 0); 1 << 15],
             ..Self::default()
         };
         s.init();
@@ -144,6 +141,7 @@ impl Heap {
         self.eids.clear();
         self.eval.clear();
         self.roots.clear();
+        self.captures.clear();
         self.args.clear();
         self.replaced.clear();
         self.big_bytes = 0;
@@ -657,115 +655,6 @@ impl Check<'_> {
         let v = self.h.env[env as usize].slot;
         require!(v != 0, "loose bound variable {i}");
         Ok(v)
-    }
-    fn free_mask(&mut self, e: E, depth: u16) -> u128 {
-        let small = self.p.uses[e as usize] & BVAR_MASK;
-        if small & HIGH == 0 {
-            return small as u128;
-        }
-        if depth == 0 {
-            return u128::MAX;
-        }
-        // Collisions in a small direct-mapped table can turn an otherwise
-        // linear traversal of a DAG into repeated tree walks. Exhaustion just
-        // keeps the complete environment, never drops a necessary binding.
-        if self.h.free_budget == 0 {
-            return u128::MAX;
-        }
-        self.h.free_budget -= 1;
-        let bucket = (e & 32767) as usize;
-        let (prior, m) = self.h.free[bucket];
-        if prior == e + 1 {
-            return m;
-        }
-        let node = self.p.expr(e);
-        let (a, b) = (node.a(), node.b());
-        let outer = |m| if m == u128::MAX { m } else { m >> 1 };
-        let mask = match node.tag() {
-            BVAR => {
-                if b < 127 {
-                    1 << b
-                } else {
-                    u128::MAX
-                }
-            }
-            APP => self.free_mask(a, depth - 1) | self.free_mask(b, depth - 1),
-            PI | LAM => self.free_mask(a, depth - 1) | outer(self.free_mask(b, depth - 1)),
-            PROJ => self.free_mask(b, depth - 1),
-            LET => {
-                let (t, x) = self.p.lets[a as usize];
-                self.free_mask(t, depth - 1)
-                    | self.free_mask(x, depth - 1)
-                    | outer(self.free_mask(b, depth - 1))
-            }
-            _ => 0,
-        };
-        self.h.free[bucket] = (e + 1, mask);
-        mask
-    }
-    fn capture(&mut self, e: E, env: Env) -> R<Scope> {
-        if env == 0 {
-            return Ok(Scope(e, 0));
-        }
-        let needs = self.p.uses[e as usize];
-        let top = self.h.env[env as usize];
-        let sub = if needs >= OPEN_LEVELS { top.sub } else { 0 };
-        let scope = self.h.roots[sub as usize];
-        if top.slot == 0 || needs & BVAR_MASK < 2 {
-            return Ok(Scope(e, scope));
-        }
-        let mask = if needs & HIGH != 0 {
-            self.h.free_budget = 4096;
-            self.free_mask(e, 192)
-        } else {
-            (needs & BVAR_MASK) as u128
-        };
-        if mask == u128::MAX {
-            return Ok(Scope(e, env));
-        }
-        // Drop the new binder. A nonsaturated mask fits in 13 slots,
-        // so small closures do not need the full scratch array.
-        if mask < u128::from(HIGH) {
-            self.capture_mask::<{ Uses::BITS as usize - 3 }>(e, env, scope, mask >> 1)
-        } else {
-            self.capture_mask::<127>(e, env, scope, mask >> 1)
-        }
-    }
-    fn capture_mask<const N: usize>(
-        &mut self,
-        e: E,
-        env: Env,
-        root: Env,
-        mut fields: u128,
-    ) -> R<Scope> {
-        let mut scope = root;
-        let mut old = env;
-        let mut xs = [0u32; N];
-        let mut len = 0;
-        let mut last = 0;
-        while fields != 0 {
-            let row = self.h.env[old as usize];
-            require!(row.slot != 0, "escaping bound variable");
-            let slot = if fields & 1 == 0 { 1 } else { row.slot };
-            xs[len] = slot;
-            len += 1;
-            if slot != row.slot {
-                last = len;
-                scope = row.jump[1]
-            }
-            old = row.jump[1];
-            fields >>= 1
-        }
-        if old != root {
-            last = len;
-            scope = root
-        } else if last == 0 {
-            return Ok(Scope(e, env));
-        }
-        for &x in xs[..last].iter().rev() {
-            scope = self.push(scope, x)
-        }
-        Ok(Scope(e, scope))
     }
     #[inline(always)]
     fn eval(&mut self, e: E, env: Env) -> R<V> {
