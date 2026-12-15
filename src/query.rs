@@ -498,6 +498,7 @@ impl Session {
                         &self.baseline,
                         self.lane_threads,
                         self.kernel,
+                        false,
                     )?);
                 }
                 let worker = slot.as_mut().context("missing goal worker")?;
@@ -757,6 +758,7 @@ impl Session {
 
     fn ready_lane(&mut self, threads: usize) -> Result<&mut Worker> {
         self.rotate_lane(threads);
+        let lazy = !self.reuse_foundation_goals;
         if self.lane.exclusive().is_none() {
             *self.lane.exclusive() = Some(Worker::start(
                 &self.program,
@@ -764,6 +766,7 @@ impl Session {
                 &self.baseline,
                 threads,
                 self.kernel,
+                lazy,
             )?);
         }
         self.lane
@@ -855,6 +858,7 @@ impl Session {
                 lane: 0,
                 deps,
                 retain: true,
+                lazy_foundation: !self.reuse_foundation_goals,
             };
             let result = crate::check_one(req, &plan, &self.store, self.lane.exclusive(), job);
             let mut result = match result {

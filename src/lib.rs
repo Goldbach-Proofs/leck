@@ -134,6 +134,7 @@ struct Job {
     lane: usize,
     deps: Vec<Dependency>,
     retain: bool,
+    lazy_foundation: bool,
 }
 
 fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleReport {
@@ -215,6 +216,7 @@ fn check_one(
             &plan.baseline,
             req.threads_per_module,
             plan.kernel,
+            job.lazy_foundation,
         )?);
     }
     let tmp = store.temporary()?;
@@ -417,6 +419,7 @@ fn dispatch(
                         lane,
                         deps,
                         retain: false,
+                        lazy_foundation: true,
                     })
                     .context("worker queue closed")?;
             }

@@ -9,7 +9,11 @@ structure WorkerConfig where
   foundation : Array String
   independent : Option Bool := none
   literalPull : Option Bool := none
+  lazyFoundation : Option Bool := none
   deriving FromJson
+
+private def WorkerConfig.isLazy (c : WorkerConfig) : Bool :=
+  c.lazyFoundation.getD false
 
 structure CheckRequest extends ModuleInfo where
   external : Array String
@@ -29,15 +33,25 @@ structure CheckedPrefix where
   owners : NameMap Name
   uniform : Bool
 
+structure RetainedMeta where
+  external : Array String
+  imports : Array Import
+  parts : Array FilePath
+  delta : Array ConstantInfo
+  hadConflict : Bool
+
 structure WorkerState where
-  roots : Array String := #[]
+  basisRoots : Array String := #[]
+  basisModules : NameSet := {}
+  extraRoots : Array String := #[]
   basis : Environment
-  foundation : Environment
+  foundation : IO Environment
   goalEnvironment : IO Environment
-  pinned : NameSet
+  getPinned : IO NameSet
   prefixEnvs : Array CheckedPrefix := #[]
   loaded : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion) := {}
   last : Option VerifiedModule := none
+  lastMeta : Option RetainedMeta := none
 
 private def response (state : String) (fields : List (String × Json)) : Json :=
   Json.mkObj (("state", toJson state) :: fields)
@@ -64,14 +78,54 @@ private structure ImportBatch where
   deps : Array Dependency
   deriving FromJson
 
+private def dedupSorted (xs : Array String) : Array String := Id.run do
+  let sorted := xs.qsort (· < ·)
+  let mut out : Array String := #[]
+  for x in sorted do
+    if out.back? != some x then
+      out := out.push x
+  return out
+
+@[noinline]
+private unsafe def releaseBasis (state : IO.Ref WorkerState) : IO Unit := do
+  let emptyBasis ← mkEmptyEnvironment
+  let oldBasis ← state.modifyGet fun s =>
+    (s.basis, {s with basis := emptyBasis, basisRoots := #[], basisModules := {}, extraRoots := #[], prefixEnvs := #[]})
+  oldBasis.freeRegions
+
 /-- Both warmup and replay use exactly the same prefix identity and conflict rules. -/
 private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref WorkerState)
-    (req : ImportBatch) : IO ImportEnvironment := do
-  let st ← state.get
-  let roots := (req.external.filter (fun s => !st.pinned.contains s.toName)).qsort (· < ·)
-  if roots != st.roots then
-    let basis ← trustedEnvironment config.sysroot config.basePath (config.foundation ++ roots)
-    state.set {st with roots, basis, prefixEnvs := #[]}
+    (req : ImportBatch) (trackExtra : Bool := false) : IO ImportEnvironment := do
+  let (extraRoots, targetRoots, covered) ← do
+    let st ← state.get
+    if !config.isLazy then
+      let pinned ← st.getPinned
+      let extraRoots := dedupSorted (req.external.filter (fun s => !pinned.contains s.toName))
+      let covered := extraRoots == st.extraRoots && !st.basisRoots.isEmpty
+      let covered := if config.foundation.isEmpty then extraRoots == st.extraRoots else covered
+      pure (extraRoots, dedupSorted (config.foundation ++ extraRoots), covered)
+    else
+      let extraRoots ← if trackExtra then do
+        let pinned ← st.getPinned
+        pure <| dedupSorted (req.external.filter (fun s => !pinned.contains s.toName))
+      else
+        pure st.extraRoots
+      let needed := dedupSorted req.external
+      let covered := extraRoots == st.extraRoots && needed.all (fun s => st.basisModules.contains s.toName)
+      let targetRoots :=
+        if extraRoots == st.extraRoots then
+          dedupSorted (st.basisRoots ++ needed)
+        else
+          needed
+      pure (extraRoots, targetRoots, covered)
+  if !covered then
+    if config.isLazy then
+      releaseBasis state
+    else
+      state.modify fun s => {s with prefixEnvs := #[]}
+    let basis ← trustedEnvironment config.sysroot config.basePath targetRoots
+    let basisModules := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
+    state.modify fun s => {s with basis, basisRoots := targetRoots, basisModules, extraRoots, prefixEnvs := #[]}
   let st ← state.get
   let mut common := 0
   while common < min st.prefixEnvs.size req.deps.size do
@@ -110,10 +164,10 @@ private def nanosToMs (startNs stopNs : Nat) : Nat :=
 
 unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
-    (onReplay : IO Unit := pure ()) : IO Json := do
-  state.modify fun s => {s with last := none}
+    (onReplay : IO Unit := pure ()) (needsFoundation : Bool := true) : IO Json := do
+  state.modify fun s => {s with last := none, lastMeta := none}
   let tRestore0 ← IO.monoNanosNow
-  let prepared ← restoreImports config state ⟨req.external, req.deps⟩
+  let prepared ← restoreImports config state ⟨req.external, req.deps⟩ req.retain
   let tRestore1 ← IO.monoNanosNow
   let mut restoreNs := tRestore1 - tRestore0
   let st ← state.get
@@ -154,15 +208,20 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
   let mut verdict := Json.null
   if req.target then
     for c in checked.delta do owners := owners.insert c.name req.name.toName
+    let foundation ← if needsFoundation then st.foundation else pure st.basis
     let verified : VerifiedModule := {
       name := req.name.toName, env := checked.env, input := data
-      dependencies := req.deps, owners, foundation := st.foundation, goalEnvironment := st.goalEnvironment
+      dependencies := req.deps, owners, foundation, goalEnvironment := st.goalEnvironment
       uniformImports := prepared.uniform && req.parts.size == 1 && conflict.isNone }
     let evaluated ← policy verified
     match evaluated with
     | .ok report => verdict := report
     | .error reason => return response "rejected" [("reason", toJson reason), ("modulePolicyRejected", toJson true)]
-    if req.retain then state.modify fun s => {s with last := some verified}
+    if req.retain then
+      let retained : RetainedMeta := {
+        external := req.external, imports := req.imports, parts := req.parts
+        delta := checked.delta, hadConflict := conflict.isSome }
+      state.modify fun s => {s with last := some verified, lastMeta := some retained}
   let tSave0 ← IO.monoNanosNow
   if req.cached.isNone then
     discard <| CompactedRegion.save req.output (req.name.toName.str "_leck") checked.delta #[] none
@@ -175,7 +234,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     ("readMs", toJson (readNs / 1000000)),
     ("replayMs", toJson (nanosToMs tReplay0 tReplay1)),
     ("saveMs", toJson (nanosToMs tSave0 tSave1))
-  ] ++ (if req.retain then [("extraRoots", toJson st.roots)] else []) ++
+  ] ++ (if req.retain then [("extraRoots", toJson st.extraRoots)] else []) ++
     (conflict.map (fun msg => [("reason", toJson s!"rechecked import closure: {msg}")])).getD [])
 
 def decode [FromJson α] (line : String) : IO α :=
@@ -227,33 +286,84 @@ private unsafe def issuerEnvironment (config : WorkerConfig) (prepare : IO Envir
         return env
       finally searchPathRef.set original
 
-private unsafe def workerFoundation (config : WorkerConfig) : IO (Environment × IO Environment) := do
+private unsafe def memoizePinned (config : WorkerConfig) : IO (IO NameSet) := do
+  let slot ← IO.mkRef (none : Option NameSet)
+  return do
+    match ← slot.get with
+    | some s => return s
+    | none =>
+      let s ← foundationModuleNames config.sysroot config.basePath config.foundation
+      slot.set (some s)
+      return s
+
+private unsafe def workerFoundation (config : WorkerConfig) :
+    IO (Environment × Array String × NameSet × IO NameSet × IO Environment × IO Environment) := do
   searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
   if config.foundation.isEmpty then
-    return (← mkEmptyEnvironment, ← issuerEnvironment config (goalEnvironment #[]))
-  let imports : Array Import := config.foundation.map fun n => {module := n.toName}
-  if imports.any (·.module.isAnonymous) then
+    let empty ← mkEmptyEnvironment
+    let goalEnv ← issuerEnvironment config (goalEnvironment #[])
+    return (empty, #[], {}, pure {}, pure empty, goalEnv)
+  if config.foundation.any (·.toName.isAnonymous) then
     throw <| IO.userError "import failed, trying to import module with anonymous name"
+  if config.isLazy then
+    let getPinned ← memoizePinned config
+    let empty ← mkEmptyEnvironment
+    let foundationEnv ← issuerEnvironment config (trustedEnvironment config.sysroot config.basePath config.foundation) false
+    let goalEnv ← issuerEnvironment config (goalEnvironment config.foundation true) true
+    return (empty, #[], {}, getPinned, foundationEnv, goalEnv)
+  let imports : Array Import := config.foundation.map fun n => {module := n.toName}
   -- Both views use Lean's importModules stages on exactly the same pinned module data.
   let (raw, basis) ← withImporting do
     let (_, raw) ← (importModulesCore imports).run
     let basis ← finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := false)
     pure (raw, basis)
+  let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
   let issuer ← issuerEnvironment config (withImporting <|
     finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := true))
-  return (basis, issuer)
+  return (basis, dedupSorted config.foundation, pinned, pure pinned, pure basis, issuer)
+
+@[noinline]
+private unsafe def freeOptionalEnv (ref : IO.Ref (Option Environment)) : IO Unit := do
+  let env? ← ref.modifyGet fun e => (e, none)
+  if let some env := env? then
+    env.freeRegions
+
+private unsafe def extendRetainedEnv (config : WorkerConfig) (state : IO.Ref WorkerState)
+    (v : VerifiedModule) (extRef : IO.Ref (Option Environment)) (missingMods : Array Name) :
+    IO Kernel.Environment := do
+  let st ← state.get
+  let pinned ← st.getPinned
+  let pinnedMissing := missingMods.filter (fun m => pinned.contains m && !st.basisModules.contains m)
+  if pinnedMissing.isEmpty then
+    return v.env
+  let some retained := st.lastMeta | return v.env
+  let roots := dedupSorted (st.basisRoots ++ pinnedMissing.map Name.toString)
+  let extBasis ← trustedEnvironment config.sysroot config.basePath roots
+  extRef.set (some extBasis)
+  let mut env := extBasis.toKernelEnv
+  if retained.parts.size > 1 || retained.hadConflict then
+    env ← importView retained.imports v.dependencies (retained.parts.size > 1) env st.loaded retained.hadConflict
+      (pure ()) (config.independent.getD false) (config.literalPull.getD false)
+  else
+    for dep in v.dependencies do
+      let some cached := st.loaded[dep.object]? | throw <| IO.userError s!"missing checked object for {dep.name}"
+      env ← restore env cached.1
+  restore env retained.delta
 
 /-- Entry point for a trusted host worker. Use a fresh target when a policy must run on each request. -/
 unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
-    (onGoal : Option GoalPolicy := none) (inspector : Option TheoremInspector := none) : IO Unit := do
+    (onGoal : Option GoalPolicy := none) (inspector : Option TheoremInspector := none)
+    (hasModulePolicy : Bool := true) : IO Unit := do
   let input ← IO.getStdin
   let config : WorkerConfig ← decode (← input.getLine)
-  let (basis, goalEnv) ← workerFoundation config
-  let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
+  let (basis, basisRoots, basisModules, getPinned, foundationEnv, goalEnv) ← workerFoundation config
+  let needsFoundation := hasModulePolicy || onGoal.isSome || inspector.isSome
   -- With no explicit baseline, goal issuance uses Init while module replay starts empty.
   let operatorFoundation : IO Environment ← if config.foundation.isEmpty then
-    issuerEnvironment config (goalEnvironment #[] false) false else pure (pure basis)
-  let state ← IO.mkRef {basis, pinned, foundation := basis, goalEnvironment := goalEnv : WorkerState}
+    issuerEnvironment config (goalEnvironment #[] false) false else pure foundationEnv
+  let state ← IO.mkRef {
+    basisRoots, basisModules, basis, getPinned
+    foundation := foundationEnv, goalEnvironment := goalEnv : WorkerState}
   writeReply (response "ready" [("githash", toJson Lean.githash), ("pinnedImports", toJson 1),
     ("independentKernel", toJson (if (config.independent.getD false) then 1 else 0))])
   repeat
@@ -283,17 +393,22 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
       else if let .ok request := message.getObjVal? "query" then
         let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
-        try writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal operatorFoundation)
-        finally for region in (← regions.get).reverse do region.free
+        let extBasisRef ← IO.mkRef (none : Option Environment)
+        try
+          let extendEnv := extendRetainedEnv config state v extBasisRef
+          writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal operatorFoundation extendEnv)
+        finally
+          freeOptionalEnv extBasisRef
+          for region in (← regions.get).reverse do region.free
       else if let .ok request := message.getObjVal? "classifyImports" then
-        writeReply (← classifyImports config pinned (← IO.ofExcept (fromJson? request)))
+        writeReply (← classifyImports config (← getPinned) (← IO.ofExcept (fromJson? request)))
       else if let .ok request := message.getObjVal? "warmImports" then
-        state.modify fun s => {s with last := none}
+        state.modify fun s => {s with last := none, lastMeta := none}
         let _ ← restoreImports config state (← IO.ofExcept (fromJson? request))
         writeReply (response "warmed" [("prefix", toJson (← state.get).prefixEnvs.size)])
       else
         writeReply (← verifyModule config state (← IO.ofExcept (fromJson? message)) policy
-          (writeReply (response "running" [])))
+          (writeReply (response "running" [])) needsFoundation)
     catch e => writeReply (err "incomplete" e.toString)
 
 end Leck

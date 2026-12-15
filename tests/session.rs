@@ -1022,3 +1022,211 @@ fn nested_let_chain_matches_without_zeta_explosion() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the pinned native worker"]
+fn lazy_foundation_skips_unused_modules_and_preserves_keys_and_goal_matching() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"lazyf\"\n[[lean_lib]]\nname=\"UsedFoundation\"\n[[lean_lib]]\nname=\"UnusedFoundation\"\n[[lean_lib]]\nname=\"Submission\"\n",
+    )?;
+    fs::write(root.join("UsedFoundation.lean"), "def UsedVal : Nat := 1\n")?;
+    fs::write(
+        root.join("UnusedFoundation.lean"),
+        "def UnusedAlias : Prop := True\naxiom UnusedOpaque : Prop\n",
+    )?;
+    fs::write(
+        root.join("Submission.lean"),
+        "import UsedFoundation\ntheorem Submission.answer : True := by\n  let _ := UsedVal\n  exact True.intro\n",
+    )?;
+    let build = Command::new("lake")
+        .args([
+            "build",
+            "+UsedFoundation:olean",
+            "+UnusedFoundation:olean",
+            "+Submission:olean",
+        ])
+        .current_dir(root)
+        .output()?;
+    ensure!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let lib = root.join(".lake/build/lib/lean");
+    let mut hasher = Sha256::new();
+    hasher.update(fs::read(lib.join("UsedFoundation.olean"))?);
+    hasher.update(fs::read(lib.join("UnusedFoundation.olean"))?);
+    let identity = format!("{:x}", hasher.finalize());
+
+    let mut req = prepared(root, &["Submission"], &["Submission"])?;
+    if let Inputs::PreparedModules(p) = &mut req.inputs {
+        p.baseline = Baseline {
+            modules: vec!["UsedFoundation".into(), "UnusedFoundation".into()],
+            identity: Some(identity),
+            search_path: vec![lib.clone()],
+        };
+    }
+
+    // 1. Lazy verification and eager (reuse_goal_environment) verification must produce identical cache keys.
+    let lazy_report = leck::verify(&req);
+    assert_eq!(
+        lazy_report.outcome,
+        Outcome::Verified,
+        "{:?}",
+        lazy_report.reason
+    );
+    let lazy_key = lazy_report.modules[0].key.clone().expect("module key");
+
+    let mut eager_req = req.clone();
+    eager_req.artifact_dir = root.join("eager-store");
+    let mut eager_session = Session::open(&eager_req)?;
+    eager_session.reuse_goal_environment(std::num::NonZeroUsize::new(1).unwrap())?;
+    let eager_mod = eager_session
+        .verify_module(&eager_req)
+        .expect("eager verify");
+    assert_eq!(
+        eager_mod.report().modules[0].key.as_deref(),
+        Some(lazy_key.as_str())
+    );
+    drop(eager_mod);
+
+    // 2. Lazy session matching a goal referencing an unimported foundation module:
+    //    - unfolding UnusedAlias := True still matches,
+    //    - incompatible UnusedOpaque returns goal_mismatch (Rejected), NOT kernel_error (Incomplete).
+    let mut lazy_session = Session::open(&req)?;
+    let alias_goal = lazy_session.prepare_goal("UnusedAlias")?;
+    let opaque_goal = lazy_session.prepare_goal("UnusedOpaque")?;
+    let mut checked = lazy_session
+        .verify_module(&req)
+        .expect("lazy session verify");
+    let mut thm = checked.theorem("Submission.answer");
+    let matched = thm.check(&alias_goal);
+    assert_eq!(matched.outcome, Outcome::Verified, "{:?}", matched.reason);
+    assert_eq!(matched.code, "matched");
+    let mismatched = thm.check(&opaque_goal);
+    assert_eq!(
+        mismatched.outcome,
+        Outcome::Rejected,
+        "{:?}",
+        mismatched.reason
+    );
+    assert_eq!(mismatched.code, "goal_mismatch");
+    assert_eq!(mismatched.matches_goal, Some(false));
+    drop(checked);
+
+    // 3. Verify directly against `leck-worker serve` with `lazyFoundation: true` that
+    //    UnusedFoundation.olean is NEVER opened during replay after `ready`.
+    let worker_bin = std::env::var_os("LECK_WORKER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.join("missing"));
+    let sysroot = String::from_utf8(
+        Command::new("lean")
+            .arg("--print-prefix")
+            .current_dir(root)
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .to_owned();
+    let unused_olean = lib.join("UnusedFoundation.olean");
+    let hidden_olean = lib.join("UnusedFoundation.olean.hidden");
+    let sub_olean = lib.join("Submission.olean");
+    let out_obj = root.join("lazy-out.obj");
+    let mut worker_cmd = Command::new(&worker_bin);
+    worker_cmd
+        .arg("serve")
+        .env_remove("LEAN_PATH")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        let mut paths = vec![std::path::PathBuf::from(&sysroot).join("bin")];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        worker_cmd.env("PATH", std::env::join_paths(paths)?);
+    }
+    let mut child = worker_cmd.spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    use std::io::{BufRead, Write};
+    let send = |stdin: &mut std::process::ChildStdin,
+                stdout: &mut std::io::BufReader<std::process::ChildStdout>,
+                msg: serde_json::Value|
+     -> Result<serde_json::Value> {
+        writeln!(stdin, "{msg}")?;
+        stdin.flush()?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            stdout.read_line(&mut line)?;
+            let v: serde_json::Value = serde_json::from_str(&line)?;
+            if v["state"] == "running" {
+                continue;
+            }
+            return Ok(v);
+        }
+    };
+    let ready = send(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "sysroot": sysroot,
+            "basePath": [lib],
+            "foundation": ["UsedFoundation", "UnusedFoundation"],
+            "lazyFoundation": true
+        }),
+    )?;
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let mut hdr_cmd = Command::new(&worker_bin);
+    hdr_cmd
+        .arg("target-header")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        let mut paths = vec![std::path::PathBuf::from(&sysroot).join("bin")];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        hdr_cmd.env("PATH", std::env::join_paths(paths)?);
+    }
+    let mut hdr_child = hdr_cmd.spawn()?;
+    {
+        let mut h_in = hdr_child.stdin.take().unwrap();
+        writeln!(h_in, "{}", serde_json::json!([sub_olean]))?;
+    }
+    let hdr_out = hdr_child.wait_with_output()?;
+    ensure!(hdr_out.status.success());
+    let actual_imports: serde_json::Value = serde_json::from_slice(&hdr_out.stdout)?;
+    // Hide UnusedFoundation.olean AFTER startup handshake; replaying Submission must still succeed
+    // because lazyFoundation only loads req.external (["UsedFoundation", "Init"]).
+    fs::rename(&unused_olean, &hidden_olean)?;
+    let reply = send(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "name": "Submission",
+            "parts": [sub_olean],
+            "imports": actual_imports,
+            "external": ["Init", "UsedFoundation"],
+            "deps": [],
+            "threads": 1,
+            "output": out_obj,
+            "target": true,
+            "retain": false
+        }),
+    )?;
+    let _ = fs::rename(&hidden_olean, &unused_olean);
+    drop(stdin);
+    let _ = child.wait();
+    assert_eq!(reply["state"], "replayed", "{reply}");
+    Ok(())
+}

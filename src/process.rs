@@ -264,6 +264,7 @@ impl Worker {
         baseline: &Baseline,
         threads: usize,
         kernel: Kernel,
+        lazy_foundation: bool,
     ) -> Result<Self> {
         let mut command = Command::new(path);
         inject_lean_dll_path(&mut command, Some(sysroot));
@@ -308,6 +309,9 @@ impl Worker {
             "independent":kernel == Kernel::Independent});
         if kernel == Kernel::Independent {
             config["literalPull"] = Value::Bool(true);
+        }
+        if lazy_foundation {
+            config["lazyFoundation"] = Value::Bool(true);
         }
         let reply = worker.request(&config)?;
         ensure!(
