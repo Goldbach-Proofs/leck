@@ -74,6 +74,83 @@ def check_foundation_views(tmp, project, sysroot):
     assert worker.returncode == 0
 
 
+def check_let_rec_witness(tmp, project, store):
+    src = project / "Diamond"
+    big = "8603383006051180146725190263245"
+    stmt_oeis = (
+        "letI := Classical.propDecidable\n"
+        "let rec a : Nat → Nat\n"
+        "  | 0 => 0\n"
+        "  | 1 => 1\n"
+        "  | n + 2 =>\n"
+        "    let prev := a (n + 1)\n"
+        "    Int.natAbs ((prev : Int) - (Nat.gcd prev (7 * (n + 1) + 6) : Int))\n"
+        f"let z35 : Nat := {big}\n"
+        "a z35 = 0 ∨ a z35 ≠ 0"
+    )
+    stmt_oeis_wrong = stmt_oeis.replace("a z35 = 0 ∨ a z35 ≠ 0", "a z35 = 0 ∧ a z35 ≠ 0")
+    stmt_forall = (
+        "∀ (k : Nat),\n"
+        "let rec f : Nat → Nat\n"
+        "  | 0 => k\n"
+        "  | n + 1 => f n\n"
+        f"f {big} = k ∨ f {big} ≠ k"
+    )
+    stmt_mutual = (
+        "let rec even : Nat → Bool\n"
+        "  | 0 => true\n"
+        "  | n + 1 => odd n,\n"
+        "  odd : Nat → Bool\n"
+        "    | 0 => false\n"
+        "    | n + 1 => even n\n"
+        f"even {big} = true ∨ even {big} = false"
+    )
+    stmt_not = f"¬ ({stmt_oeis_wrong})"
+    stmt_and = f"True ∧ ({stmt_oeis})"
+    stmt_tampered_goal = (
+        "let rec g : Nat → Nat\n"
+        "  | 0 => 0\n"
+        "  | n + 1 => g n + 1\n"
+        "g 10 = 0 ∨ g 10 ≠ 0"
+    )
+    (src / "LetRec.lean").write_text(
+        f"theorem LetRec.oeis :\n{stmt_oeis} := Classical.em _\n\n"
+        f"theorem LetRec.forallRec :\n{stmt_forall} := fun _ => Classical.em _\n\n"
+        f"theorem LetRec.mutualRec :\n{stmt_mutual} := Bool.eq_false_or_eq_true _\n\n"
+        f"theorem LetRec.notRec :\n{stmt_not} := fun h => h.2 h.1\n\n"
+        f"theorem LetRec.andRec :\n{stmt_and} := ⟨trivial, Classical.em _⟩\n\n"
+        "theorem LetRec.tampered :\n"
+        "let rec g : Nat → Nat\n"
+        "  | 0 => 0\n"
+        "  | n + 1 => g n\n"
+        "g 10 = 0 ∨ g 10 ≠ 0 := Classical.em _\n",
+        encoding="utf-8",
+    )
+
+    def run_match(thm_name, text, code=0):
+        g = tmp / f"letrec-{thm_name}-{code}.txt"
+        g.write_text(text + "\n", encoding="utf-8")
+        data = json.loads(command(
+            [CLI, "match", "+Diamond.LetRec", "--theorem", thm_name,
+             "--expect", g, "--artifact-dir", store, "--json"],
+            project, status=code,
+        ))
+        assert data["outcome"] == {0: "verified", 1: "rejected", 2: "incomplete"}[code], data
+        return data
+
+    assert run_match("LetRec.oeis", stmt_oeis)["matches_goal"] is True
+    assert run_match("LetRec.forallRec", stmt_forall)["matches_goal"] is True
+    assert run_match("LetRec.mutualRec", stmt_mutual)["matches_goal"] is True
+    assert run_match("LetRec.notRec", stmt_not)["matches_goal"] is True
+    assert run_match("LetRec.andRec", stmt_and)["matches_goal"] is True
+    # Negative 1: identical let rec, mismatched conclusion must reject quickly (not maxRecDepth)
+    wrong = run_match("LetRec.oeis", stmt_oeis_wrong, code=1)
+    assert wrong["code"] == "goal_mismatch" and wrong["matches_goal"] is False, wrong
+    # Negative 2: tampered let rec body must be rejected
+    tampered = run_match("LetRec.tampered", stmt_tampered_goal, code=1)
+    assert tampered["code"] == "goal_mismatch" and tampered["matches_goal"] is False, tampered
+
+
 def suite(tmp):
     project, store = tmp / "project", tmp / "store"
     shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns(".lake"))
@@ -233,6 +310,7 @@ def suite(tmp):
     assert query("match", "+Diamond.One", "One.poly", "--expect", moved)["matches_goal"]
     moved.write_text("(⟨0, by decide⟩ : Fin 3) = 0")
     assert query("match", "+Diamond.One", "One.index", "--expect", moved)["matches_goal"]
+    check_let_rec_witness(tmp, project, store)
 
     manifest = tmp / "prepared.json"
     manifest.write_text(json.dumps({"targets":["Diamond.One"],"modules":[
