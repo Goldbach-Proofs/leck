@@ -64,9 +64,72 @@ def validateTrustedPath (sysroot : FilePath) (basePath : Array FilePath) (name :
   unless (← IO.FS.realPath (← findOLean name)) == (← IO.FS.realPath expected) do
     throw <| IO.userError s!"shadowed trusted import {name}"
 
-partial def inspect (request : ScanRequest) : IO (Array ModuleInfo) := do
-  let foundation ← trustedEnvironment request.sysroot request.basePath request.foundation
-  let trusted := foundation.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
+private def copyName : Name → Name
+  | .anonymous => .anonymous
+  | .str p s => Name.mkStr (copyName p) (String.ofList s.toList)
+  | .num p n => Name.mkNum (copyName p) (if n == 0 then 0 else (n - 1) + 1)
+
+@[noinline]
+private def extractImports (data : ModuleData) : Array Name := Id.run do
+  let mut out : Array Name := Array.emptyWithCapacity data.imports.size
+  for imp in data.imports do
+    out := out.push (copyName imp.module)
+  return out
+
+@[noinline]
+private def readHeaderInfo (data : ModuleData) : Bool × Array Name :=
+  if data.isModule then (true, #[]) else (false, extractImports data)
+
+private unsafe def readModuleImportNames (mod : Name) : IO (Array Name) := do
+  let mFile ← findOLean mod
+  unless (← mFile.pathExists) do
+    throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
+  let regions ← IO.mkRef (#[] : Array CompactedRegion)
+  try
+    let (main, mainRegion) ← CompactedRegion.read (α := ModuleData) mFile #[]
+    regions.modify (·.push mainRegion)
+    let (isMod, mainImps) := readHeaderInfo main
+    if !isMod then
+      return mainImps
+    let sFile := OLeanLevel.server.adjustFileName mFile
+    let (_, serverRegion) ← CompactedRegion.read (α := ModuleData) sFile #[mainRegion]
+    regions.modify (·.push serverRegion)
+    let pFile := OLeanLevel.private.adjustFileName mFile
+    let (priv, privRegion) ← CompactedRegion.read (α := ModuleData) pFile #[mainRegion, serverRegion]
+    regions.modify (·.push privRegion)
+    return extractImports priv
+  finally
+    for region in (← regions.get).reverse do
+      region.free
+
+/-- Compute the transitive module-name closure of `foundation` without finalizing an Environment.
+    Each `.olean` region is released immediately after extracting its import names. -/
+unsafe def foundationModuleNames (sysroot : FilePath) (basePath : Array FilePath)
+    (foundation : Array String) : IO NameSet := do
+  if foundation.isEmpty then return {}
+  let roots := foundation.map String.toName
+  if roots.any Name.isAnonymous then
+    throw <| IO.userError "import failed, trying to import module with anonymous name"
+  let oldPath ← searchPathRef.get
+  try
+    searchPathRef.set (libDir sysroot :: basePath.toList)
+    let mut visited : NameSet := {}
+    let mut stack : Array Name := roots.reverse
+    while h : stack.size > 0 do
+      let mod := stack.back
+      stack := stack.pop
+      if visited.contains mod then continue
+      visited := visited.insert mod
+      let imps ← readModuleImportNames mod
+      for imp in imps do
+        unless visited.contains imp do
+          stack := stack.push imp
+    return visited
+  finally
+    searchPathRef.set oldPath
+
+unsafe def inspect (request : ScanRequest) : IO (Array ModuleInfo) := do
+  let trusted ← foundationModuleNames request.sysroot request.basePath request.foundation
   let overrides := request.bindings.foldl (fun m b => m.insert b.name.toName b.path) ({} : NameMap FilePath)
   searchPathRef.set ((request.searchPath ++ request.basePath).push (libDir request.sysroot)).toList
   let (_, state) ← (request.targets.forM (fun n => visit trusted overrides n.toName true)).run {}

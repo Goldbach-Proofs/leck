@@ -41,7 +41,7 @@ unsafe def workerMain (args : List String) (policy : Option Policy := none)
     | ["goal-warm"] =>
       let req ← decode (← (← IO.getStdin).getLine)
       IO.println (← warmGoalEnv req).compress
-    | ["serve"] => serve (policy.getD fun _ => pure (.ok Json.null)) onGoal inspector
+    | ["serve"] => serve (policy.getD fun _ => pure (.ok Json.null)) onGoal inspector policy.isSome
     | _ => throw <| IO.userError "expected version, capabilities, workspace, inspect, scan-goal-imports, parse-header, target-header, goal, goal-issue, goal-warm or serve"
     return 0
   catch e =>

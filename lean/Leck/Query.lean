@@ -102,7 +102,8 @@ unsafe def inspectTheoremWith (v : VerifiedModule) (req : InspectionRequest)
 
 unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
     (regions : IO.Ref (Array CompactedRegion))
-    (policy : Option GoalPolicy := none) (operatorFoundation : IO Environment := pure v.foundation) : IO Json := do
+    (policy : Option GoalPolicy := none) (operatorFoundation : IO Environment := pure v.foundation)
+    (extendMatchEnv : Array Name → IO Kernel.Environment := fun _ => pure v.env) : IO Json := do
   let n := req.theoremName.toName
   let thm ← match ownedTheorem v n with
     | .ok thm => pure thm
@@ -170,16 +171,29 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   if let some ctx := req.context then
     if let some reason ← checkGoalContext ctx expected v.env then
       return result "incomplete" "context_mismatch" (("reason", toJson reason) :: fields)
+  let mut matchEnv := v.env
+  let mut missingMods : Array Name := #[]
+  for (c, m) in expected.references do
+    if (matchEnv.find? c).isNone then
+      missingMods := missingMods.push m
+  if let some op := req.goalOperator then
+    let opName := op.toName
+    if (matchEnv.find? opName).isNone then
+      let fEnv ← operatorFoundation
+      if let some idx := fEnv.getModuleIdxFor? opName then
+        missingMods := missingMods.push fEnv.header.moduleNames[idx.toNat]!
+  if !missingMods.isEmpty then
+    matchEnv ← extendMatchEnv missingMods
   let (expected, fields) ← match req.goalOperator with
     | none => pure (expected, fields)
     | some op =>
-      match applyGoalOperator (← operatorFoundation) v.env expected op with
+      match applyGoalOperator (← operatorFoundation) matchEnv expected op with
       | .ok applied => pure (applied, ("goalOperator", toJson op) :: fields)
       | .error why => return result "incomplete" "invalid_goal_operator" (("reason", toJson why) :: fields)
   let fields := [("goalReferences", toJson expected.references), ("goalAxioms", toJson expected.axioms)] ++ fields
   let witnessStart ← IO.monoMsNow
   mark "checking kernel witness"
-  let aligned ← match matchGoal? v.env thm expected with
+  let aligned ← match matchGoal? matchEnv thm expected with
     | .ok goal => pure goal
     | .error e => return result "incomplete" "kernel_error" (("reason", toJson (← (e.toMessageData {}).toString)) :: fields)
   let fields := [("matchesGoal", toJson aligned.isSome), ("witnessMs", toJson ((← IO.monoMsNow) - witnessStart))] ++ fields
