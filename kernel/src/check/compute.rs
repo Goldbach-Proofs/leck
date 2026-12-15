@@ -1085,8 +1085,8 @@ impl<'a> Machine<'a> {
         self.large(v).map(Scalar::Big)
     }
     // Keep a bounded number of wide results of monomorphic functions.
-    // A hit requires an exact machine integer and either one shared data
-    // cell or one closed source expression.
+    // A key is either a nullary constructor, or an exact machine integer
+    // paired with a shared data cell or a closed source expression.
     // Aliases are followed only to values already forced by reduction.
     // Once a definition has returned a large value, do not also retain
     // intermediate results while computing the same function again.
@@ -1100,7 +1100,33 @@ impl<'a> Machine<'a> {
         }
         t
     }
-    fn call_key(&self, k: Name, x: T, y: T) -> Option<(Name, T, T)> {
+    // Only monomorphic definitions reach this point. A nullary constructor
+    // (e.g. a flag selecting a table) is already a complete, stable value.
+    // Never force an argument to find a key or store its pending evaluation.
+    #[inline]
+    fn observed_args(&self) -> Option<(T, T)> {
+        match self.args[self.base..] {
+            [arg] => {
+                let x = self.deref(arg);
+                if x & KIND != SYM {
+                    return None;
+                }
+                let name = x & ID;
+                let ctor = self.p.ctor(name)?;
+                (ctor.params == 0 && ctor.fields == 0 && self.p.get(name)?.params == 0)
+                    .then_some((x, 0))
+            }
+            [y, x] if matches!(x & KIND, 0 | NUM) && y & KIND == 0 && y != 0 => Some((x, y)),
+            _ => None,
+        }
+    }
+    fn call_key(&self, k: Name, x: T, y: T) -> Option<Call> {
+        // Zero denotes the absent second argument. Binary calls never
+        // use it, and only keys with a RAW argument can leave this machine.
+        if y == 0 {
+            debug_assert_eq!(x & KIND, SYM);
+            return Some((k, x, 0));
+        }
         let x = self.deref(x);
         if x & KIND == NUM
             && let Some(&e) = self.origins.get(&y)
@@ -1438,27 +1464,26 @@ impl<'a> Machine<'a> {
                                         continue;
                                     }
                                 }
-                                if !SYMBOLIC && !self.selecting && arity == 2 && d.params == 0 {
-                                    let x = self.args[self.base + 1];
-                                    let y = self.args[self.base];
-                                    if (x & KIND == 0 || x & KIND == NUM) && y & KIND == 0 && y != 0
+                                if !SYMBOLIC
+                                    && !self.selecting
+                                    && d.params == 0
+                                    && let Some((x, y)) = self.observed_args()
+                                {
+                                    if let Some(key) = self.call_key(n, x, y)
+                                        && let Some(v) = self.recall(key)
                                     {
-                                        if let Some(key) = self.call_key(n, x, y)
-                                            && let Some(v) = self.recall(key)
-                                        {
-                                            self.args.truncate(self.base);
-                                            next = Atom(v);
-                                            continue;
-                                        }
-                                        if self.retained < 96 << 20 && !self.observing {
-                                            self.observing = self.worth_sharing.contains_key(&n);
-                                            self.frames.push(Frame {
-                                                need: Need::Observe(n, x, y),
-                                                base: self.base,
-                                                update: self.update,
-                                            });
-                                            self.update = 0;
-                                        }
+                                        self.args.truncate(self.base);
+                                        next = Atom(v);
+                                        continue;
+                                    }
+                                    if self.retained < 96 << 20 && !self.observing {
+                                        self.observing = self.worth_sharing.contains_key(&n);
+                                        self.frames.push(Frame {
+                                            need: Need::Observe(n, x, y),
+                                            base: self.base,
+                                            update: self.update,
+                                        });
+                                        self.update = 0;
                                     }
                                 }
                                 next = if arity == 0 && self.p.uses[rhs as usize] == 0 {
@@ -1946,6 +1971,65 @@ mod tests {
             fields: 1,
         });
         p
+    }
+
+    #[test]
+    fn a_table_selected_by_a_constructor_is_built_once_per_flag() {
+        // Mock f flag = 2^32768. Both flags deliberately produce the same
+        // number: distinguish a recomputation from a hit by counting steps.
+        let mut p = two_symbols();
+        p.decls[0].kind = Kind::Def { rhs: 0, height: 1 };
+        p.decls[1].kind = Kind::Def { rhs: 5, height: 1 };
+        p.exprs.extend([
+            Expr::new(CONST, 1, 0),
+            Expr::new(NAT, 0, 2),
+            Expr::new(NAT, 0, 32768),
+            Expr::new(APP, 0, 1),
+            Expr::new(APP, 3, 2),
+            Expr::new(LAM, 0, 4),
+        ]);
+        p.uses.extend([0; 6]);
+        for idx in 0..2 {
+            p.by_name.push(idx + 2);
+            p.decls.push(Decl {
+                name: idx + 3,
+                params: 0,
+                ty: 0,
+                kind: Kind::Ctor(idx),
+                group: 0,
+            });
+            p.ctors.push(Ctor {
+                induct: 5,
+                idx,
+                params: 0,
+                fields: 0,
+            });
+        }
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 4;
+        c.prim.ops.insert(1, Op::Pow);
+        let mut m = Machine::new(&c);
+        let run = |m: &mut Machine<'_>, flag| {
+            let start = m.fuel;
+            m.args.push(flag);
+            let result = m.run(SYM | 2, &mut Args::new(), false);
+            assert!(result == Some(Scalar::Big(BigUint::ONE << 32768usize)));
+            m.fuel - start
+        };
+        m.alloc(Cell::Wide(99));
+        let cost = run(&mut m, SYM | 3);
+        assert_eq!(m.calls.len(), 1);
+        m.collect(&mut Atom(NUM)).unwrap();
+        let alias = m.alloc(Cell::Alias(SYM | 3));
+        assert!(run(&mut m, alias) < cost);
+        assert_eq!(run(&mut m, SYM | 4), cost);
+        assert_eq!(m.calls.len(), 2);
+        let lazy = m.alloc(Cell::Thunk(0, 0));
+        assert_eq!(run(&mut m, lazy), cost);
+        assert!(matches!(m.cells[lazy as usize], Cell::Thunk(..)));
+        assert_eq!(m.calls.len(), 2);
+        assert!(naturals.store.lock().unwrap().1.is_empty());
     }
 
     #[test]
