@@ -81,7 +81,7 @@ impl PinnedImports {
         // These roots are dependencies of future targets. A submission policy must never
         // see an import as a submitted theorem, even when that import is the pinned root.
         let roots = std::mem::take(&mut plan.targets);
-        let done = dispatch(req, &plan, store, plan.nodes.len()).map_err(incomplete)?;
+        let done = dispatch(req, &plan, store, None).map_err(incomplete)?;
         plan.targets = roots;
         let report =
             finish_report(req, &plan, done.clone(), start, prepared, verify).map_err(incomplete)?;

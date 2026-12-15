@@ -115,6 +115,12 @@ The following outcomes can occur for the same compiled module.
 | Issued specification differs from target's import | 2 | `verified` | absent | `context_mismatch` |
 | Goal cannot elaborate in the default foundation | 2 | null | absent | `goal_error` |
 
+If an import check is incomplete, `match` and `inspect` stop scheduling new
+imports for that query. Running checks finish. The report preserves the
+failed import's diagnostic and marks unscheduled modules and the target
+as `blocked`. The query exits with code 2. A standalone `verify` continues
+checking independent branches.
+
 For `inspect`, success is `inspected` and there is no match field. Missing theorem names and non-theorem declarations yield `unknown_theorem` and `not_a_theorem`. Command-line syntax errors exit 2 and print usage on standard error. A killed process may have no final JSON.
 
 ## Applying a proposition operator

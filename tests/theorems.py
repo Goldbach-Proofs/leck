@@ -151,6 +151,40 @@ def check_let_rec_witness(tmp, project, store):
     assert tampered["code"] == "goal_mismatch" and tampered["matches_goal"] is False, tampered
 
 
+def check_incomplete_import(tmp, project, goal):
+    # Three independent imports. A failed worker must not be replaced for
+    # each queued import after the only theorem query has become incomplete.
+    (project / "Diamond" / "CheckImports.lean").write_text(
+        "import Diamond.Trust\nimport Diamond.Mutual\nimport Diamond.Extra\n"
+        "theorem CheckImports.good : True := True.intro\n")
+    wrapper = tmp / "broken-worker"
+    marker = tmp / "worker-starts"
+    wrapper.write_text(
+        '#!/bin/sh\nif [ "$1" = serve ]; then\n'
+        '  echo start >> "$STARTS"\n  read -r config\n  exit 86\nfi\n'
+        'exec "$REAL_WORKER" "$@"\n')
+    wrapper.chmod(0o755)
+    env = dict(os.environ, LECK_WORKER=str(wrapper), REAL_WORKER=str(WORKER), STARTS=str(marker))
+    for mode, jobs, started in [("inspect", 1, 1), ("match", 2, 2), ("verify", 1, 3)]:
+        marker.write_text("")
+        args = [CLI, mode, "+Diamond.CheckImports", "-j", jobs,
+                "--artifact-dir", tmp / ("broken-" + mode), "--json"]
+        if mode != "verify":
+            args += ["--theorem", "CheckImports.good"]
+        if mode == "match":
+            args += ["--expect", goal]
+        report = json.loads(command(args, project, env, status=2))
+        assert report["outcome"] == "incomplete", report
+        assert marker.read_text().splitlines() == ["start"] * started, report
+        modules = report["modules"]
+        assert len(modules) == 4 and modules[-1]["state"] == "blocked", modules
+        assert [m["state"] for m in modules].count("incomplete") == started, modules
+        assert [m["state"] for m in modules].count("blocked") == 4 - started, modules
+        assert all(m.get("reason") for m in modules), modules
+        if mode != "verify":
+            assert report["code"] == "verification_failed" and "matches_goal" not in report, report
+
+
 def suite(tmp):
     project, store = tmp / "project", tmp / "store"
     shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns(".lake"))
@@ -188,6 +222,7 @@ def suite(tmp):
         "import Diamond.Extra\nimport Diamond.Trust\ntheorem Two.other : True := Trust.indirect\n")
     goal = tmp / "official.txt"
     goal.write_text("Nat.succ 1 = 2\n")
+    check_incomplete_import(tmp, project, goal)
 
     # A v0.1 worker may replay modules. A theorem query must stop at capability negotiation.
     legacy_worker = tmp / "old-worker"

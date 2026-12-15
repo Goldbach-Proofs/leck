@@ -321,12 +321,16 @@ fn check_one(
     Ok((report, record))
 }
 
+/// A query checks the prefix before its retained target. After an incomplete
+/// import, starting more workers cannot produce a verdict for that target.
+/// Whole-project verification still reports every independent branch.
 fn dispatch(
     req: &VerifyRequest,
     plan: &Plan,
     store: &Store,
-    count: usize,
+    query_target: Option<usize>,
 ) -> Result<Vec<Completed>> {
+    let count = query_target.unwrap_or(plan.nodes.len());
     let origin = Instant::now();
     let lanes = req.jobs.min(count);
     let mut results: Vec<Option<Completed>> = (0..count).map(|_| None).collect();
@@ -378,17 +382,24 @@ fn dispatch(
         drop(tx);
         let mut idle: Vec<usize> = (0..lanes).rev().collect();
         let mut completed = 0;
+        let mut stopped_by: Option<usize> = None;
         while completed < count {
             let mut finished = None;
             while !idle.is_empty() && !ready.is_empty() {
                 let index = ready.pop_front().unwrap();
                 let n = &plan.nodes[index];
-                if let Some(&d) = n
-                    .direct
-                    .iter()
-                    .find(|&&d| results[d].as_ref().is_none_or(|r| r.1.is_none()))
-                {
-                    let cause = format!("blocked by {}", plan.nodes[d].name);
+                let blocked = if let Some(d) = stopped_by {
+                    Some(format!(
+                        "query stopped after incomplete import {}",
+                        plan.nodes[d].name
+                    ))
+                } else {
+                    n.direct
+                        .iter()
+                        .find(|&&d| results[d].as_ref().is_none_or(|r| r.1.is_none()))
+                        .map(|&d| format!("blocked by {}", plan.nodes[d].name))
+                };
+                if let Some(cause) = blocked {
                     let rep = module_report(&n.name, State::Blocked, Some(cause));
                     let is_target = plan.targets.binary_search(&n.name).is_ok();
                     emit_module_done(0, is_target, 0, &rep);
@@ -431,6 +442,11 @@ fn dispatch(
                 idle.push(lane);
                 (index, result)
             };
+            // Let active lanes finish and preserve the first failure as
+            // the reason for skipping work still in the queue.
+            if query_target.is_some() && result.0.state == State::Incomplete {
+                stopped_by.get_or_insert(index);
+            }
             results[index] = Some(result);
             completed += 1;
             for &u in &users[index] {
@@ -456,7 +472,7 @@ fn run(req: &VerifyRequest, kernel: Kernel) -> Result<Report> {
     let prepared = elapsed(start);
     emit_plan(req, &plan, prepared);
     let verify_start = Instant::now();
-    let done = dispatch(req, &plan, &store, plan.nodes.len())?;
+    let done = dispatch(req, &plan, &store, None)?;
     finish_report(req, &plan, done, start, prepared, verify_start)
 }
 

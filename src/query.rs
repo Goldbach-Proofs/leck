@@ -826,7 +826,7 @@ impl Session {
         let pinned_imports = prior.as_ref().map_or(0, Vec::len);
         let mut done = match prior {
             Some(done) => done,
-            None => crate::dispatch(req, &plan, &self.store, index)?,
+            None => crate::dispatch(req, &plan, &self.store, Some(index))?,
         };
         let mut view = String::new();
         if done.iter().all(|r| r.1.is_some()) {
