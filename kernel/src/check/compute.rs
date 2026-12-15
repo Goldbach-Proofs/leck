@@ -130,6 +130,52 @@ enum Need {
     Last,
     Branch(bool),
 }
+// The first argument supplied by a caller marks where its function must
+// reach weak head normal form. Save a lambda at that boundary, before it
+// sees the argument. A primitive or recursor consuming the same argument
+// must discard the mark, even if it immediately pushes another argument.
+#[derive(Default)]
+struct Spine {
+    values: Vec<T>,
+    functions: Vec<T>,
+}
+impl std::ops::Deref for Spine {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.values
+    }
+}
+impl Spine {
+    fn push(&mut self, t: T) {
+        self.values.push(t)
+    }
+    fn extend(&mut self, xs: impl IntoIterator<Item = T>) {
+        self.values.extend(xs)
+    }
+    fn truncate(&mut self, len: usize) {
+        self.functions.truncate(len);
+        self.values.truncate(len);
+    }
+    fn pop(&mut self) -> Option<T> {
+        let t = self.values.pop()?;
+        self.functions.truncate(self.values.len());
+        Some(t)
+    }
+    fn mark(&mut self, t: T) {
+        let n = self.values.len();
+        self.functions.resize(n, 0);
+        self.functions[n - 1] = t;
+    }
+    fn bind(&mut self, cells: &mut [Cell], body: E, env: T) -> Option<T> {
+        if self.functions.len() == self.values.len()
+            && let Some(&t) = self.functions.last()
+            && t != 0
+        {
+            cells[t as usize] = Cell::Lam(body, env);
+        }
+        self.pop()
+    }
+}
 struct Frame {
     need: Need,
     base: usize,
@@ -162,7 +208,7 @@ pub(super) struct Machine<'a> {
     expanded: std::cell::Cell<usize>,
     byte_target: usize,
     threshold: usize,
-    args: Vec<T>,
+    args: Spine,
     frames: Vec<Frame>,
     base: usize,
     update: T,
@@ -222,7 +268,7 @@ impl<'a> Machine<'a> {
             expanded: std::cell::Cell::new(0),
             byte_target: 80 << 20,
             threshold: 1 << 20,
-            args: Vec::new(),
+            args: Spine::default(),
             frames: Vec::new(),
             base: 0,
             update: 0,
@@ -807,11 +853,12 @@ impl<'a> Machine<'a> {
         self.update = 0;
     }
     // Applications and projections imported from the checker are shared DAG
-    // nodes, just like thunks built here. Only update a node when forcing it
-    // alone: with pending arguments the result belongs to the larger call.
+    // nodes, just like thunks built here. With pending arguments we may
+    // only share the function, never the result of the caller's application.
     #[inline(always)]
     fn begin_update(&mut self, t: T) {
         if self.args.len() != self.base {
+            self.args.mark(t);
             return;
         }
         if self.update != 0 {
@@ -891,7 +938,7 @@ impl<'a> Machine<'a> {
         if fields.len != rule.fields {
             return None;
         }
-        self.args.extend_from_slice(fields.slice(&self.packed));
+        self.args.extend(fields.slice(&self.packed).iter().copied());
         Some(Code(e, env))
     }
 
@@ -1241,7 +1288,7 @@ impl<'a> Machine<'a> {
                             let mut scope = env;
                             let mut count = 0;
                             loop {
-                                let arg = self.args.pop()?;
+                                let arg = self.args.bind(&mut self.cells, body, scope)?;
                                 scope = if self.p.uses[body as usize] & BVAR_MASK == 0 {
                                     0
                                 } else {
@@ -1345,7 +1392,7 @@ impl<'a> Machine<'a> {
                         continue;
                     } else if arity == 2 && self.prim.ops.contains_key(&n) {
                         if SYMBOLIC {
-                            if self.args == [2, 1]
+                            if *self.args == [2, 1]
                                 && self.base == 0
                                 && self.frames.is_empty()
                                 && self.update == 0
@@ -1522,7 +1569,7 @@ impl<'a> Machine<'a> {
                         if self.args.len() == self.base {
                             return None;
                         }
-                        let x = self.args.pop()?;
+                        let x = self.args.bind(&mut self.cells, e, env)?;
                         next = Code(e, self.alloc(Cell::Slot(x, env)));
                         continue;
                     }
@@ -1952,6 +1999,92 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_closure_retains_the_let_but_not_its_callers_argument() {
+        // f := (fun seed => let table := seed + 1; fun i => table + i) 39
+        // f 1 + f 2 must share the table and still use two different indices.
+        let mut p = two_symbols();
+        // A deferred call to an axiom would be opaque to the machine.
+        p.decls[0].kind = Kind::Def { rhs: 4, height: 1 };
+        p.exprs.extend([
+            Expr::new(CONST, 1, 0),
+            Expr::new(BVAR, 0, 0),
+            Expr::new(BVAR, 0, 1),
+            Expr::new(APP, 0, 1),
+            Expr::new(NAT, 0, 1),
+            Expr::new(APP, 3, 4),
+            Expr::new(APP, 0, 2),
+            Expr::new(APP, 6, 1),
+            Expr::new(LAM, 0, 7),
+            Expr::new(LET, 0, 8),
+            Expr::new(LAM, 0, 9),
+        ]);
+        p.lets.push((0, 5));
+        p.uses.extend([0, 1, 2, 1, 0, 1, 2, 3, 1, 1, 0]);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.ops.insert(1, Op::Add);
+        for collect in [false, true] {
+            let mut m = Machine::new(&c);
+            m.alloc(Cell::Wide(99));
+            let f = m.alloc(Cell::App(RAW | 10, NUM | 39));
+            let a = m.alloc(Cell::App(f, NUM | 1));
+            let b = m.alloc(Cell::App(f, NUM | 2));
+            let sum = m.alloc(Cell::Apply2(SYM | 1, a, b));
+            if collect {
+                // Move the marked function after binding seed, before the let.
+                m.threshold = m.cells.len();
+            }
+            assert!(m.run(sum, &mut Args::new(), false) == Some(Scalar::Number(83)));
+            assert_eq!(m.gc_count, u32::from(collect));
+            let mut closures = m.cells.iter().filter_map(|cell| match cell {
+                Cell::Lam(7, env) => Some(*env),
+                _ => None,
+            });
+            let table = m.slot(closures.next().unwrap(), 0).unwrap();
+            assert_eq!(m.deref(table), NUM | 40);
+            assert_eq!(closures.next(), None);
+        }
+    }
+
+    #[test]
+    fn a_pending_function_update_does_not_keep_a_dead_capture_alive() {
+        let p = two_symbols();
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        let capture = m.alloc(Cell::Wide(42));
+        let f = m.alloc(Cell::App(SYM | 1, capture));
+        m.args.push(NUM | 7);
+        m.args.mark(f);
+        m.collect(&mut Atom(NUM | 1)).unwrap();
+        assert_eq!(m.cells.len(), 1);
+        m.alloc(Cell::Wide(3));
+        let reused = m.alloc(Cell::Wide(4));
+        assert_eq!(reused, f);
+        assert_eq!(m.args.bind(&mut m.cells, 9, 0), Some(NUM | 7));
+        assert!(matches!(m.cells[reused as usize], Cell::Wide(4)));
+    }
+
+    #[test]
+    fn replacing_an_argument_cannot_publish_an_unrelated_lambda() {
+        for truncate in [true, false] {
+            let mut cells = [Cell::Empty, Cell::Thunk(9, 0)];
+            let mut args = Spine::default();
+            args.push(NUM | 1);
+            args.mark(1);
+            if truncate {
+                args.truncate(0);
+            } else {
+                args.pop();
+            }
+            args.push(NUM | 2);
+            assert_eq!(args.bind(&mut cells, 5, 0), Some(NUM | 2));
+            assert!(matches!(cells[1], Cell::Thunk(9, 0)));
+        }
+    }
+
+    #[test]
     fn batched_calls_preserve_slots_and_caller_arguments() {
         // (fun a₀ ... aₙ => aᵢ) 1 ... (n+1), around the run boundary.
         // The probe follows the original one-dispatch-at-a-time path.
@@ -1982,7 +2115,7 @@ mod tests {
                         m.run(RAW | root, &mut Args::new(), probe)
                             == Some(Scalar::Number(u64::from(arity - index)))
                     );
-                    assert_eq!(m.args, [NUM | 99]);
+                    assert_eq!(*m.args, [NUM | 99]);
                     // Removing the last argument cannot consume the caller's.
                     let mut partial = Machine::new(&c);
                     partial.args.push(NUM | 99);
@@ -1992,7 +2125,7 @@ mod tests {
                             .run(RAW | (root - 2), &mut Args::new(), probe)
                             .is_none()
                     );
-                    assert_eq!(partial.args, [NUM | 99]);
+                    assert_eq!(*partial.args, [NUM | 99]);
                 }
             }
         }

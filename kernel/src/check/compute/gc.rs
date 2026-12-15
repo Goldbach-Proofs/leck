@@ -152,7 +152,7 @@ impl Machine<'_> {
             Atom(t) => forward(old, &mut live, t),
             Code(e, t) => *t = Self::copy_env(old, &mut live, *t, self.mask(*e, 128))?,
         }
-        for t in &mut self.args {
+        for t in &mut self.args.values {
             forward(old, &mut live, t)
         }
         for f in &mut self.frames {
@@ -243,6 +243,14 @@ impl Machine<'_> {
             }
             live[i] = node;
             i += 1
+        }
+        // Function updates are weak. If no caller can use a thunk again,
+        // its pending update must not keep its former environment alive.
+        for t in &mut self.args.functions {
+            *t = match old[*t as usize] {
+                Cell::Moved(id) => id,
+                _ => 0,
+            };
         }
         // The live set determines when to collect again, not whether the
         // computation is allowed to complete. Bound the extra allocation
