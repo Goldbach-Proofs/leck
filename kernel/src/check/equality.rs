@@ -119,27 +119,61 @@ impl Check<'_> {
         let r = self.inst(t, x)?;
         self.eq(l, r)
     }
-    // A recursor or a direct wrapper such as casesOn can select just
-    // one of its function arguments. This only changes the order in which
-    // conversion proceeds. It never establishes equality by itself.
-    fn case_split(&self, v: V) -> bool {
+    // Locate a recursor's major premise without unfolding its arguments.
+    // For a direct wrapper such as casesOn, the major is the final argument
+    // of the saturated recursor in its body, not necessarily the last binder.
+    fn case_major(&self, v: V) -> Option<usize> {
         let Const(k, _) = self.node(self.head(v)) else {
-            return false;
+            return None;
         };
-        match self.p.get(k).map(|d| d.kind) {
-            Some(Kind::Rec(_)) => true,
-            Some(Kind::Def { rhs, .. }) => {
+        match self.p.get(k)?.kind {
+            Kind::Rec(i) => Some(self.p.recs[i as usize].major()),
+            Kind::Def { rhs, .. } => {
                 let mut e = self.p.expr(rhs);
+                let mut binders = 0usize;
                 while e.tag() == LAM {
+                    binders += 1;
                     e = self.p.expr(e.b());
                 }
+                if e.tag() != APP {
+                    return None;
+                }
+                let arg = self.p.expr(e.b());
+                if arg.tag() != BVAR {
+                    return None;
+                }
+                let mut arity = 0;
                 while e.tag() == APP {
+                    arity += 1;
                     e = self.p.expr(e.a());
                 }
-                e.tag() == CONST && matches!(self.p.get(e.a()).map(|d| d.kind), Some(Kind::Rec(_)))
+                if e.tag() == CONST
+                    && let Kind::Rec(i) = self.p.get(e.a())?.kind
+                    && arity == self.p.recs[i as usize].major() + 1
+                {
+                    return binders.checked_sub(arg.b() as usize + 1);
+                }
+                None
             }
-            _ => false,
+            _ => None,
         }
+    }
+    // Only prefer iota when both sides already expose the same constructor.
+    // A fold can also be a direct recursor wrapper. Forcing its input just
+    // to compare two predicates can exhaust the probe and expand the fold.
+    fn case_split(&self, a: V, b: V) -> bool {
+        let Some(pos) = self.case_major(a) else {
+            return false;
+        };
+        let Some(&major) = self.slice(a).get(pos) else {
+            return false;
+        };
+        self.slice(b).get(pos) == Some(&major)
+            && match self.node(self.head(major)) {
+                Const(c, _) => self.p.ctor(c).is_some(),
+                Small(0) => true,
+                _ => false,
+            }
     }
     // When probing under a binder, an early argument may contain an
     // arbitrarily expensive computation. A later pair of distinct literals
@@ -200,7 +234,7 @@ impl Check<'_> {
                         .any(|(&x, &y)| self.different_tags(x, y)))
                 || (self.slice(a).iter().zip(self.slice(b)).any(|(&x, &y)| {
                     x != y && (matches!(self.node(x), Lam(..)) || matches!(self.node(y), Lam(..)))
-                }) && self.case_split(a))
+                }) && self.case_split(a, b))
             {
                 return Ok(None);
             }
@@ -809,6 +843,32 @@ mod tests {
         let left = c.apps(cases, &[motive, s, zero, f]);
         let right = c.apps(cases, &[motive, s, zero, g]);
         assert!(!c.eq(left, right).unwrap());
+    }
+
+    #[test]
+    fn nested_fold_compares_steps_without_running_the_fold() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let y = c.local(nat);
+        let motive = c.abstract_lam(x, nat);
+        let zero = c.v(Small(0));
+        let count = c.v(Small(8));
+        let wrapped = c.v(Let(nat, count, count));
+        let identity = c.lams(&[x, y], y);
+        let body = c.v(Let(nat, y, y));
+        let also_identity = c.lams(&[x, y], body);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        let a = c.apps(rec, &[motive, zero, identity, count]);
+        let b = c.apps(rec, &[motive, zero, also_identity, wrapped]);
+        assert_eq!(c.speculate(a, b, false).unwrap(), Some(true));
+        assert_eq!(c.h.memo[a as usize].core, 0);
+        assert_eq!(c.h.memo[b as usize].core, 0);
     }
 
     #[test]
