@@ -87,14 +87,15 @@ private def ownedTheorem (v : VerifiedModule) (n : Name) : Except Json TheoremVa
   return thm
 
 unsafe def inspectTheoremWith (v : VerifiedModule) (req : InspectionRequest)
-    (regions : IO.Ref (Array CompactedRegion)) (inspector : Option TheoremInspector) : IO Json := do
+    (regions : IO.Ref (Array CompactedRegion)) (inspector : Option TheoremInspector)
+    (contextBasis : Option (Environment × ImportState) := none) : IO Json := do
   let some hook := inspector | return result "incomplete" "inspector_unavailable" []
   let thm ← match ownedTheorem v req.theoremName.toName with
     | .ok thm => pure thm
     | .error err => return err
   let reference : Goal ← mapObject regions req.reference
   if let some ctx := req.context then
-    if let some reason ← checkGoalContext ctx reference v.env then
+    if let some reason ← checkGoalContext ctx reference v.env contextBasis then
       return result "incomplete" "context_mismatch" [("reason", toJson reason)]
   match ← hook.inspect v thm reference req.input with
   | .ok value => return result "inspected" "inspected" [("value", value)]
@@ -103,7 +104,8 @@ unsafe def inspectTheoremWith (v : VerifiedModule) (req : InspectionRequest)
 unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
     (regions : IO.Ref (Array CompactedRegion))
     (policy : Option GoalPolicy := none) (operatorFoundation : IO Environment := pure v.foundation)
-    (extendMatchEnv : Array Name → IO Kernel.Environment := fun _ => pure v.env) : IO Json := do
+    (extendMatchEnv : Array Name → IO Kernel.Environment := fun _ => pure v.env)
+    (contextBasis : Option (Environment × ImportState) := none) : IO Json := do
   let n := req.theoremName.toName
   let thm ← match ownedTheorem v n with
     | .ok thm => pure thm
@@ -169,7 +171,7 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   let some path := req.goal | return result "verified" "inspected" fields
   let expected : Goal ← mapObject regions path
   if let some ctx := req.context then
-    if let some reason ← checkGoalContext ctx expected v.env then
+    if let some reason ← checkGoalContext ctx expected v.env contextBasis then
       return result "incomplete" "context_mismatch" (("reason", toJson reason) :: fields)
   let mut matchEnv := v.env
   let mut missingMods : Array Name := #[]

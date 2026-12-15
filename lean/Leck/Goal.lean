@@ -342,7 +342,45 @@ structure GoalContext where
   modules : Array (String × Array FilePath)
   deriving FromJson
 
-private unsafe def importContext (ctx : GoalContext) (extensions : Bool) : IO Environment := do
+/-- In Lean 4.36 a private import visits all imports, in depth-first postorder.
+    Only seed an exact initial segment. Stop at the first completed project
+    module or unfamiliar import. An equal set in another order is insufficient:
+    declarations with the same name may be selected in a different order. -/
+private unsafe def hasImportPrefix (ctx : GoalContext) (root : Name) (base : Environment) :
+    IO Bool := do
+  if base.header.moduleNames.isEmpty then return false
+  let mut files : NameMap FilePath := {}
+  for (name, parts) in ctx.modules do
+    let n := name.toName
+    if parts.size != 1 || (base.getModuleIdx? n).isSome || files.contains n then return false
+    files := files.insert n parts[0]!
+  let mut pending := #[(root, false)]
+  let mut seen : NameSet := {}
+  let mut position := 0
+  while !pending.isEmpty do
+    let (n, closing) := pending.back!
+    pending := pending.pop
+    if let some path := files.find? n then
+      if closing || seen.contains n then return false
+      seen := seen.insert n
+      let some imports ← plainImportNames? path | return false
+      pending := pending.push (n, true)
+      for imp in imports.reverse do pending := pending.push (imp, false)
+    else
+      let some idx := base.getModuleIdx? n | return false
+      if idx.toNat < position then continue
+      if closing then
+        if idx.toNat != position then return false
+        position := position + 1
+        if position == base.header.moduleNames.size then return true
+      else
+        pending := pending.push (n, true)
+        for imp in base.header.moduleData[idx.toNat]!.imports.reverse do
+          pending := pending.push (imp.module, false)
+  return false
+
+private unsafe def importContext (ctx : GoalContext) (extensions : Bool)
+    (prefixState : Option ImportState := none) : IO Environment := do
   let arts := ctx.modules.foldl (fun m (n, parts) => m.insert n.toName (.ofArrays #[parts])) ({} : NameMap ImportArtifacts)
   let rootNames := match ctx.roots with
     | some rs => if rs.isEmpty then #[ctx.root] else rs
@@ -352,7 +390,14 @@ private unsafe def importContext (ctx : GoalContext) (extensions : Bool) : IO En
   let some (_, parts) := ctx.modules.back? | throw <| IO.userError "missing specification artifacts"
   let anySplit := ctx.modules.any fun (_, ps) => ps.size > 1
   let level : OLeanLevel := if anySplit || parts.size > 1 then .exported else .private
-  importModules (rootNames.map fun r => {module := r.toName}) {} (loadExts := extensions) (level := level) (arts := arts)
+  let imports : Array Import := rootNames.map fun r => {module := r.toName}
+  if let some raw := prefixState then
+    if extensions || level != .private || imports.any (·.module.isAnonymous) then
+      throw <| IO.userError "invalid private specification import"
+    return ← withImporting do
+      let (_, extended) ← (importModulesCore imports level arts).run raw
+      finalizeImport extended imports {} 0 (leakEnv := false) (loadExts := false) (level := level)
+  importModules imports {} (loadExts := extensions) (level := level) (arts := arts)
 
 /-- A theorem must see the same meanings the issuer used, including definitions underneath a
     direct reference. Compare the kernel declarations, never their pretty-printed names. -/
@@ -384,14 +429,29 @@ def applyGoalOperator (foundation : Environment) (actual : Kernel.Environment)
     references := refs
     axioms := (goal.axioms ++ axs).toList.eraseDups.toArray.qsort Name.lt }
 
-unsafe def checkGoalContext (ctx : GoalContext) (goal : Goal) (actual : Kernel.Environment) : IO (Option String) := do
-  let spec ← importContext ctx false
+unsafe def checkGoalContext (ctx : GoalContext) (goal : Goal) (actual : Kernel.Environment)
+    (resident : Option (Environment × ImportState) := none) : IO (Option String) := do
+  let mut seed := none
+  let mut borrowed : Std.HashSet FilePath := {}
+  if let some (base, raw) := resident then
+    let first := ((ctx.roots.getD #[])[0]?.getD ctx.root).toName
+    if ← hasImportPrefix ctx first base then
+      for r in base.header.regions do borrowed := borrowed.insert r.filePath
+      unless ctx.modules.any (fun (_, ps) => ps.any borrowed.contains) do
+        seed := some raw
+  if (← IO.getEnv "LECK_TRACE_QUERY") == some "1" then
+    IO.eprintln s!"leck: specification import prefix shared={seed.isSome}"
+  let spec ← importContext ctx false seed
   try
     -- The mismatching name can come from a transitive declaration mapped in spec's regions.
     -- Render the complete diagnostic while that environment is still alive.
     return (firstDifference spec.toKernelEnv actual (goal.references.map (·.1)).toList).map
       fun n => s!"different or hidden specification declaration: {n}"
-  finally freeImportedEnvironment spec
+  finally
+    -- Lean collects .olean and IR parts separately. The borrowed mappings
+    -- are not a single contiguous slice of the finalized environment.
+    if seed.isNone then freeImportedEnvironment spec
+    else freeRequestRegions (spec.header.regions.filter fun r => !borrowed.contains r.filePath)
 
 structure GoalRequest where
   sysroot : FilePath

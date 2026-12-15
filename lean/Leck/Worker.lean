@@ -46,6 +46,8 @@ structure WorkerState where
   basisModules : NameSet := {}
   extraRoots : Array String := #[]
   basis : Environment
+  /-- Same mappings as basis, before any checked project declarations are restored. -/
+  rawBasis : Option ImportState := none
   foundation : IO Environment
   goalEnvironment : IO Environment
   getPinned : IO NameSet
@@ -101,8 +103,24 @@ private unsafe def releaseTarget (state : IO.Ref WorkerState) : IO Unit := do
 private unsafe def releaseBasis (state : IO.Ref WorkerState) : IO Unit := do
   let emptyBasis ← mkEmptyEnvironment
   let oldBasis ← state.modifyGet fun s =>
-    (s.basis, {s with basis := emptyBasis, basisRoots := #[], basisModules := {}, extraRoots := #[], prefixEnvs := #[]})
+    (s.basis, {s with
+      basis := emptyBasis, rawBasis := none, basisRoots := #[]
+      basisModules := {}, extraRoots := #[], prefixEnvs := #[]})
   freeImportedEnvironment oldBasis
+
+/-- Lean's private import in two stages, retaining the import state for a second
+    view of the same files. Only the original basis owns these regions. -/
+private def loadBasis (config : WorkerConfig) (roots : Array String) :
+    IO (Environment × ImportState) := do
+  searchPathRef.set (libDir config.sysroot :: config.basePath.toList)
+  if roots.isEmpty then return (← mkEmptyEnvironment, default)
+  let imports : Array Import := roots.map fun n => {module := n.toName}
+  if imports.any (·.module.isAnonymous) then
+    throw <| IO.userError "import failed, trying to import module with anonymous name"
+  withImporting do
+    let (_, raw) ← (importModulesCore imports).run
+    let env ← finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := false)
+    return (env, raw)
 
 /-- A resident root outside the requested imports can hide a local declaration,
     even if both proofs happen to be identical. -/
@@ -142,9 +160,12 @@ private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref Worker
       releaseBasis state
     else
       state.modify fun s => {s with prefixEnvs := #[]}
-    let basis ← trustedEnvironment config.sysroot config.basePath targetRoots
+    let (basis, raw) ← loadBasis config targetRoots
+    let rawBasis := if config.isLazy && trackExtra then some raw else none
     let basisModules := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
-    state.modify fun s => {s with basis, basisRoots := targetRoots, basisModules, extraRoots, prefixEnvs := #[]}
+    state.modify fun s => {s with
+      basis, rawBasis, basisRoots := targetRoots
+      basisModules, extraRoots, prefixEnvs := #[]}
   let st ← state.get
   let mut common := 0
   while common < min st.prefixEnvs.size req.deps.size do
@@ -343,11 +364,7 @@ private unsafe def workerFoundation (config : WorkerConfig) :
     let goalEnv ← issuerEnvironment config (goalEnvironment config.foundation true) true
     return (empty, #[], {}, getPinned, foundationEnv, goalEnv)
   let imports : Array Import := config.foundation.map fun n => {module := n.toName}
-  -- Both views use Lean's importModules stages on exactly the same pinned module data.
-  let (raw, basis) ← withImporting do
-    let (_, raw) ← (importModulesCore imports).run
-    let basis ← finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := false)
-    pure (raw, basis)
+  let (basis, raw) ← loadBasis config config.foundation
   let pinned := basis.header.moduleNames.foldl (fun s n => s.insert n) ({} : NameSet)
   let issuer ← issuerEnvironment config (withImporting <|
     finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := true))
@@ -412,16 +429,20 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
             writeReply (response "issued" [])
         finally searchPathRef.set originalPath
       else if let .ok request := message.getObjVal? "inspectWith" then
-        let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
+        let st ← state.get
+        let some v := st.last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
-        try writeReply (← inspectTheoremWith v (← IO.ofExcept (fromJson? request)) regions inspector)
+        try writeReply (← inspectTheoremWith v (← IO.ofExcept (fromJson? request)) regions inspector
+          (st.rawBasis.map fun raw => (st.basis, raw)))
         finally for region in (← regions.get).reverse do region.free
       else if let .ok request := message.getObjVal? "query" then
-        let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
+        let st ← state.get
+        let some v := st.last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
         try
           let extendEnv := extendRetainedEnv config state v regions
-          writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal operatorFoundation extendEnv)
+          writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal
+            operatorFoundation extendEnv (st.rawBasis.map fun raw => (st.basis, raw)))
         finally freeRequestRegions (← regions.get)
       else if let .ok request := message.getObjVal? "classifyImports" then
         writeReply (← classifyImports config (← getPinned) (← IO.ofExcept (fromJson? request)))

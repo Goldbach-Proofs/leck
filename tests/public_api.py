@@ -9,6 +9,23 @@ import tempfile
 from integration import CLI, ROOT, WORKER, command
 
 
+def context_imports(tmp):
+    """A wider target basis must not leak into the issued specification."""
+    lab = tmp / "prefix"
+    shutil.copytree(ROOT / "examples/specification", lab, ignore=shutil.ignore_patterns(".lake", "store"))
+    proof = lab / "Lab/Proof.lean"
+    original = proof.read_text()
+    for extra, shared in [("", True), ("import Lean.Data.Json\n", False)]:
+        proof.write_text(extra + original)
+        proc = subprocess.run(
+            [CLI, "match", "+Lab.Proof", "--theorem", "Lab.answer", "--context", "+Lab.Spec",
+             "--expect", "expected.txt", "--artifact-dir", "store", "--json"],
+            cwd=lab, text=True, capture_output=True, env=dict(os.environ, LECK_TRACE_QUERY="1"),
+        )
+        assert proc.returncode == 0 and json.loads(proc.stdout)["matches_goal"], proc
+        assert f"specification import prefix shared={str(shared).lower()}" in proc.stderr, proc.stderr
+
+
 def suite(tmp):
     lab = tmp / "lab"
     store = tmp / "store"
@@ -191,4 +208,5 @@ def suite(tmp):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
+        context_imports(Path(temp))
         suite(Path(temp))

@@ -113,6 +113,14 @@ private def extractImports (data : ModuleData) : Array Name := Id.run do
 private def readHeaderInfo (data : ModuleData) : Bool × Array Name :=
   if data.isModule then (true, #[]) else (false, extractImports data)
 
+/-- Return owned names only. A split file's first part does not describe its private imports. -/
+unsafe def plainImportNames? (file : FilePath) : IO (Option (Array Name)) := do
+  let (data, region) ← readModuleData file
+  try
+    let (isMod, names) := readHeaderInfo data
+    return if isMod then none else some names
+  finally region.free
+
 private unsafe def readModuleImportNames (mod : Name) : IO (Array Name) := do
   let mFile ← findOLean mod
   unless (← mFile.pathExists) do

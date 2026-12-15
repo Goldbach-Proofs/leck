@@ -57,15 +57,15 @@ fn portable_goal_requires_the_issued_specification() -> Result<()> {
     let mut reader = Session::new(leck::SessionConfig::new(project, &store))?;
     let restored = reader.load_goal(&receipt)?;
     assert_eq!(restored.key(), goal.key());
-    assert_eq!(
-        reader
-            .verify_module(&candidate)
-            .expect("initial target")
-            .theorem("Submission.answer")
-            .check(&restored)
-            .matches_goal,
-        Some(true)
-    );
+    {
+        let mut module = reader.verify_module(&candidate).expect("initial target");
+        let mut theorem = module.theorem("Submission.answer");
+        // Releasing one specification must leave the shared basis mapped
+        // for the next query in this very same worker.
+        for _ in 0..3 {
+            assert_eq!(theorem.check(&restored).matches_goal, Some(true));
+        }
+    }
     fs::write(
         project.join("Spec.lean"),
         "def criterion (n : Nat) : Prop := n + 0 = 0\n",
