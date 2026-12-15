@@ -122,17 +122,25 @@ impl Check<'_> {
     // Try a potentially costly congruence step, then change direction if it
     // did not settle quickly. Interrupted comparisons are never memoized.
     fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
-        // Acc.rec (and other large eliminators on Prop) can reduce on a
-        // theorem but stay stuck on another proof of the same proposition.
-        // Lean attempts iota before comparing the two applications. Skipping
-        // a proof argument here could hide that one-sided reduction. The
-        // ordinary eq_args below still handles two stuck eliminators.
+        // On data, comparing the arguments can avoid forcing a large open
+        // computation just to discover both recursors are stuck. On proofs
+        // this can skip a one-sided iota step (e.g. Acc.rec on a theorem
+        // versus an opaque proof). Require a visibly non-Prop family before
+        // taking the shortcut. Polymorphic and empty families stay conservative.
         if congr
             && let Const(n, _) = self.node(self.head(a))
             && let Some(Kind::Rec(i)) = self.p.get(n).map(|d| d.kind)
         {
-            let pos = self.p.recs[i as usize].major();
-            if self.slice(a).get(pos) != self.slice(b).get(pos) {
+            let rec = &self.p.recs[i as usize];
+            let pos = rec.major();
+            if self.slice(a).get(pos) != self.slice(b).get(pos)
+                && !rec
+                    .rules
+                    .first()
+                    .and_then(|rule| self.p.ctor(rule.ctor))
+                    .and_then(|ctor| self.p.get(ctor.induct))
+                    .is_some_and(|family| self.p.returns_type(family.ty))
+            {
                 return Ok(None);
             }
         }
@@ -545,6 +553,48 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compare_data_recursors_before_forcing_their_open_major() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+
+        // Nat.rec (motive := fun _ => Nat) 0 (fun _ _ => 0) (f n).
+        // Even when f is expensive, comparing f 1 and f (succ 0) only
+        // requires comparing the arguments. Observe forcing, not elapsed time.
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let y = c.local(nat);
+        let f_ty = c.abstract_pi(x, nat);
+        let f = c.local(f_ty);
+        let zero = c.v(Small(0));
+        let one = c.v(Small(1));
+        let succ = c.v(Const(c.prim.succ, 0));
+        let succ_zero = c.app(succ, zero);
+        let motive = c.abstract_lam(x, nat);
+        let step = c.lams(&[x, y], zero);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        let apply = c.apps(rec, &[motive, zero, step]);
+        let a = c.app(f, one);
+        let b = c.app(f, succ_zero);
+        let left = c.app(apply, a);
+        let right = c.app(apply, b);
+        assert!(c.eq(left, right).unwrap());
+        assert_eq!(c.h.memo[a as usize].wh, 0);
+        assert_eq!(c.h.memo[b as usize].wh, 0);
+
+        let other = c.app(f, zero);
+        let stuck = c.app(apply, other);
+        assert!(!c.eq(left, stuck).unwrap());
+        // Failed congruence must still allow iota to settle the comparison.
+        let z = c.app(apply, zero);
+        let s = c.app(apply, succ_zero);
+        assert!(c.eq(z, s).unwrap());
+    }
 
     #[test]
     fn syntax_comparison_visits_shared_pairs_once_and_checks_late_differences() {
