@@ -145,11 +145,19 @@ impl Check<'_> {
             }
         }
         if self.budget != u64::MAX {
-            return if congr {
-                self.eq_args(a, b).map(Some)
-            } else {
-                Ok(None)
-            };
+            // Inside an existing congruence attempt, comparing functions
+            // under fresh binders can spend the entire attempt on branches
+            // that the enclosing application discards. Give reduction a
+            // chance to select the branch first. If the head stays stuck,
+            // compare still checks all the arguments.
+            if !congr
+                || self.slice(a).iter().zip(self.slice(b)).any(|(&x, &y)| {
+                    x != y && (matches!(self.node(x), Lam(..)) || matches!(self.node(y), Lam(..)))
+                })
+            {
+                return Ok(None);
+            }
+            return self.eq_args(a, b).map(Some);
         }
         let depth = self.depth;
         self.budget = self.steps + 3072;
@@ -553,6 +561,37 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_congruence_does_not_evaluate_a_discarded_branch() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let motive = c.abstract_lam(x, nat);
+        let zero = c.v(Const(c.prim.zero, 0));
+        let one = c.v(Small(1));
+        let levels = c.h.levels.lists.intern(&[1]);
+        let cases = c.v(Const(p.names.lookup("Nat.casesOn").unwrap(), levels));
+        // Comparing the successor branches as arbitrary functions would
+        // force the let. Neither branch is reachable at zero.
+        let unused = c.v(Let(nat, one, one));
+        let f = c.abstract_lam(x, unused);
+        let g = c.abstract_lam(x, zero);
+        let a = c.apps(cases, &[motive, zero, zero, f]);
+        let b = c.apps(cases, &[motive, zero, zero, g]);
+        assert_eq!(c.speculate(a, b, false).unwrap(), Some(true));
+        assert_eq!(c.h.memo[unused as usize].core, 0);
+        // With a successor the same branch is now relevant.
+        let succ = c.v(Const(c.prim.succ, 0));
+        let s = c.app(succ, zero);
+        let left = c.apps(cases, &[motive, s, zero, f]);
+        let right = c.apps(cases, &[motive, s, zero, g]);
+        assert!(!c.eq(left, right).unwrap());
+    }
 
     #[test]
     fn compare_data_recursors_before_forcing_their_open_major() {
