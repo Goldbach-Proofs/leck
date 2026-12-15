@@ -104,9 +104,11 @@ substitution the expression uses. When comparing generated types for exact
 structure, it can also reuse pairs already proved equal within that comparison.
 Both optimizations are local to the worker and require no on-disk cache.
 
-Shortcuts for operations such as `List.length` and `List.get` require the
-standard library definitions they were checked against. A matching name alone
-cannot enable a shortcut. [Measurements on a list-heavy proof](benchmarks.md#a-128-module-submission)
+For a concrete positive integer, the evaluator computes `Nat.log2` from its
+bit length. It returns zero for both 0 and 1. This shortcut and the ones for
+`List.length` and `List.get` require the exact standard library definitions
+and their computational dependencies. If a definition differs, the checker
+uses ordinary reduction. [Measurements on a list-heavy proof](benchmarks.md#a-128-module-submission)
 
 An export can contain axioms. Acceptance establishes type correctness relative
 to the declarations in the export. It does not authenticate the exporter or

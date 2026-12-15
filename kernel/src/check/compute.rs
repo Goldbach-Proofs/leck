@@ -117,6 +117,7 @@ enum Need {
     Memo,
     Observe(Name, T, T),
     Succ,
+    Log2,
     Left(Op),
     Right(Op, T),
     Project(u32),
@@ -1468,6 +1469,11 @@ impl<'a> Machine<'a> {
                         self.need(Need::GetFin);
                         next = Atom(i);
                         continue;
+                    } else if !SYMBOLIC && n == self.prim.log2 && arity == 1 {
+                        let arg = self.args.pop()?;
+                        self.need(Need::Log2);
+                        next = Atom(arg);
+                        continue;
                     } else if n == self.prim.zero {
                         NUM
                     } else if n == self.prim.succ && arity == 1 {
@@ -1884,6 +1890,7 @@ impl<'a> Machine<'a> {
                         }
                     }
                     Need::Succ => value = self.op(Op::Add, value, NUM | 1)?,
+                    Need::Log2 => value = self.num(self.log2(value)?),
                     Need::Rec(r) => {
                         next = self.iota(r, value)?;
                         continue 'run;
@@ -2002,12 +2009,15 @@ mod tests {
 {"in":4,"str":{"pre":2,"str":"get"}}
 {"in":5,"str":{"pre":0,"str":"ite"}}
 {"in":6,"str":{"pre":0,"str":"dite"}}
+{"in":7,"str":{"pre":0,"str":"Nat"}}
+{"in":8,"str":{"pre":7,"str":"log2"}}
 {"ie":0,"sort":0}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":0}}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":0}}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":5,"type":0}}
 {"axiom":{"isUnsafe":false,"levelParams":[],"name":6,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":8,"type":0}}
 "#;
         let p = Program::decode(&src[..], src.len() as u64).unwrap();
         p.check(1).unwrap();
@@ -2017,6 +2027,7 @@ mod tests {
         assert_eq!(prim.length, NONE);
         assert_eq!(prim.ite, NONE);
         assert_eq!(prim.dite, NONE);
+        assert_eq!(prim.log2, NONE);
     }
 
     // Mock only the dispatch table. These tests isolate machine operations
@@ -2660,6 +2671,55 @@ mod tests {
                     m.run(SYM | op, &mut Args::new(), false)
                         == Some(Scalar::Number(6 + u64::from(op)))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn log2_requires_a_numeral_and_respects_word_boundaries() {
+        let p = two_symbols();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.log2 = 1;
+        for (n, want) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), (u64::MAX, 63)] {
+            let mut m = Machine::new(&c);
+            let arg = m.num(n);
+            m.args.push(arg);
+            assert!(m.run(SYM | 1, &mut Args::new(), false) == Some(Scalar::Number(want)));
+        }
+        let mut m = Machine::new(&c);
+        m.args.push(SYM | 2);
+        assert!(m.run(SYM | 1, &mut Args::new(), false).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a trusted, complete export of the pinned Lean Init"]
+    fn log2_matches_ordinary_reduction() {
+        let path = std::env::var("LECK_REFERENCE_EXPORT").unwrap();
+        let p = Program::read(std::path::Path::new(&path)).unwrap();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let log2 = p.names.lookup("Nat.log2").unwrap();
+        assert_eq!(c.prim.log2, log2);
+        for bits in [0usize, 1, 2, 29, 30, 31, 63, 64, 65, 257, 4096] {
+            let x = BigUint::ONE << bits;
+            for n in [&x - 1u32, x.clone(), &x + 1u32] {
+                let mut eval = |enabled| {
+                    c.prim.log2 = if enabled { log2 } else { NONE };
+                    let mut m = Machine::new(&c);
+                    let arg = m.bigint(n.clone()).unwrap();
+                    m.args.push(arg);
+                    let result = m.run(SYM | log2, &mut Args::new(), false).unwrap();
+                    (result, m.fuel)
+                };
+                let (fast, steps) = eval(true);
+                let (ordinary, baseline) = eval(false);
+                assert!(fast == ordinary);
+                if bits >= 64 {
+                    assert!(steps < baseline);
+                }
             }
         }
     }

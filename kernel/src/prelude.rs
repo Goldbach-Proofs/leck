@@ -377,7 +377,7 @@ fn fingerprint(p: &Program, known: &mut Map<Name, (Hash, Set<Name>)>, root: Name
     Ok(format!("{:x}", h.finalize()))
 }
 
-pub(crate) fn library_operations(p: &Program) -> [Name; 6] {
+pub(crate) fn library_operations(p: &Program) -> [Name; 7] {
     let mut known = Map::default();
     [
         (
@@ -403,6 +403,10 @@ pub(crate) fn library_operations(p: &Program) -> [Name; 6] {
         (
             "List.get",
             "9d4259d804721c457a969f4c57b988c88e8a46e34bf85f9d4ffec6dc7b49539d",
+        ),
+        (
+            "Nat.log2",
+            "1beed20caf43d8b40880e06be6ecd3a59f2483a03e6dc7c13e48080349f0ddbd",
         ),
     ]
     .map(|(s, h)| {
@@ -463,7 +467,8 @@ fn audit_pins() {
         versions &= compatible(key, expected, &digest);
     }
     assert_ne!(versions, 0);
-    let [ite, dite, length, lookup, last, get] = library_operations(&p);
+    let [ite, dite, length, lookup, last, get, log2] = library_operations(&p);
+    assert_eq!(Some(log2), p.names.lookup("Nat.log2"));
     assert_eq!(Some(lookup), p.names.lookup("List.get?Internal"));
     assert_eq!(Some(last), p.names.lookup("List.getLast?"));
     assert_eq!(Some(ite), p.names.lookup("ite"));

@@ -26,6 +26,26 @@ fn mask(n: u32) -> BigUint {
 }
 
 impl Machine<'_> {
+    // The pinned Nat.log2 counts divisions by two until n < 2.
+    // A right shift discards that many low bits, including at zero.
+    pub(super) fn log2(&self, t: T) -> Option<u64> {
+        if let Some(n) = self.small(t) {
+            return Some(u64::from(n.checked_ilog2().unwrap_or(0)));
+        }
+        if let Some((x, shift)) = self.wide_ref(t) {
+            return Some((x.bit_len() as u64).saturating_sub(u64::from(shift) + 1));
+        }
+        if t & KIND != 0 {
+            return None;
+        }
+        match self.cells[t as usize] {
+            Cell::Power(n) => Some(u64::from(n)),
+            Cell::Ones(n) => Some(u64::from(n.saturating_sub(1))),
+            // A bounded complement can have any number of leading zeros.
+            _ => Some(self.materialize_bits(t)?.bit_len().saturating_sub(1) as u64),
+        }
+    }
+
     pub(super) fn materialize_bits(&self, t: T) -> Option<BigUint> {
         if t & KIND != 0 {
             return None;
@@ -167,16 +187,20 @@ mod tests {
         // 1 << 4096 -> Cell::Power(4096)
         let pow = m.bit_op(Op::Shl, NUM | 1, NUM | 4096).unwrap();
         assert!(matches!(m.cells[pow as usize], Cell::Power(4096)));
+        assert_eq!(m.log2(pow), Some(4096));
         assert_eq!(m.materialize_bits(pow).unwrap(), BigUint::ONE << 4096usize);
 
         // (1 << 4096) - 1 -> Cell::Ones(4096)
         let ones = m.bit_op(Op::Sub, pow, NUM | 1).unwrap();
         assert!(matches!(m.cells[ones as usize], Cell::Ones(4096)));
+        assert_eq!(m.log2(ones), Some(4095));
         assert_eq!(m.materialize_bits(ones).unwrap(), mask(4096));
 
         // Mask XOR wide -> Cell::Inverted(y, 4096)
         let y_val = (BigUint::ONE << 3000usize) + (BigUint::ONE << 127usize) + 0xdead_beefu64;
         let y_cell = m.bigint(y_val.clone()).unwrap();
+        let part = m.alloc(Cell::Shifted(y_cell, 31));
+        assert_eq!(m.log2(part), Some(y_val.bit_len() as u64 - 32));
         let inv = m.bit_op(Op::Xor, ones, y_cell).unwrap();
         assert!(matches!(m.cells[inv as usize], Cell::Inverted(_, 4096)));
         assert_eq!(m.materialize_bits(inv).unwrap(), mask(4096) ^ &y_val);
@@ -195,6 +219,7 @@ mod tests {
         assert!(matches!(m.cells[shifted as usize], Cell::Shifted(_, 131)));
         let want_shifted = (mask(4096) ^ &y_val) >> (s as usize);
         assert_eq!(m.materialize_bits(shifted).unwrap(), want_shifted);
+        assert_eq!(m.log2(shifted), Some(want_shifted.bit_len() as u64 - 1));
 
         // AND with x fitting within (n - s) bits uses fast path; wider x returns None and falls back.
         let x_fit = mask(4096 - s);
@@ -218,6 +243,7 @@ mod tests {
         // Inverted value equal to zero (mask ^ mask == 0) materializes to zero.
         let full_cell = m.bigint(mask(4096)).unwrap();
         let zero_inv = m.bit_op(Op::Xor, ones, full_cell).unwrap();
+        assert_eq!(m.log2(zero_inv), Some(0));
         assert_eq!(m.materialize_bits(zero_inv).unwrap(), BigUint::ZERO);
 
         // Trigger GC with a live shifted inverted cell and verify exact value survives movement.
