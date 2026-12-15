@@ -300,14 +300,24 @@ fn shift(x: &[Word], s: u32) -> Vec<Word> {
     }
     out
 }
-fn times_word(x: &[Word], y: Word) -> Vec<Word> {
+// Multiply a right-shifted natural by one limb. Carry starts at the
+// first retained bit, so no discarded bit can affect the product.
+fn times_word(x: &[Word], shift: u32, y: Word) -> Vec<Word> {
+    let x = x.get((shift / W) as usize..).unwrap_or_default();
     let mut out = Vec::with_capacity(x.len() + 1);
     let mut carry = 0;
-    out.extend(x.iter().map(|&a| {
+    let mut digit = |a: Word| {
         let z = DoubleWord::from(a) * DoubleWord::from(y) + carry;
         carry = z >> W;
         z as Word
-    }));
+    };
+    let k = shift % W;
+    if k == 0 {
+        out.extend(x.iter().copied().map(digit));
+    } else if let Some(&last) = x.last() {
+        out.extend(x.windows(2).map(|w| digit((w[0] >> k) | (w[1] << (W - k)))));
+        out.push(digit(last >> k));
+    }
     if carry != 0 {
         out.push(carry as Word)
     }
@@ -340,28 +350,28 @@ impl Machine<'_> {
         if !matches!(op, Add | Sub | Mul | And | Or | Xor | Shl) {
             return None;
         }
-        if let Some((x, 0)) = self.wide_ref(a)
+        if let Some((x, s)) = self.wide_ref(a)
             && let Some(y) = self.small(b)
         {
-            if x.bit_len() < 2048 {
+            if x.bit_len().saturating_sub(s as usize) < 2048 {
                 return None;
             }
-            if matches!(op, Shl) {
+            if matches!(op, Shl) && s == 0 {
                 let k = arithmetic::shift_count(x.bit_len(), y)?;
                 return self.digits(shift(x.as_words(), k));
             }
             if matches!(op, Mul) && y > 1 {
-                return self.digits(times_word(x.as_words(), Word::try_from(y).ok()?));
+                return self.digits(times_word(x.as_words(), s, Word::try_from(y).ok()?));
             }
             return None;
         }
         if matches!(op, Mul)
-            && let Some((y, 0)) = self.wide_ref(b)
+            && let Some((y, s)) = self.wide_ref(b)
             && let Some(x) = self.small(a)
-            && y.bit_len() >= 2048
+            && y.bit_len().saturating_sub(s as usize) >= 2048
             && x > 1
         {
-            return self.digits(times_word(y.as_words(), Word::try_from(x).ok()?));
+            return self.digits(times_word(y.as_words(), s, Word::try_from(x).ok()?));
         }
         let (x, s) = self.wide_ref(a)?;
         let (y, t) = self.wide_ref(b)?;
@@ -462,6 +472,16 @@ mod test {
             check(Op::And, v, u, &l & &r);
             check(Op::And, u, ones, &l & &mask);
             check(Op::And, ones, u, &l & &mask);
+            let factor = Word::MAX;
+            let w = m.bigint(factor.into()).unwrap();
+            for (a, b) in [(w, u), (u, w)] {
+                let z = m.op(Op::Mul, a, b).unwrap();
+                assert_eq!(m.large(z).unwrap(), &l * factor);
+                if l.bit_len() >= 2048 {
+                    // The product does not go through a dense shifted BigUint.
+                    assert!(matches!(m.wide_ref(z), Some((View::Digits(_), 0))));
+                }
+            }
         }
     }
 
@@ -519,7 +539,12 @@ mod test {
                     );
                 }
                 for w in [0, 1, 2, sample(), Word::MAX] {
-                    assert_eq!(BigUint::from_words(&times_word(&x, w)), &a * w)
+                    for s in [0, 1, W - 1, W, W + 1, 191, 2049] {
+                        assert_eq!(
+                            BigUint::from_words(&times_word(&x, s, w)),
+                            (&a >> s as usize) * w
+                        )
+                    }
                 }
             }
         }
