@@ -149,10 +149,12 @@ impl Check<'_> {
         Ok(self.v(Big(idx)))
     }
     fn number(&mut self, x: V) -> R<Option<V>> {
-        let n = if self.budget == u64::MAX
-            && self.top(x) == 0
+        // Even during a congruence attempt, reduce a closed definition
+        // on the scalar machine. It collects temporary naturals and
+        // memoizes only the result in the checker's WHNF table.
+        let n = if let Const(k, _) = self.node(x)
             && self.h.memo[x as usize].wh == 0
-            && let Const(k, _) = self.node(x)
+            && self.top(x) == 0
             && matches!(self.p.get(k).map(|d| d.kind), Some(Kind::Def { .. }))
             && let Some(t) = self.compute(x)?
         {
@@ -294,6 +296,44 @@ impl Check<'_> {
         };
         matches!(self.node(f),Const(k,0) if (n==1&&k==self.prim.succ)||(n==2&&self.prim.ops.contains_key(&k)))
     }
+    // Computing (x >> s) & mask must not keep every shifted copy of
+    // x in the WHNF table until the end of the declaration. Match only
+    // a saturated primitive, and force all three operands as usual.
+    fn masked_shift(&mut self, a: V, b: V) -> R<Option<V>> {
+        let App(f, _, 2) = self.node(a) else {
+            return Ok(None);
+        };
+        let Const(k, 0) = self.node(f) else {
+            return Ok(None);
+        };
+        if !matches!(self.prim.ops.get(&k), Some(Shr)) {
+            return Ok(None);
+        }
+        let Some(x) = self.number(self.slice(a)[0])? else {
+            return Ok(None);
+        };
+        let Big(i) = self.node(x) else {
+            return Ok(None);
+        };
+        let Some(shift) = self.number(self.slice(a)[1])? else {
+            return Ok(None);
+        };
+        let Small(s) = self.node(shift) else {
+            return Ok(None);
+        };
+        let Ok(s) = u32::try_from(s) else {
+            return Ok(None);
+        };
+        let Some(mask) = self.number(b)? else {
+            return Ok(None);
+        };
+        let Big(j) = self.node(mask) else {
+            return Ok(None);
+        };
+        let ws = compute::band::<false>(self.big(j).as_words(), self.big(i).as_words(), s);
+        self.intern_big(BigUint::from_words(&ws)).map(Some)
+    }
+
     pub(super) fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
         let App(f, _, len) = self.node(v) else {
             return Ok(None);
@@ -317,6 +357,11 @@ impl Check<'_> {
                 let Some(&op) = self.prim.ops.get(&n) else {
                     return Ok(None);
                 };
+                if matches!(op, And)
+                    && let Some(result) = self.masked_shift(a, b)?
+                {
+                    return Ok(Some(result));
+                }
                 let Some(x) = self.number(a)? else {
                     return Ok(None);
                 };
@@ -510,6 +555,71 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn speculative_number_keeps_only_the_result_of_a_closed_definition() {
+        let mut p = bool_and_nat_program();
+        let left = p.names.lookup("Nat.add").unwrap();
+        let right = p.names.lookup("Nat.pow").unwrap();
+        let name = p.names.lookup("opaqueNat").unwrap();
+        // Mock the two shift primitives. Compute (1 << 8192) >> 8188.
+        let base = p.exprs.len() as u32;
+        p.exprs.extend([
+            Expr::new(CONST, left, 0),
+            Expr::new(NAT, 0, 1),
+            Expr::new(NAT, 0, 8192),
+            Expr::new(APP, base, base + 1),
+            Expr::new(APP, base + 3, base + 2),
+            Expr::new(CONST, right, 0),
+            Expr::new(NAT, 0, 8188),
+            Expr::new(APP, base + 5, base + 4),
+            Expr::new(APP, base + 7, base + 6),
+        ]);
+        p.uses.resize(p.exprs.len(), 0);
+        p.decls[p.by_name[name as usize] as usize].kind = Kind::Def {
+            rhs: base + 8,
+            height: 1,
+        };
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        c.prim.ops.insert(left, Shl);
+        c.prim.ops.insert(right, Shr);
+        c.budget = 3072;
+        let term = c.v(Const(name, 0));
+        let expected = c.v(Small(16));
+        assert_eq!(c.number(term).unwrap(), Some(expected));
+        assert_eq!(c.h.memo[term as usize].wh, expected);
+        assert!(c.h.big.is_empty());
+        c.budget = u64::MAX;
+        assert_eq!(c.whnf(term).unwrap(), expected);
+    }
+
+    #[test]
+    fn ordinary_masked_shift_does_not_materialize_the_shifted_input() {
+        let p = bool_and_nat_program();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let shr = p.names.lookup("Nat.add").unwrap();
+        let and = p.names.lookup("Nat.pow").unwrap();
+        c.prim.ops.insert(shr, Shr);
+        c.prim.ops.insert(and, And);
+        let shr = c.v(Const(shr, 0));
+        let and = c.v(Const(and, 0));
+        let x = (BigUint::ONE << 8193usize) - 1357u32;
+        let mask = (BigUint::ONE << 431usize) + 91u32;
+        let a = c.intern_big(x.clone()).unwrap();
+        let m = c.intern_big(mask.clone()).unwrap();
+        for k in [0, 1, 63, 64, 65, 7911, 8193, 9001] {
+            let s = c.v(Small(k));
+            let shifted = c.apps(shr, &[a, s]);
+            let term = c.apps(and, &[shifted, m]);
+            let got = c.reduce_nat(term).unwrap().unwrap();
+            assert_eq!(c.as_big(got), (&x >> k as usize) & &mask);
+            assert_eq!(c.h.memo[shifted as usize].wh, 0);
         }
     }
 

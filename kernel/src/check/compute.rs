@@ -13,6 +13,7 @@ use std::borrow::Cow;
 mod bits;
 mod digits;
 mod gc;
+pub(super) use digits::band;
 use digits::{View, Wide};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 type Call = (Name, T, T);
@@ -147,6 +148,9 @@ pub(super) struct Machine<'a> {
     prim: &'a primitive::Primitives,
     limit: u32,
     cells: Vec<Cell>,
+    // Only projections can shed a retained record before collection.
+    // IDs are weak and rebuilt from the live cells in each generation.
+    projections: Vec<T>,
     packed: Vec<T>,
     intern: Map<u64, T>,
     wide: Vec<Option<Wide>>,
@@ -187,6 +191,7 @@ pub(super) struct Machine<'a> {
     // and hits are local to the current immutable declaration prefix.
     selectors: Map<(Name, u32), Option<u32>>,
     selecting: bool,
+    speculative: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -205,6 +210,7 @@ impl<'a> Machine<'a> {
             prim,
             limit,
             cells: vec![Cell::Empty],
+            projections: Vec::new(),
             packed: Vec::new(),
             intern: Map::default(),
             wide: Vec::new(),
@@ -237,6 +243,7 @@ impl<'a> Machine<'a> {
             found: None,
             selectors: Map::default(),
             selecting: false,
+            speculative: false,
         }
     }
 
@@ -244,6 +251,9 @@ impl<'a> Machine<'a> {
     fn alloc(&mut self, cell: Cell) -> T {
         assert!(self.cells.len() <= ID as usize, "cell ID overlaps tag");
         let id = self.cells.len() as T;
+        if matches!(cell, Cell::Proj(..)) {
+            self.projections.push(id);
+        }
         self.cells.push(cell);
         id
     }
@@ -473,6 +483,24 @@ impl<'a> Machine<'a> {
                 Mul if x == 1 => return Some(b),
                 Add if x == 0 => return Some(b),
                 _ => {}
+            }
+        }
+        if matches!(op, Div | Mod)
+            && let Some((x, 0)) = self.wide_ref(a)
+            && x.as_words().len() >= 32
+        {
+            if matches!(op, Div) {
+                if let Some(y) = self.small(b)
+                    && let Some(q) = arithmetic::shifted_quotient(x.as_words(), y)
+                {
+                    return self.digits(q);
+                }
+            } else if let Some(m) = self.small(b).map(u128::from).or_else(|| {
+                let (n, shift) = self.wide_ref(b)?;
+                (shift == 0 && n.bit_len() <= 128).then(|| n.number().to_u128())?
+            }) && let Some(r) = arithmetic::folded_rem(x.as_words(), m)
+            {
+                return self.bigint(r.into());
             }
         }
         let left = self.operand(a)?;
@@ -1122,9 +1150,9 @@ impl<'a> Machine<'a> {
                 return None;
             }
             self.last = next;
-            // A probe is an optional attempt to disprove equality early.
-            // A demanded evaluation has no independent work cutoff.
-            if probe && self.fuel > 120_000_000 {
+            // Only optional probes and speculative comparisons may
+            // fall back early. A demanded evaluation has no cutoff.
+            if (probe || self.speculative) && self.fuel > 120_000_000 {
                 return None;
             }
             if self.cells.len() + self.packed.len().div_ceil(4) > self.threshold
@@ -1721,6 +1749,7 @@ impl Check<'_> {
             return Ok(Some(m));
         }
         let mut vm = Machine::new(self);
+        vm.speculative = self.budget != u64::MAX;
         let value = vm
             .input(self, v, &mut Map::default(), &mut Map::default(), 0)
             .and_then(|root| vm.run(root, &mut Args::new(), false));
@@ -1962,6 +1991,9 @@ mod tests {
         let mut m = Machine::new(&c);
         m.fuel = 16_000_000_000;
         assert!(m.run(NUM | 42, &mut Args::new(), true).is_none());
+        m.speculative = true;
+        assert!(m.run(NUM | 42, &mut Args::new(), false).is_none());
+        m.speculative = false;
         assert!(matches!(
             m.run(NUM | 42, &mut Args::new(), false),
             Some(Scalar::Number(42))
@@ -2190,6 +2222,14 @@ mod tests {
             m.threshold = if shrink { 1 << 21 } else { 1 << 20 };
             m.collect(&mut root).unwrap();
             assert_eq!(m.packed.len(), if shrink { 0 } else { 4 });
+            if !shrink {
+                let Atom(id) = root else { unreachable!() };
+                assert_eq!(m.projections, [id]);
+                m.threshold = 1 << 21;
+                m.collect(&mut root).unwrap();
+                assert!(m.packed.is_empty());
+            }
+            assert!(m.projections.is_empty());
             let Atom(t) = root else { unreachable!() };
             assert!(m.run(t, &mut Args::new(), false) == Some(Scalar::Number(77)));
         }

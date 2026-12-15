@@ -3,6 +3,11 @@ use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use leck::{Inputs, PreparedModules, Report, State, TargetReplay, TheoremReport, VerifyRequest};
 use std::{path::PathBuf, process::ExitCode};
 
+// The independent kernel also runs in-process for verify and match.
+// Use the same allocator as the standalone checker for its large temporaries.
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum ProgressArg {
     #[default]

@@ -297,6 +297,7 @@ dependencies = [
  "clap",
  "leck-kernel",
  "libc",
+ "mimalloc",
  "serde",
  "serde_json",
  "sha2",

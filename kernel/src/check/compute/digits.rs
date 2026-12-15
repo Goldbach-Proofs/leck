@@ -138,7 +138,7 @@ impl<'a> View<'a> {
 
 // Given a, b, compute a & ((b >> s) ^ f) with an infinite sign extension
 // of f. For a bounded complement, the caller has checked a's bit length.
-pub(super) fn band<const INVERT: bool>(a: &[Word], b: &[Word], s: u32) -> Vec<Word> {
+pub(in crate::check) fn band<const INVERT: bool>(a: &[Word], b: &[Word], s: u32) -> Vec<Word> {
     let b = b.get((s / W) as usize..).unwrap_or_default();
     let n = a.len().min(b.len());
     let mut result = Vec::with_capacity(if INVERT { a.len() } else { n });
@@ -191,6 +191,38 @@ pub(super) fn window(x: &[Word], start: u32, width: usize) -> Vec<Word> {
     out
 }
 
+// Exact OR of two right-shifted arrays. The whole-word portions have already been sliced.
+fn shifted_or(a: &[Word], s: u32, b: &[Word], t: u32) -> Vec<Word> {
+    let (a, s, b, t) = if a.len() >= b.len() {
+        (a, s, b, t)
+    } else {
+        (b, t, a, s)
+    };
+    #[inline(always)]
+    fn pair(lo: Word, hi: Word, k: u32) -> Word {
+        if k == 0 {
+            lo
+        } else {
+            (lo >> k) | (hi << (W - k))
+        }
+    }
+    let mut dst = Vec::with_capacity(a.len());
+    let n = b.len();
+    if n != 0 {
+        dst.extend(
+            a.windows(2)
+                .zip(b.windows(2))
+                .map(|(x, y)| pair(x[0], x[1], s) | pair(y[0], y[1], t)),
+        );
+        dst.push(pair(a[n - 1], a.get(n).copied().unwrap_or_default(), s) | (b[n - 1] >> t));
+    }
+    if a.len() > n {
+        dst.extend(a[n..].windows(2).map(|x| pair(x[0], x[1], s)));
+        dst.push(a[a.len() - 1] >> s);
+    }
+    dst
+}
+
 fn combine(op: Op, x: &[Word], y: &[Word]) -> Option<Vec<Word>> {
     use Op::*;
     if matches!(op, Sub) && x.len() < y.len() {
@@ -202,37 +234,42 @@ fn combine(op: Op, x: &[Word], y: &[Word]) -> Option<Vec<Word>> {
     let pairs = low.iter().zip(b);
     match op {
         Add => {
-            let mut carry = 0;
+            let mut carry = false;
             out.extend(pairs.map(|(&x, &y)| {
-                let z = DoubleWord::from(x) + DoubleWord::from(y) + carry;
-                carry = z >> W;
-                z as Word
+                let (digit, next) = x.carrying_add(y, carry);
+                carry = next;
+                digit
             }));
-            for &x in high {
-                let z = DoubleWord::from(x) + carry;
-                carry = z >> W;
-                out.push(z as Word)
+            let mut rest = high.iter();
+            while carry {
+                let Some(&x) = rest.next() else {
+                    out.push(1);
+                    break;
+                };
+                let (digit, next) = x.overflowing_add(1);
+                out.push(digit);
+                carry = next;
             }
-            if carry != 0 {
-                out.push(carry as Word)
-            }
+            out.extend_from_slice(rest.as_slice());
         }
         Sub => {
             // a = x because the opposite length case was handled above.
-            let mut borrow = 0;
+            let mut borrow = false;
             out.extend(pairs.map(|(&x, &y)| {
-                let z = DoubleWord::from(x).wrapping_sub(DoubleWord::from(y) + borrow);
-                borrow = (z >> W) & 1;
-                z as Word
+                let (digit, next) = x.borrowing_sub(y, borrow);
+                borrow = next;
+                digit
             }));
-            for &x in high {
-                let z = DoubleWord::from(x).wrapping_sub(borrow);
-                borrow = (z >> W) & 1;
-                out.push(z as Word)
+            let mut rest = high.iter();
+            while borrow {
+                let Some(&x) = rest.next() else {
+                    return Some(Vec::new());
+                };
+                let (digit, next) = x.overflowing_sub(1);
+                out.push(digit);
+                borrow = next;
             }
-            if borrow != 0 {
-                out.clear()
-            }
+            out.extend_from_slice(rest.as_slice());
         }
         Or | Xor => {
             if matches!(op, Or) {
@@ -339,6 +376,7 @@ impl Machine<'_> {
             (And, 0, _) => band::<false>(x, y, t % W),
             (And, _, 0) => band::<false>(y, x, s % W),
             (Add | Sub | Or | Xor, 0, 0) => combine(op, x, y)?,
+            (Or, si, ti) => shifted_or(x, si, y, ti),
             _ => return None,
         };
         self.digits(words)
@@ -348,6 +386,24 @@ impl Machine<'_> {
 #[cfg(test)]
 mod test {
     use super::*;
+    #[test]
+    fn fused_shift_or_vs_big_nat() {
+        let seed = [0 as Word, 1, Word::MAX, 0x9192382, 0, 1, 0x7ffe, Word::MAX];
+        for a in 0..=seed.len() {
+            for b in 0..=seed.len() {
+                let x = &seed[..a];
+                let y = &seed[seed.len() - b..];
+                for i in 0..W {
+                    for j in [0, 1, 2, 17, W - 2, W - 1, i] {
+                        let want = (BigUint::from_words(x) >> (i as usize))
+                            | (BigUint::from_words(y) >> (j as usize));
+                        let got = BigUint::from_words(&shifted_or(x, i, y, j));
+                        assert_eq!(want, got);
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn sparse_words_survive_eviction_and_repeated_expansion() {
         for len in [4096, 4097, 16385] {

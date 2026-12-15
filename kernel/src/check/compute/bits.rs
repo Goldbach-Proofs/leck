@@ -4,6 +4,23 @@
 use super::digits::band;
 use super::*;
 
+// For n=qk+r and k>=2, both 2^n and 2^n-1 have quotient
+// 2^r (the sum of the first q powers of 2^k) on division by 2^k-1.
+fn repeated_bit(n: u32, k: u32) -> Vec<dashu_int::Word> {
+    use dashu_int::Word;
+    debug_assert!(k >= 2);
+    let w = Word::BITS;
+    if n < k {
+        return Vec::new();
+    }
+    let top = n - k;
+    let mut ws = vec![0 as Word; (top / w) as usize + 1];
+    for j in ((n % k)..=top).step_by(k as usize) {
+        ws[(j / w) as usize] |= (1 as Word) << (j % w);
+    }
+    ws
+}
+
 fn mask(n: u32) -> BigUint {
     (BigUint::ONE << (n as usize)) - 1u32
 }
@@ -27,6 +44,15 @@ impl Machine<'_> {
     }
 
     pub(super) fn bit_op(&mut self, op: Op, a: T, b: T) -> Option<T> {
+        if matches!(op, Op::Div)
+            && a & KIND == 0
+            && b & KIND == 0
+            && let Cell::Ones(k) = self.cells[b as usize]
+            && k >= 4096
+            && let Cell::Power(n) | Cell::Ones(n) = self.cells[a as usize]
+        {
+            return self.digits(repeated_bit(n, k));
+        }
         if matches!(op, Op::Shl) && a == NUM | 1 {
             let n = self.small(b)?;
             if n >= 4096 {
@@ -91,6 +117,29 @@ impl Machine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_bit_quotient() {
+        for k in [
+            2u32, 3, 14, 58, 63, 64, 65, 77, 99, 127, 257, 4096, 4097, 65536,
+        ] {
+            for n in [
+                0,
+                1,
+                k - 1,
+                k,
+                k + 1,
+                k * 2 - 1,
+                k * 2,
+                k * 2 + 3,
+                k * 3 - 1,
+                k * 4 + 1,
+            ] {
+                let got = BigUint::from_words(&repeated_bit(n, k));
+                assert_eq!(got, mask(n) / mask(k));
+                assert_eq!(got, (BigUint::ONE << (n as usize)) / mask(k));
+            }
+        }
+    }
     #[test]
     fn shifted_complement() {
         for i in [1, 31, 32, 63, 64, 65, 128, 147, 202] {

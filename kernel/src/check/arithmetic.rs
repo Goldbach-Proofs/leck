@@ -28,6 +28,54 @@ pub(super) fn power_count(bits: usize, count: u32) -> Option<u32> {
     (bits <= 1 || count == 0 || size_bytes(bits) <= MAX_BYTES / u64::from(count)).then_some(count)
 }
 
+// If m divides B - 1 (B is the limb radix), a zero input word
+// leaves the remainder r unchanged and emits r * ((B - 1) / m).
+// Batch the zero suffix of long division of a shifted scalar.
+pub(super) fn shifted_quotient(ws: &[dashu_int::Word], m: u64) -> Option<Vec<dashu_int::Word>> {
+    use dashu_int::{DoubleWord, Word};
+    let m = Word::try_from(m).ok()?;
+    if ws.len() < 32 || m <= 1 || !Word::MAX.is_multiple_of(m) {
+        return None;
+    }
+    let (zeros, top) = ws.split_at(ws.len() - 2);
+    if zeros.iter().any(|&w| w != 0) {
+        return None;
+    }
+    let n = (DoubleWord::from(top[1]) << Word::BITS) | DoubleWord::from(top[0]);
+    let q = n / DoubleWord::from(m);
+    let r = (n % DoubleWord::from(m)) as Word;
+    let mut out = Vec::with_capacity(ws.len());
+    out.resize(zeros.len(), r * (Word::MAX / m));
+    out.push(q as Word);
+    out.push((q >> Word::BITS) as Word);
+    Some(out)
+}
+
+// Write B = 2^Word::BITS and d = B - 1. Modulo d we may sum
+// all the limbs. Modulo d² the binomial expansion gives
+// B^i = 1 + i*d. Reduce the two sums before recombining them.
+pub(super) fn folded_rem(ws: &[dashu_int::Word], m: u128) -> Option<u128> {
+    let d = u128::from(dashu_int::Word::MAX);
+    if ws.len() < 32 || m <= 1 {
+        return None;
+    }
+    if d.is_multiple_of(m) {
+        return Some(ws.iter().map(|&w| u128::from(w)).sum::<u128>() % m);
+    }
+    // At most 2^32 limbs of at most 64 bits. The weighted sum
+    // fits in 128 bits even when every limb is maximal.
+    if ws.len() > u32::MAX as usize || !(d * d).is_multiple_of(m) {
+        return None;
+    }
+    let (mut sum, mut weighted) = (0u128, 0u128);
+    for (i, &word) in ws.iter().enumerate() {
+        let w = u128::from(word);
+        sum += w;
+        weighted += w * (i as u128);
+    }
+    Some((sum % d + ((sum / d + weighted) % d) * d) % m)
+}
+
 #[cfg(feature = "malachite")]
 mod large {
     use super::BigUint;
@@ -81,6 +129,41 @@ pub(super) fn power(x: &BigUint, k: u32) -> BigUint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn limb_folding_and_shifted_quotients_match_long_division() {
+        use dashu_int::Word;
+        let d = u128::from(Word::MAX);
+        for count in [32, 33, 63, 64, 513, 4097] {
+            let mut words = vec![0 as Word; count];
+            for m in [3, 5, 255, 65535, d, d * d, d * d / 3] {
+                for (lo, hi) in [(0, 1), (17, 2), (Word::MAX, Word::MAX), (1, 0)] {
+                    words[count - 2..].copy_from_slice(&[lo, hi]);
+                    let x = BigUint::from_words(&words);
+                    let y = BigUint::from(m);
+                    if m <= d {
+                        let q = shifted_quotient(&words, m as u64).unwrap();
+                        assert_eq!(BigUint::from_words(&q), &x / &y);
+                    }
+                    assert_eq!(BigUint::from(folded_rem(&words, m).unwrap()), &x % &y);
+                }
+            }
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = Word::MAX.wrapping_sub((i as Word).wrapping_mul(0xb0a5));
+            }
+            assert!(shifted_quotient(&words, 3).is_none());
+            for m in [d, d * d, d * d / 3] {
+                assert_eq!(
+                    BigUint::from(folded_rem(&words, m).unwrap()),
+                    BigUint::from_words(&words) % BigUint::from(m)
+                );
+            }
+        }
+        for m in [0u64, 1, 2, 4, 100] {
+            assert!(shifted_quotient(&[0; 64], m).is_none());
+            assert!(folded_rem(&[0; 64], u128::from(m)).is_none());
+        }
+    }
+
     #[test]
     fn shifts_bound_the_result_before_allocating() {
         assert_eq!(shift_count(0, u64::MAX), Some(0));

@@ -125,7 +125,8 @@ impl Machine<'_> {
         // A deferred projection whose record was forced in the meantime
         // can now point at the field alone. Do this before moving any ID.
         if self.threshold > 1 << 20 {
-            for i in 1..self.cells.len() {
+            for &id in &self.projections {
+                let i = id as usize;
                 if let Cell::Proj(k, r) = self.cells[i]
                     && let Some(v) = self.project(self.deref(r), k)
                 {
@@ -133,6 +134,7 @@ impl Machine<'_> {
                 }
             }
         }
+        self.projections.clear();
         self.weak.clear();
         self.lengths.clear();
         if self.big_bytes > 1 << 20 || self.threshold > 1 << 20 {
@@ -208,7 +210,11 @@ impl Machine<'_> {
                     *x =
                         Self::copy_env(old, &mut live, *x, if m == u32::MAX { m } else { m >> 1 })?;
                 }
-                Cell::Proj(_, x) | Cell::Family(_, x) | Cell::Alias(x) => link(old, &mut live, x),
+                Cell::Proj(_, x) => {
+                    self.projections.push(i as T);
+                    link(old, &mut live, x);
+                }
+                Cell::Family(_, x) | Cell::Alias(x) => link(old, &mut live, x),
                 Cell::Data(_, span) => {
                     let xs = span.slice(&self.packed);
                     span.start = u32::try_from(packed.len()).ok()?;
