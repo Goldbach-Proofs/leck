@@ -33,13 +33,10 @@ def trustedEnvironment (sysroot : FilePath) (path : Array FilePath) (roots : Arr
   if roots.isEmpty then return ← mkEmptyEnvironment
   importModules (roots.map fun n => {module := n.toName}) {} (loadExts := false)
 
-/-- Release an import-only environment after all its users have gone away.
-    Lean 4.36's `findOLean` caches package names, including names backed by
+/-- Lean 4.36's `findOLean` caches package names, including names backed by
     transitive imports' compacted regions. A successful lookup on a different
     search path replaces that cache. Merely setting `searchPathRef` does not. -/
-@[noinline]
-unsafe def freeImportedEnvironment (env : Environment) : IO Unit := do
-  if env.header.regions.isEmpty then return
+private def clearImportPathCache : IO Unit := do
   let path ← searchPathRef.get
   try
     -- Repeat the first directory to change the key without changing resolution.
@@ -48,13 +45,29 @@ unsafe def freeImportedEnvironment (env : Environment) : IO Unit := do
       discard <| findOLean `Init
   finally
     searchPathRef.set path
+
+@[noinline]
+unsafe def freeImportedEnvironment (env : Environment) : IO Unit := do
+  if env.header.regions.isEmpty then return
+  clearImportPathCache
   env.freeRegions
+
+/-- A request owns the mappings of its input, certificate and any exact import
+    view. Drop all derived environments and serialize the reply before release.
+    Private module parts can reference earlier parts of the same mapping. -/
+@[noinline]
+unsafe def freeRequestRegions (regions : Array CompactedRegion) : IO Unit := do
+  if regions.isEmpty then return
+  clearImportPathCache
+  for region in regions.reverse do region.free
 
 /-- Read the private view used by Lean's independent checker. Split modules store a complete
     view in the last part, with references into the preceding compacted regions. -/
-def readInput (parts : Array FilePath) : IO ModuleData := do
+def readInputViews (parts : Array FilePath) (own : Array CompactedRegion → IO Unit) :
+    IO (ModuleData × Option ModuleData) := do
   if parts.isEmpty then throw <| IO.userError "missing compiled module"
   let data ← readModuleDataParts parts
+  own (data.map (·.2))
   let some (first, _) := data[0]? | throw <| IO.userError "missing module header"
   let split := first.isModule
   unless parts.size == (if split then 3 else 1) do
@@ -62,7 +75,10 @@ def readInput (parts : Array FilePath) : IO ModuleData := do
   let some (last, _) := data.back? | throw <| IO.userError "missing module data"
   unless last.constNames == last.constants.map (·.name) do
     throw <| IO.userError "compiled declaration names disagree with their entries"
-  return last
+  return (last, if split then some first else none)
+
+def readInput (parts : Array FilePath) : IO ModuleData := do
+  return (← readInputViews parts (fun _ => pure ())).1
 
 private structure ScanState where
   done : NameSet := {}

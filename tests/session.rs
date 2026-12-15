@@ -1131,11 +1131,11 @@ fn lazy_foundation_skips_unused_modules_and_preserves_keys_and_goal_matching() -
     )?;
     fs::write(
         root.join("UnusedFoundation.lean"),
-        "def UnusedAlias : Prop := True\naxiom UnusedOpaque : Prop\n",
+        "def UnusedAlias : Prop := True\naxiom UnusedOpaque : Prop\ntheorem shared : True := True.intro\n",
     )?;
     fs::write(
         root.join("Submission.lean"),
-        "import UsedFoundation\ntheorem Submission.answer : True := by\n  let _ := UsedVal\n  exact True.intro\n",
+        "import UsedFoundation\ntheorem shared : True := True.intro\ntheorem Submission.answer : True := by\n  let _ := UsedVal\n  exact shared\n",
     )?;
     let build = Command::new("lake")
         .args([
@@ -1329,6 +1329,37 @@ fn lazy_foundation_skips_unused_modules_and_preserves_keys_and_goal_matching() -
         }),
     )?;
     assert_eq!(warmed["state"], "warmed", "{warmed}");
+    // The wider basis now contains `shared`. Each replay needs the narrower
+    // import view. Exercise both retained and ephemeral targets, including
+    // their cached delta, without restarting the worker.
+    let warm = serde_json::json!({
+        "warmImports": {"external": ["Init", "UnusedFoundation"], "deps": []}
+    });
+    for retain in [true, false, true] {
+        let replay = send(
+            &mut stdin,
+            &mut stdout,
+            serde_json::json!({
+                "name": "Submission", "parts": [sub_olean], "imports": actual_imports,
+                "external": ["Init", "UsedFoundation"], "deps": [], "threads": 1,
+                "target": true, "retain": retain, "cached": out_obj, "output": out_obj
+            }),
+        )?;
+        assert_eq!(replay["state"], "reused", "{replay}");
+        let reply = send(&mut stdin, &mut stdout, warm.clone())?;
+        assert_eq!(reply["state"], "warmed", "{reply}");
+        // A warmup retires the target. Check ownership directly where Linux
+        // exposes the file mappings, without a machine-specific RSS limit.
+        #[cfg(target_os = "linux")]
+        if let Ok(maps) = fs::read_to_string(format!("/proc/{}/maps", child.id())) {
+            for file in [&sub_olean, &out_obj] {
+                assert!(
+                    !maps.contains(file.to_string_lossy().as_ref()),
+                    "retained {file:?}"
+                );
+            }
+        }
+    }
     drop(stdin);
     assert!(child.wait()?.success());
     Ok(())

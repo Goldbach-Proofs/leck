@@ -16,9 +16,8 @@ def exposes (certified visible : ConstantInfo) : Bool :=
     (visible matches .axiomInfo _) && !certified.isUnsafe && !certified.isPartial &&
       !visible.isUnsafe && certified.toConstantVal == visible.toConstantVal
 
-def validateExports (parts : Array FilePath) (checked : Kernel.Environment) : IO Unit := do
-  if parts.size <= 1 then return
-  let (pub, _) ← readModuleData parts[0]!
+def validateExports (exports : Option ModuleData) (checked : Kernel.Environment) : IO Unit := do
+  let some pub := exports | return
   unless pub.constNames == pub.constants.map (·.name) do
     throw <| IO.userError "exported declaration names disagree with their entries"
   for c in pub.constants do
@@ -31,12 +30,16 @@ def validateExports (parts : Array FilePath) (checked : Kernel.Environment) : IO
     In particular a private implementation cannot leak into an ordinary public import. -/
 unsafe def importView (imports : Array Import) (deps : Array Dependency) (split : Bool)
     (foundation : Kernel.Environment) (artifacts : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion))
-    (recheck : Bool) (onReplay : IO Unit) (independent : Bool := false)
+    (recheck : Bool) (onReplay : IO Unit) (own : Array CompactedRegion → IO Unit)
+    (independent : Bool := false)
     (literalPull : Bool := false) : IO Kernel.Environment := do
   let arts := deps.foldl (fun m d => m.insert d.name.toName (.ofArrays #[d.parts])) ({} : NameMap ImportArtifacts)
   let names := deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
   let view ← importModules imports {} (loadExts := false)
     (level := if split then .exported else .private) (arts := arts)
+  -- The returned kernel environment borrows these mappings. Register them
+  -- before validation so even a rejected import is cleaned up by its owner.
+  own view.header.regions
   let mut witnesses : Std.HashMap Name (Array ConstantInfo) := {}
   for d in deps do
     let some (cs, _) := artifacts[d.object]? | throw <| IO.userError s!"missing checked object for {d.name}"

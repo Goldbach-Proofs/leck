@@ -51,6 +51,9 @@ structure WorkerState where
   getPinned : IO NameSet
   prefixEnvs : Array CheckedPrefix := #[]
   loaded : Std.HashMap FilePath (Array ConstantInfo × CompactedRegion) := {}
+  /-- Owned only until this target and its last query finish. Prefixes use
+      the resident basis and `loaded` certificates, never these mappings. -/
+  targetRegions : Array CompactedRegion := #[]
   last : Option VerifiedModule := none
   lastMeta : Option RetainedMeta := none
 
@@ -89,15 +92,28 @@ private def dedupSorted (xs : Array String) : Array String := Id.run do
   return out
 
 @[noinline]
+private unsafe def releaseTarget (state : IO.Ref WorkerState) : IO Unit := do
+  let regions ← state.modifyGet fun s =>
+    (s.targetRegions, {s with last := none, lastMeta := none, targetRegions := #[]})
+  freeRequestRegions regions
+
+@[noinline]
 private unsafe def releaseBasis (state : IO.Ref WorkerState) : IO Unit := do
   let emptyBasis ← mkEmptyEnvironment
   let oldBasis ← state.modifyGet fun s =>
     (s.basis, {s with basis := emptyBasis, basisRoots := #[], basisModules := {}, extraRoots := #[], prefixEnvs := #[]})
   freeImportedEnvironment oldBasis
 
+/-- A resident root outside the requested imports can hide a local declaration,
+    even if both proofs happen to be identical. -/
+private def overlapsBasis (st : WorkerState) (roots : Array String) (decls : Array ConstantInfo) : Bool :=
+  st.basisRoots != roots && decls.any fun c =>
+    !c.isUnsafe && !c.isPartial && (st.basis.toKernelEnv.find? c.name).isSome
+
 /-- Both warmup and replay use exactly the same prefix identity and conflict rules. -/
 private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref WorkerState)
-    (req : ImportBatch) (trackExtra : Bool := false) : IO ImportEnvironment := do
+    (req : ImportBatch) (trackExtra : Bool := false) (decls : Array ConstantInfo := #[]) :
+    IO ImportEnvironment := do
   let (extraRoots, targetRoots, covered) ← do
     let st ← state.get
     if !config.isLazy then
@@ -113,13 +129,14 @@ private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref Worker
       else
         pure st.extraRoots
       let needed := dedupSorted req.external
-      let covered := extraRoots == st.extraRoots && needed.all (fun s => st.basisModules.contains s.toName)
-      let targetRoots :=
-        if extraRoots == st.extraRoots then
-          dedupSorted (st.basisRoots ++ needed)
-        else
-          needed
-      pure (extraRoots, targetRoots, covered)
+      -- Rebase before restoring the prefix. Loading a second copy of the
+      -- same .olean files while the first is mapped forces private copies
+      -- in each lane. A lazy worker can give up the wider basis instead.
+      if extraRoots != st.extraRoots || overlapsBasis st needed decls then
+        pure (extraRoots, needed, false)
+      else
+        let covered := needed.all (fun s => st.basisModules.contains s.toName)
+        pure (extraRoots, dedupSorted (st.basisRoots ++ needed), covered)
   if !covered then
     if config.isLazy then
       releaseBasis state
@@ -172,32 +189,32 @@ private def nanosToMs (startNs stopNs : Nat) : Nat :=
 unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     (req : CheckRequest) (policy : Policy := fun _ => pure (.ok Json.null))
     (onReplay : IO Unit := pure ()) (needsFoundation : Bool := true) : IO Json := do
-  state.modify fun s => {s with last := none, lastMeta := none}
+  releaseTarget state
+  let own := fun regions => state.modify fun s => {s with targetRegions := s.targetRegions ++ regions}
+  let tRead0 ← IO.monoNanosNow
+  let (data, exports) ← readInputViews req.parts own
+  let tRead1 ← IO.monoNanosNow
+  let readNs := tRead1 - tRead0
+  unless data.imports == req.imports do
+    throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
   let tRestore0 ← IO.monoNanosNow
   let prepared ← restoreImports config state ⟨req.external, req.deps⟩ req.retain
+    (if exports.isSome then #[] else data.constants)
   let tRestore1 ← IO.monoNanosNow
   let mut restoreNs := tRestore1 - tRestore0
   let st ← state.get
   let mut env := prepared.env
   let mut owners := prepared.owners
   let conflict := prepared.conflict
-  let tRead0 ← IO.monoNanosNow
-  let data ← readInput req.parts
-  let tRead1 ← IO.monoNanosNow
-  let readNs := tRead1 - tRead0
-  unless data.imports == req.imports do
-    throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
-  -- The resident basis can include unimported roots (eager loading or a previous
-  -- request). Never let one of their declarations suppress a local proof in
-  -- the saved delta. Resolve such overlaps in the module's actual import view.
-  let ambientOverlap := st.basisRoots != req.external && data.constants.any fun c =>
-    !c.isUnsafe && !c.isPartial && (st.basis.toKernelEnv.find? c.name).isSome
-  let exactView := req.parts.size > 1 || conflict.isSome || prepared.shadowed || ambientOverlap
+  -- Eager workers share their basis with the goal issuer. Keep their exact
+  -- import fallback, as well as Lean's visibility and proof selection rules.
+  let exactView := exports.isSome || conflict.isSome || prepared.shadowed ||
+    overlapsBasis st req.external data.constants
   if exactView then
     let tView0 ← IO.monoNanosNow
     try
       env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv
-        (← state.get).loaded conflict.isSome onReplay (config.independent.getD false) (config.literalPull.getD false)
+        st.loaded conflict.isSome onReplay own (config.independent.getD false) (config.literalPull.getD false)
     catch e => return workerError e
     let imported := req.deps.foldl (fun s d => s.insert d.name.toName) ({} : NameSet)
     owners := owners.foldl (init := {}) fun table n original =>
@@ -208,14 +225,15 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     restoreNs := restoreNs + (tView1 - tView0)
   let tReplay0 ← IO.monoNanosNow
   let checked ← if let some cached := req.cached then do
-    let (delta, _) ← CompactedRegion.read (α := Array ConstantInfo) cached #[]
+    let (delta, region) ← CompactedRegion.read (α := Array ConstantInfo) cached #[]
+    own #[region]
     pure ⟨← restore env delta, delta, #[]⟩
   else do
     onReplay
     try
       replay env data.constants req.threads (config.independent.getD false) (config.literalPull.getD false)
     catch e => return workerError e
-  try validateExports req.parts checked.env
+  try validateExports exports checked.env
   catch e => return workerError e
   let tReplay1 ← IO.monoNanosNow
   let mut verdict := Json.null
@@ -335,14 +353,8 @@ private unsafe def workerFoundation (config : WorkerConfig) :
     finalizeImport raw imports {} 0 (leakEnv := false) (loadExts := true))
   return (basis, dedupSorted config.foundation, pinned, pure pinned, pure basis, issuer)
 
-@[noinline]
-private unsafe def freeOptionalEnv (ref : IO.Ref (Option Environment)) : IO Unit := do
-  let env? ← ref.modifyGet fun e => (e, none)
-  if let some env := env? then
-    freeImportedEnvironment env
-
 private unsafe def extendRetainedEnv (config : WorkerConfig) (state : IO.Ref WorkerState)
-    (v : VerifiedModule) (extRef : IO.Ref (Option Environment)) (missingMods : Array Name) :
+    (v : VerifiedModule) (regions : IO.Ref (Array CompactedRegion)) (missingMods : Array Name) :
     IO Kernel.Environment := do
   let st ← state.get
   let pinned ← st.getPinned
@@ -352,11 +364,12 @@ private unsafe def extendRetainedEnv (config : WorkerConfig) (state : IO.Ref Wor
   let some retained := st.lastMeta | return v.env
   let roots := dedupSorted (st.basisRoots ++ pinnedMissing.map Name.toString)
   let extBasis ← trustedEnvironment config.sysroot config.basePath roots
-  extRef.set (some extBasis)
+  let own := fun rs => regions.modify (· ++ rs)
+  own extBasis.header.regions
   let mut env := extBasis.toKernelEnv
   if retained.parts.size > 1 || retained.hadConflict then
     env ← importView retained.imports v.dependencies (retained.parts.size > 1) env st.loaded retained.hadConflict
-      (pure ()) (config.independent.getD false) (config.literalPull.getD false)
+      (pure ()) own (config.independent.getD false) (config.literalPull.getD false)
   else
     for dep in v.dependencies do
       let some cached := st.loaded[dep.object]? | throw <| IO.userError s!"missing checked object for {dep.name}"
@@ -406,22 +419,22 @@ unsafe def serve (policy : Policy := fun _ => pure (.ok Json.null))
       else if let .ok request := message.getObjVal? "query" then
         let some v := (← state.get).last | throw <| IO.userError "no retained verified module"
         let regions ← IO.mkRef #[]
-        let extBasisRef ← IO.mkRef (none : Option Environment)
         try
-          let extendEnv := extendRetainedEnv config state v extBasisRef
+          let extendEnv := extendRetainedEnv config state v regions
           writeReply (← queryTheorem v (← IO.ofExcept (fromJson? request)) regions onGoal operatorFoundation extendEnv)
-        finally
-          freeOptionalEnv extBasisRef
-          for region in (← regions.get).reverse do region.free
+        finally freeRequestRegions (← regions.get)
       else if let .ok request := message.getObjVal? "classifyImports" then
         writeReply (← classifyImports config (← getPinned) (← IO.ofExcept (fromJson? request)))
       else if let .ok request := message.getObjVal? "warmImports" then
-        state.modify fun s => {s with last := none, lastMeta := none}
+        releaseTarget state
         let _ ← restoreImports config state (← IO.ofExcept (fromJson? request))
         writeReply (response "warmed" [("prefix", toJson (← state.get).prefixEnvs.size)])
       else
-        writeReply (← verifyModule config state (← IO.ofExcept (fromJson? message)) policy
-          (writeReply (response "running" [])) needsFoundation)
+        try
+          writeReply (← verifyModule config state (← IO.ofExcept (fromJson? message)) policy
+            (writeReply (response "running" [])) needsFoundation)
+        finally
+          if (← state.get).last.isNone then releaseTarget state
     catch e => writeReply (err "incomplete" e.toString)
 
 end Leck
