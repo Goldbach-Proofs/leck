@@ -245,11 +245,58 @@ pub(super) struct Machine<'a> {
     selectors: Map<(Name, u32), Option<u32>>,
     short_probe: bool,
     speculative: bool,
+    #[cfg(feature = "fuzz-hooks")]
+    fuzz: crate::fuzz::Config,
 }
 
 impl<'a> Machine<'a> {
     pub(super) fn new(c: &'a Check<'_>) -> Self {
-        Self::empty(c.p, &c.prim, c.limit, c.naturals, c.fetch)
+        #[allow(unused_mut)]
+        let mut m = Self::empty(c.p, &c.prim, c.limit, c.naturals, c.fetch);
+        #[cfg(feature = "fuzz-hooks")]
+        {
+            m.fuzz = c.fuzz;
+            if let Some(t) = c.fuzz.gc_threshold {
+                m.threshold = t.max(1);
+            }
+            if let Some(b) = c.fuzz.gc_byte_target {
+                m.byte_target = b;
+            }
+        }
+        m
+    }
+    #[inline(always)]
+    pub(super) fn fuzz_large(&self) -> bool {
+        #[cfg(feature = "fuzz-hooks")]
+        {
+            self.fuzz.force_large_heap_paths
+        }
+        #[cfg(not(feature = "fuzz-hooks"))]
+        {
+            false
+        }
+    }
+    #[inline(always)]
+    pub(super) fn fuzz_gc_step(&self) -> Option<usize> {
+        #[cfg(feature = "fuzz-hooks")]
+        {
+            self.fuzz.gc_threshold.map(|t| t.max(1))
+        }
+        #[cfg(not(feature = "fuzz-hooks"))]
+        {
+            None
+        }
+    }
+    #[inline(always)]
+    pub(super) fn fuzz_byte_target(&self) -> Option<usize> {
+        #[cfg(feature = "fuzz-hooks")]
+        {
+            self.fuzz.gc_byte_target
+        }
+        #[cfg(not(feature = "fuzz-hooks"))]
+        {
+            None
+        }
     }
     fn empty(
         p: &'a Program,
@@ -298,6 +345,8 @@ impl<'a> Machine<'a> {
             selectors: Map::default(),
             short_probe: false,
             speculative: false,
+            #[cfg(feature = "fuzz-hooks")]
+            fuzz: crate::fuzz::Config::default(),
         }
     }
 
@@ -806,7 +855,7 @@ impl<'a> Machine<'a> {
     }
     #[inline(always)]
     fn suspend(&mut self, e: E, env: T) -> Option<T> {
-        if self.threshold > 1 << 20
+        if (self.threshold > 1 << 20 || self.fuzz_large())
             && let Some(t) = self.fields_for(e, env)
         {
             return Some(t);
@@ -1880,9 +1929,17 @@ impl<'a> Machine<'a> {
 
 impl Check<'_> {
     pub(super) fn compute(&mut self, v: V) -> R<Option<V>> {
+        #[cfg(feature = "fuzz-hooks")]
+        if self.fuzz.disable_compute {
+            return Ok(None);
+        }
         let m = self.h.memo[v as usize].wh;
         if m != 0 {
             return Ok(Some(m));
+        }
+        #[cfg(feature = "fuzz-hooks")]
+        if let Some(s) = self.fuzz_stats {
+            s.compute_calls.fetch_add(1, Ordering::Relaxed);
         }
         let mut vm = Machine::new(self);
         vm.speculative = self.budget != u64::MAX;
@@ -1890,6 +1947,16 @@ impl Check<'_> {
         let value = vm
             .input(self, v, &mut Map::default(), &mut Map::default(), 0)
             .and_then(|root| vm.run(root, &mut Args::new(), false));
+        #[cfg(feature = "fuzz-hooks")]
+        if let Some(s) = self.fuzz_stats {
+            if vm.gc_count != 0 {
+                s.gc_collections
+                    .fetch_add(u64::from(vm.gc_count), Ordering::Relaxed);
+            }
+            if value.is_some() {
+                s.compute_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if self.trace && value.is_none() {
             let detail = match vm.last {
                 Atom(t) if t & KIND == 0 => format!("{:?}", vm.cells.get(t as usize)),
@@ -1931,11 +1998,26 @@ impl Check<'_> {
     // on a prefix can never prove equality. Every intermediate constructor
     // must belong to an inductive family that cannot inhabit Prop.
     pub(super) fn separated(&self, a: V, b: V) -> bool {
+        #[cfg(feature = "fuzz-hooks")]
+        if self.fuzz.disable_compute {
+            return false;
+        }
+        #[cfg(feature = "fuzz-hooks")]
+        if let Some(s) = self.fuzz_stats {
+            s.separated_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let observe = |v| {
             let mut vm = Machine::new(self);
             let mut path = Args::new();
             let root = vm.input(self, v, &mut Map::default(), &mut Map::default(), 0)?;
             let val = vm.run(root, &mut path, true);
+            #[cfg(feature = "fuzz-hooks")]
+            if let Some(s) = self.fuzz_stats
+                && vm.gc_count != 0
+            {
+                s.gc_collections
+                    .fetch_add(u64::from(vm.gc_count), Ordering::Relaxed);
+            }
             if self.trace {
                 eprintln!(
                     "probe {} {:?} {} {:?} {} {}",
@@ -1949,7 +2031,12 @@ impl Check<'_> {
             }
             Some((path, val?))
         };
-        matches!((observe(a),observe(b)),(Some((p,x)),Some((q,y))) if p==q && x!=y)
+        let sep = matches!((observe(a),observe(b)),(Some((p,x)),Some((q,y))) if p==q && x!=y);
+        #[cfg(feature = "fuzz-hooks")]
+        if sep && let Some(s) = self.fuzz_stats {
+            s.separated_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        sep
     }
     pub(super) fn scalar(&self, v: V) -> bool {
         matches!(self.node(v), Small(_) | Big(_))

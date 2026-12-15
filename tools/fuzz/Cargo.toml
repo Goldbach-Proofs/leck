@@ -1,0 +1,18 @@
+[package]
+name = "leck-fuzz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+description = "Structured differential fuzzer for leck-kernel against Lean 4's official kernel"
+
+[features]
+default = []
+malachite = ["leck-kernel/malachite"]
+
+[dependencies]
+leck-kernel = { path = "../../kernel", features = ["fuzz-hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

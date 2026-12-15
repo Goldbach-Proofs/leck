@@ -165,6 +165,33 @@ struct Check<'a> {
     steps: u64,
     budget: u64,
     trace: bool,
+    #[cfg(feature = "fuzz-hooks")]
+    fuzz: crate::fuzz::Config,
+    #[cfg(feature = "fuzz-hooks")]
+    fuzz_stats: Option<&'a FuzzCounters>,
+}
+
+#[cfg(feature = "fuzz-hooks")]
+#[derive(Default)]
+pub(super) struct FuzzCounters {
+    pub(super) compute_calls: std::sync::atomic::AtomicU64,
+    pub(super) compute_hits: std::sync::atomic::AtomicU64,
+    pub(super) separated_calls: std::sync::atomic::AtomicU64,
+    pub(super) separated_hits: std::sync::atomic::AtomicU64,
+    pub(super) gc_collections: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "fuzz-hooks")]
+impl FuzzCounters {
+    fn snapshot(&self) -> crate::fuzz::Stats {
+        crate::fuzz::Stats {
+            compute_calls: self.compute_calls.load(Ordering::Relaxed),
+            compute_hits: self.compute_hits.load(Ordering::Relaxed),
+            separated_calls: self.separated_calls.load(Ordering::Relaxed),
+            separated_hits: self.separated_hits.load(Ordering::Relaxed),
+            gc_collections: self.gc_collections.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +208,10 @@ impl<'a> Check<'a> {
             steps: 0,
             budget: u64::MAX,
             trace: false,
+            #[cfg(feature = "fuzz-hooks")]
+            fuzz: crate::fuzz::Config::default(),
+            #[cfg(feature = "fuzz-hooks")]
+            fuzz_stats: None,
         }
     }
 }
@@ -199,6 +230,19 @@ impl Program {
         self.check_from(jobs, 0, std::time::Instant::now())
             .map(|_| ())
     }
+    #[cfg(feature = "fuzz-hooks")]
+    pub fn check_with_fuzz(&self, jobs: usize, cfg: crate::fuzz::Config) -> R<crate::fuzz::Stats> {
+        let counters = FuzzCounters::default();
+        self.check_inner(
+            jobs,
+            0,
+            std::time::Instant::now(),
+            None,
+            cfg,
+            Some(&counters),
+        )?;
+        Ok(counters.snapshot())
+    }
     pub(crate) fn check_from(
         &self,
         jobs: usize,
@@ -213,6 +257,31 @@ impl Program {
         first: usize,
         origin: std::time::Instant,
         fetch: Option<&crate::literal::Fetch<'_>>,
+    ) -> R<Vec<WorkerSpan>> {
+        #[cfg(feature = "fuzz-hooks")]
+        {
+            self.check_inner(
+                jobs,
+                first,
+                origin,
+                fetch,
+                crate::fuzz::Config::default(),
+                None,
+            )
+        }
+        #[cfg(not(feature = "fuzz-hooks"))]
+        {
+            self.check_inner(jobs, first, origin, fetch)
+        }
+    }
+    fn check_inner(
+        &self,
+        jobs: usize,
+        first: usize,
+        origin: std::time::Instant,
+        fetch: Option<&crate::literal::Fetch<'_>>,
+        #[cfg(feature = "fuzz-hooks")] fuzz: crate::fuzz::Config,
+        #[cfg(feature = "fuzz-hooks")] fuzz_stats: Option<&FuzzCounters>,
     ) -> R<Vec<WorkerSpan>> {
         use std::thread;
         let count = self.groups.len();
@@ -270,6 +339,10 @@ impl Program {
                             steps: 0,
                             budget: u64::MAX,
                             trace,
+                            #[cfg(feature = "fuzz-hooks")]
+                            fuzz,
+                            #[cfg(feature = "fuzz-hooks")]
+                            fuzz_stats,
                         };
                         loop {
                             let lo = next.fetch_add(chunk, Ordering::Relaxed);

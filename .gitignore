@@ -1,4 +1,8 @@
 /.lake/
 /lean/native/.lake/
 /target/
+/tools/fuzz/Cargo.lock
+/tools/fuzz/target/
+/tools/fuzz/out/
+/tools/fuzz/oracle/.lake/
 __pycache__/

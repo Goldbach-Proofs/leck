@@ -103,7 +103,7 @@ impl Machine<'_> {
     pub(super) fn collect(&mut self, control: &mut Control) -> Option<()> {
         // A deferred projection whose record was forced in the meantime
         // can now point at the field alone. Do this before moving any ID.
-        if self.threshold > 1 << 20 {
+        if self.threshold > 1 << 20 || self.fuzz_large() {
             for &id in &self.projections {
                 let i = id as usize;
                 if let Cell::Proj(k, r) = self.cells[i]
@@ -152,7 +152,7 @@ impl Machine<'_> {
         }
         let mut cap = Map::default();
         for ((e, mut x), mut t) in std::mem::take(&mut self.captured) {
-            if !self.keep_capture(x) {
+            if !self.keep_capture(x) || self.fuzz_large() {
                 continue;
             }
             forward(old, &mut live, &mut x);
@@ -216,8 +216,9 @@ impl Machine<'_> {
                 Cell::Big(k) => {
                     // Short arithmetic chains can allocate many megabytes
                     // between collections while retaining just a few operands.
-                    let compact = (self.threshold > 1 << 20 || bytes >= 96 << 20)
-                        && self.big_bytes + self.expanded.get() > 96 << 20;
+                    let compact = ((self.threshold > 1 << 20 || bytes >= 96 << 20)
+                        && self.big_bytes + self.expanded.get() > 96 << 20)
+                        || self.fuzz_byte_target().is_some();
                     let x = self.wide[*k as usize].take()?.pack(compact);
                     if let Some(h) = Self::fingerprint(&x) {
                         self.intern.insert(h, i as T);
@@ -245,14 +246,22 @@ impl Machine<'_> {
         // between copies of large heaps, rather than dropping the result.
         let used = live.len() + packed.len().div_ceil(4);
         self.sharing.end_collection(live.len());
-        self.threshold = (used + used.min(8 << 20)).max(1 << 20);
+        self.threshold = if let Some(step) = self.fuzz_gc_step() {
+            used.saturating_add(step).max(step)
+        } else {
+            (used + used.min(8 << 20)).max(1 << 20)
+        };
         self.cells = live;
         self.packed = packed;
         self.wide = big;
         self.big_bytes = bytes;
         self.expanded.set(0);
-        let headroom = if self.cells.len() > 1 << 20 { 192 } else { 80 };
-        self.byte_target = bytes + bytes.clamp(headroom << 20, 384 << 20);
+        self.byte_target = if let Some(bt) = self.fuzz_byte_target() {
+            bytes.saturating_add(bt)
+        } else {
+            let headroom = if self.cells.len() > 1 << 20 { 192 } else { 80 };
+            bytes + bytes.clamp(headroom << 20, 384 << 20)
+        };
         self.gc_count += 1;
         Some(())
     }

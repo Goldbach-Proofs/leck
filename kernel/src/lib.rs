@@ -62,3 +62,30 @@ pub use syntax::Program;
 
 #[cfg(feature = "worker")]
 pub use input::wire::{replay_worker, replay_worker_with_literals};
+
+#[cfg(feature = "fuzz-hooks")]
+pub mod fuzz {
+    /// Runtime options for structured differential fuzzing and GC stress testing.
+    /// Completely compiled out unless the `fuzz-hooks` Cargo feature is enabled.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Config {
+        /// Skip `compute.rs` (`Check::compute` and `Check::separated`) and force ordinary conversion.
+        pub disable_compute: bool,
+        /// Override the scalar machine's cell GC threshold and growth step.
+        pub gc_threshold: Option<usize>,
+        /// Override the scalar machine's big-integer byte GC target.
+        pub gc_byte_target: Option<usize>,
+        /// Also exercise large-heap GC, deferred projection and `fields_for` paths on small heaps.
+        pub force_large_heap_paths: bool,
+    }
+
+    /// Observability counters recorded while checking a program under `fuzz-hooks`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Stats {
+        pub compute_calls: u64,
+        pub compute_hits: u64,
+        pub separated_calls: u64,
+        pub separated_hits: u64,
+        pub gc_collections: u64,
+    }
+}

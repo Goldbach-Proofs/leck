@@ -1,0 +1,7 @@
+name = "leck-fuzz-oracle"
+defaultTargets = ["leck-fuzz-oracle"]
+
+[[lean_exe]]
+name = "leck-fuzz-oracle"
+root = "Main"
+supportInterpreter = false
