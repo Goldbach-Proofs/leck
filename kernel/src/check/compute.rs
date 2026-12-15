@@ -3,9 +3,9 @@
 //! term leaves conversion to the general checker. There is no erasure of
 //! proofs based on a user-provided type or declaration flag.
 //!
-//! During reduction, substitution simply pushes a slot. A thunk forced with
-//! an empty spine is updated with the result. Active continuations, rather
-//! than the history of all reductions in the declaration, are the GC roots.
+//! During reduction, substitution simply pushes a slot. Forcing a suspended
+//! computation with an empty spine updates it with its result. Active
+//! continuations, rather than the full reduction history, are the GC roots.
 use super::primitive::Op;
 use super::*;
 use num_traits::{ToPrimitive, Zero};
@@ -583,6 +583,10 @@ impl<'a> Machine<'a> {
         if depth > 10000 {
             return None;
         }
+        // Separate observations can share a scalar already reduced by the checker.
+        // Keep compound terms lazy and use the same input slot for the same value.
+        let wh = c.h.memo[v as usize].wh;
+        let v = if wh != 0 && c.scalar(wh) { wh } else { v };
         if let Some(&t) = cache.get(&v) {
             return Some(t);
         }
@@ -801,6 +805,20 @@ impl<'a> Machine<'a> {
         });
         self.base = self.args.len();
         self.update = 0;
+    }
+    // Applications and projections imported from the checker are shared DAG
+    // nodes, just like thunks built here. Only update a node when forcing it
+    // alone: with pending arguments the result belongs to the larger call.
+    #[inline(always)]
+    fn begin_update(&mut self, t: T) {
+        if self.args.len() != self.base {
+            return;
+        }
+        if self.update != 0 {
+            self.need(Need::Memo);
+        }
+        self.cells[t as usize] = Cell::Busy;
+        self.update = t;
     }
     fn option(&mut self, value: Option<T>) -> Option<T> {
         let ctor = if value.is_some() {
@@ -1477,36 +1495,26 @@ impl<'a> Machine<'a> {
                 Atom(t) if t & KIND == NUM => t,
                 Atom(t) => match self.cells[t as usize] {
                     Cell::Apply2(f, x, y) => {
-                        if self.args.len() == self.base {
-                            if self.update != 0 {
-                                self.need(Need::Memo)
-                            }
-                            self.cells[t as usize] = Cell::Busy;
-                            self.update = t;
-                        }
+                        self.begin_update(t);
                         self.args.push(y);
                         self.args.push(x);
                         next = Atom(f);
                         continue;
                     }
                     Cell::App(f, a) => {
+                        self.begin_update(t);
                         self.args.push(a);
                         next = Atom(f);
                         continue;
                     }
                     Cell::Proj(i, s) => {
+                        self.begin_update(t);
                         self.need(Need::Project(i));
                         next = Atom(s);
                         continue;
                     }
                     Cell::Thunk(e, env) => {
-                        if self.args.len() == self.base {
-                            if self.update != 0 {
-                                self.need(Need::Memo)
-                            }
-                            self.cells[t as usize] = Cell::Busy;
-                            self.update = t
-                        }
+                        self.begin_update(t);
                         next = Code(e, env);
                         continue;
                     }
@@ -1865,6 +1873,82 @@ mod tests {
             });
         }
         p
+    }
+
+    fn symbols_with_wrapper() -> Program {
+        let mut p = two_symbols();
+        p.decls[1].kind = Kind::Ctor(0);
+        p.ctors.push(Ctor {
+            induct: 2,
+            idx: 0,
+            params: 0,
+            fields: 1,
+        });
+        p
+    }
+
+    #[test]
+    fn shared_applications_and_projections_are_forced_once() {
+        let p = symbols_with_wrapper();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.ops.insert(1, Op::Add);
+        let add = c.v(Const(1, 0));
+        let wrap = c.v(Const(2, 0));
+        let mut x = c.v(Small(1));
+        // Each level uses the same projection twice. Tree evaluation would
+        // double the work per level even though the input grows linearly.
+        for _ in 0..12 {
+            let record = c.app(wrap, x);
+            let field = c.v(Proj(2, 0, record));
+            x = c.apps(add, &[field, field]);
+        }
+        let mut m = Machine::new(&c);
+        let mut inputs = Map::default();
+        let root = m.input(&c, x, &mut inputs, &mut Map::default(), 0).unwrap();
+        assert!(m.run(root, &mut Args::new(), false) == Some(Scalar::Number(4096)));
+        assert!(m.fuel < 256, "shared input expanded in {} steps", m.fuel);
+        for (v, t) in inputs {
+            if matches!(c.node(v), App(..) | Proj(..)) {
+                assert!(matches!(m.cells[t as usize], Cell::Alias(_)));
+            }
+        }
+        // The first constructor allocation triggers a collection while both
+        // a projection and its surrounding applications are awaiting results.
+        let mut m = Machine::new(&c);
+        m.alloc(Cell::Wide(99)); // Dead cell, so the live IDs must move.
+        let root = m
+            .input(&c, x, &mut Map::default(), &mut Map::default(), 0)
+            .unwrap();
+        m.threshold = m.cells.len();
+        assert!(m.run(root, &mut Args::new(), false) == Some(Scalar::Number(4096)));
+        assert_eq!(m.gc_count, 1);
+
+        // Another observation can use the checker's computed scalar directly.
+        let n = c.compute(x).unwrap().unwrap();
+        assert_eq!(c.node(n), Small(4096));
+        let mut m = Machine::new(&c);
+        let t = m.input(&c, x, &mut Map::default(), &mut Map::default(), 0);
+        assert_eq!(t, Some(NUM | 4096));
+    }
+
+    #[test]
+    fn a_shared_function_does_not_capture_its_callers_arguments() {
+        let p = symbols_with_wrapper();
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        c.prim.ops.insert(1, Op::Add);
+        let mut m = Machine::new(&c);
+        let add = SYM | 1;
+        let partial = m.alloc(Cell::App(add, NUM | 10));
+        let record = m.data(2, &[partial]);
+        let f = m.alloc(Cell::Proj(0, record));
+        let a = m.alloc(Cell::App(f, NUM | 1));
+        let b = m.alloc(Cell::App(f, NUM | 2));
+        let sum = m.alloc(Cell::Apply2(add, a, b));
+        assert!(m.run(sum, &mut Args::new(), false) == Some(Scalar::Number(23)));
     }
 
     #[test]
