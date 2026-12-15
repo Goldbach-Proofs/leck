@@ -1025,6 +1025,93 @@ fn nested_let_chain_matches_without_zeta_explosion() -> Result<()> {
 
 #[test]
 #[ignore = "requires the pinned native worker"]
+fn cached_proofs_are_independent_of_unimported_foundation_declarations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"overlap\"\n[[lean_lib]]\nname=\"Ambient\"\n[[lean_lib]]\nname=\"LocalProof\"\n[[lean_lib]]\nname=\"Entry\"\n",
+    )?;
+    // One identical theorem and one with the same statement but a different axiom.
+    for (name, witness) in [("Ambient", "remoteFact"), ("LocalProof", "localFact")] {
+        fs::write(
+            root.join(format!("{name}.lean")),
+            format!(
+                "axiom {witness} : True\ntheorem shared : True := {witness}\n\
+                 theorem identical : True := True.intro\n\
+                 def {name}.goal : Prop := True ∧ True\n\
+                 theorem {name}.both : True ∧ True := ⟨shared, identical⟩\n"
+            ),
+        )?;
+    }
+    fs::write(
+        root.join("Entry.lean"),
+        "import LocalProof\ntheorem Entry.result : True ∧ True := LocalProof.both\n",
+    )?;
+    let build = Command::new("lake")
+        .args(["build", "+Ambient:olean", "+Entry:olean"])
+        .current_dir(root)
+        .output()?;
+    ensure!(
+        build.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&build.stderr),
+        String::from_utf8_lossy(&build.stdout)
+    );
+    let lib = root.join(".lake/build/lib/lean");
+    let baseline = Baseline {
+        modules: vec!["Ambient".into()],
+        identity: Some(format!(
+            "{:x}",
+            Sha256::digest(fs::read(lib.join("Ambient.olean"))?)
+        )),
+        search_path: vec![lib],
+    };
+    let mut producer = prepared(root, &["LocalProof"], &["LocalProof"])?;
+    let mut consumer = prepared(root, &["Entry"], &["LocalProof", "Entry"])?;
+    for req in [&mut producer, &mut consumer] {
+        if let Inputs::PreparedModules(p) = &mut req.inputs {
+            p.baseline = baseline.clone();
+        }
+    }
+    for kernel in [leck::Kernel::Independent, leck::Kernel::Official] {
+        for eager_writer in [true, false] {
+            producer.artifact_dir = root.join(format!("{kernel:?}-{eager_writer}"));
+            consumer.artifact_dir = producer.artifact_dir.clone();
+            let open = |req, eager: bool| -> Result<Session> {
+                let mut s = Session::open_with_kernel(req, SessionLimits::default(), kernel)?;
+                if eager {
+                    s.reuse_goal_environment(std::num::NonZeroUsize::MIN)?;
+                }
+                Ok(s)
+            };
+            let mut writer = open(&producer, eager_writer)?;
+            let key = writer.verify_module(&producer).unwrap().report().modules[0]
+                .key
+                .clone();
+            drop(writer);
+            let mut reader = open(&consumer, !eager_writer)?;
+            // The statement may still refer to a foundation alias outside Entry's imports.
+            let goal = reader.prepare_goal("Ambient.goal")?;
+            let mut checked = reader.verify_module(&consumer).unwrap();
+            let dep = &checked.report().modules[0];
+            assert_eq!(dep.key, key);
+            assert_eq!(dep.state, leck::State::Reused);
+            assert_eq!(dep.replay_count, 0);
+            let result = checked.theorem("Entry.result").check(&goal);
+            assert_eq!(result.code, "matched", "{:?}", result.reason);
+            assert_eq!(result.axioms.unwrap(), ["localFact"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned native worker"]
 fn lazy_foundation_skips_unused_modules_and_preserves_keys_and_goal_matching() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

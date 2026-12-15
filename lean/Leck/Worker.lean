@@ -32,6 +32,7 @@ structure CheckedPrefix where
   env : Kernel.Environment
   owners : NameMap Name
   uniform : Bool
+  shadowed : Bool
 
 structure RetainedMeta where
   external : Array String
@@ -71,6 +72,7 @@ private structure ImportEnvironment where
   env : Kernel.Environment
   owners : NameMap Name
   uniform : Bool
+  shadowed : Bool
   conflict : Option String
 
 private structure ImportBatch where
@@ -139,6 +141,7 @@ private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref Worker
   let mut env := history.back?.map (·.env) |>.getD st.basis.toKernelEnv
   let mut owners := history.back?.map (·.owners) |>.getD {}
   let mut uniform := history.back?.map (·.uniform) |>.getD true
+  let mut shadowed := history.back?.map (·.shadowed) |>.getD false
   for dep in req.deps.extract common req.deps.size do
     let cached ← match (← state.get).loaded[dep.object]? with
       | some a => pure a
@@ -148,16 +151,20 @@ private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref Worker
         pure a
     uniform := uniform && dep.parts.size == 1
     for c in cached.1 do
-      if uniform then
+      if !shadowed then
         if let some previous := env.find? c.name then
-          if previous != c then uniform := false
+          if previous != c then
+            uniform := false
+            -- Kernel.Environment.find? prefers the imported map over local
+            -- additions. Restoring a different proof cannot override that map.
+            shadowed := (st.basis.toKernelEnv.find? c.name).isSome
       if !owners.contains c.name then owners := owners.insert c.name dep.name.toName
     if conflict.isNone then
       try env ← restore env cached.1
       catch e => conflict := some e.toString
-    if conflict.isNone then history := history.push ⟨dep, env, owners, uniform⟩
+    if conflict.isNone then history := history.push ⟨dep, env, owners, uniform, shadowed⟩
   state.modify fun s => {s with prefixEnvs := history}
-  return ⟨env, owners, uniform, conflict⟩
+  return ⟨env, owners, uniform, shadowed, conflict⟩
 
 private def nanosToMs (startNs stopNs : Nat) : Nat :=
   (stopNs - startNs) / 1000000
@@ -180,7 +187,13 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
   let readNs := tRead1 - tRead0
   unless data.imports == req.imports do
     throw <| IO.userError s!"compiled imports changed for {req.name} during resolution"
-  if req.parts.size > 1 || conflict.isSome then
+  -- The resident basis can include unimported roots (eager loading or a previous
+  -- request). Never let one of their declarations suppress a local proof in
+  -- the saved delta. Resolve such overlaps in the module's actual import view.
+  let ambientOverlap := st.basisRoots != req.external && data.constants.any fun c =>
+    !c.isUnsafe && !c.isPartial && (st.basis.toKernelEnv.find? c.name).isSome
+  let exactView := req.parts.size > 1 || conflict.isSome || prepared.shadowed || ambientOverlap
+  if exactView then
     let tView0 ← IO.monoNanosNow
     try
       env ← importView req.imports req.deps (req.parts.size > 1) st.basis.toKernelEnv
@@ -212,7 +225,7 @@ unsafe def verifyModule (config : WorkerConfig) (state : IO.Ref WorkerState)
     let verified : VerifiedModule := {
       name := req.name.toName, env := checked.env, input := data
       dependencies := req.deps, owners, foundation, goalEnvironment := st.goalEnvironment
-      uniformImports := prepared.uniform && req.parts.size == 1 && conflict.isNone }
+      uniformImports := prepared.uniform && !exactView }
     let evaluated ← policy verified
     match evaluated with
     | .ok report => verdict := report
@@ -333,7 +346,7 @@ private unsafe def extendRetainedEnv (config : WorkerConfig) (state : IO.Ref Wor
     IO Kernel.Environment := do
   let st ← state.get
   let pinned ← st.getPinned
-  let pinnedMissing := missingMods.filter (fun m => pinned.contains m && !st.basisModules.contains m)
+  let pinnedMissing := missingMods.filter (fun m => pinned.contains m && !v.env.header.moduleNames.contains m)
   if pinnedMissing.isEmpty then
     return v.env
   let some retained := st.lastMeta | return v.env
