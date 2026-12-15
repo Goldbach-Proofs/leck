@@ -520,9 +520,6 @@ impl<'a> Machine<'a> {
                     return Some(self.alloc(Cell::Shifted(id, shift)));
                 }
                 And => return Some(self.num(Self::word(x, offset) & y)),
-                Mod if y.is_power_of_two() => {
-                    return Some(self.num(Self::word(x, offset) & (y - 1)));
-                }
                 Div if y.is_power_of_two() => {
                     let amt = self.num(y.trailing_zeros() as u64);
                     return self.op_big(Shr, a, amt);
@@ -2097,6 +2094,15 @@ mod tests {
         let y = m.bigint(wide.clone()).unwrap();
         let alias = m.alloc(Cell::Alias(y));
         assert!(run(&mut m, NUM, alias, 0) < cold);
+        // Both windows equal the previous input. Even truncation that
+        // discards no set bits must give the guard a usable dense key.
+        let divisor = m.bigint(BigUint::ONE << 3072usize).unwrap();
+        for s in [0, 129] {
+            let padded = m.bigint(&wide << s as usize).unwrap();
+            let shifted = m.op(Op::Shr, padded, NUM | s).unwrap();
+            let low = m.op(Op::Mod, shifted, divisor).unwrap();
+            assert!(run(&mut m, NUM, low, 0) < cold);
+        }
         assert_eq!(run(&mut m, NUM | 1, y, 0), cold);
         let different = m.bigint(wide + (BigUint::ONE << 1024usize)).unwrap();
         assert_eq!(run(&mut m, NUM, different, 0), cold);

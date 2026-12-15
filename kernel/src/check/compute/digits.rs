@@ -163,20 +163,17 @@ pub(in crate::check) fn band<const INVERT: bool>(a: &[Word], b: &[Word], s: u32)
     result
 }
 
-// Little-endian digits of (x >> start) mod 2^width. Do not materialize
-// the discarded prefix, the high suffix, or a width-bit mask.
-pub(super) fn window(x: &[Word], start: u32, width: usize) -> Vec<Word> {
+// Little-endian digits of (x >> start) mod 2^width, optionally complemented
+// inside that window. Missing high digits are zeros before inversion.
+pub(super) fn window<const INVERT: bool>(x: &[Word], start: u32, width: usize) -> Vec<Word> {
     let x = x.get((start / W) as usize..).unwrap_or_default();
     let count = width.div_ceil(W as usize);
     let n = x.len().min(count);
-    if n == 0 {
-        return Vec::new();
-    }
     let k = start % W;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(if INVERT { count } else { n });
     if k == 0 {
         out.extend_from_slice(&x[..n]);
-    } else {
+    } else if n > 0 {
         out.extend(
             x[..n - 1]
                 .iter()
@@ -185,8 +182,14 @@ pub(super) fn window(x: &[Word], start: u32, width: usize) -> Vec<Word> {
         );
         out.push((x[n - 1] >> k) | (x.get(n).copied().unwrap_or_default() << (W - k)));
     }
-    if n == count && !width.is_multiple_of(W as usize) {
-        out[n - 1] &= Word::MAX >> (W - (width % W as usize) as u32);
+    if INVERT {
+        for digit in &mut out {
+            *digit = !*digit;
+        }
+        out.resize(count, Word::MAX);
+    }
+    if out.len() == count && !width.is_multiple_of(W as usize) {
+        out[count - 1] &= Word::MAX >> (W - (width % W as usize) as u32);
     }
     out
 }
@@ -529,8 +532,13 @@ mod test {
                     let r = &b >> (s as usize);
                     assert_eq!(View::Digits(&y).shift_right(s), r);
                     for width in [0, 1, W as usize - 1, W as usize, W as usize + 1, 251, 4200] {
-                        let want = &r & ((BigUint::ONE << width) - 1u32);
-                        assert_eq!(BigUint::from_words(&window(&y, s, width)), want);
+                        let mask = (BigUint::ONE << width) - 1u32;
+                        let want = &r & &mask;
+                        assert_eq!(BigUint::from_words(&window::<false>(&y, s, width)), want);
+                        assert_eq!(
+                            BigUint::from_words(&window::<true>(&y, s, width)),
+                            mask ^ want
+                        );
                     }
                     assert_eq!(BigUint::from_words(&band::<false>(&x, &y, s)), &a & &r);
                     assert_eq!(

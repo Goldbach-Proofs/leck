@@ -63,7 +63,66 @@ impl Machine<'_> {
         Some(x >> (shift as usize))
     }
 
+    // Above the compact threshold 2^k has its own cell. For an ordinary
+    // divisor check every limb, not just the leading word.
+    fn power_exponent(&self, t: T) -> Option<u32> {
+        if let Some(n) = self.small(t) {
+            return n.is_power_of_two().then(|| n.trailing_zeros());
+        }
+        if t & KIND != 0 {
+            return None;
+        }
+        if let Cell::Power(k) = self.cells[t as usize] {
+            return Some(k);
+        }
+        let (v, 0) = self.wide_ref(t)? else {
+            return None;
+        };
+        let (&hi, rest) = v.as_words().split_last()?;
+        if !hi.is_power_of_two() || rest.iter().any(|&x| x != 0) {
+            return None;
+        }
+        (v.bit_len() - 1).try_into().ok()
+    }
+
+    // x % 2^k and x & (2^k - 1) read the same window. Avoid materializing
+    // a shifted dividend or a mask as large as the original number.
+    fn low_bits(&mut self, operand: T, width: u32) -> Option<T> {
+        if let Some((x, start)) = self.wide_ref(operand) {
+            if width < 64 {
+                return Some(self.num(Self::word(x, start) & ((1u64 << width) - 1)));
+            }
+            // Preserve the canonical result of remainder. Returning a shifted
+            // view for a no-op truncation would hide it from branch sharing.
+            if x.bit_len() <= width as usize
+                && !matches!(self.cells[operand as usize], Cell::Shifted(..))
+            {
+                return Some(operand);
+            }
+            return self.digits(digits::window::<false>(x.as_words(), start, width as usize));
+        }
+        // A bounded complement can have either leading zeroes or a run of
+        // ones beyond the explicit digits. Complement just the requested
+        // bits and never extend past the original mask.
+        let (base, start) = match self.cells[operand as usize] {
+            Cell::Shifted(k, s) => (k, s),
+            _ => (operand, 0),
+        };
+        let Cell::Inverted(t, n) = self.cells[base as usize] else {
+            return None;
+        };
+        let width = width.min(n.checked_sub(start)?);
+        let (x, 0) = self.wide_ref(t)? else {
+            return None;
+        };
+        self.digits(digits::window::<true>(x.as_words(), start, width as usize))
+    }
+
     pub(super) fn bit_op(&mut self, op: Op, a: T, b: T) -> Option<T> {
+        if matches!(op, Op::Mod) && a & KIND == 0 {
+            let k = self.power_exponent(b)?;
+            return self.low_bits(a, k);
+        }
         if matches!(op, Op::Div)
             && a & KIND == 0
             && b & KIND == 0
@@ -86,13 +145,8 @@ impl Machine<'_> {
                 (Cell::Ones(n), _) => Some((b, n)),
                 _ => None,
             };
-            if let Some((operand, width)) = pair
-                && let Some((x, start)) = self.wide_ref(operand)
-            {
-                if x.bit_len() <= (start as usize).saturating_add(width as usize) {
-                    return Some(operand);
-                }
-                return self.digits(digits::window(x.as_words(), start, width as usize));
+            if let Some((operand, width)) = pair {
+                return self.low_bits(operand, width);
             }
         }
         if a & KIND != 0 {
@@ -160,6 +214,52 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn remainder_reads_only_the_selected_bits() {
+        let p = Program::default();
+        let naturals = Naturals::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        let x = (BigUint::ONE << 4099usize) | mask(137);
+        let wide = m.bigint(x.clone()).unwrap();
+        let complement = m.alloc(Cell::Inverted(wide, 8193));
+        for (a, exact) in [(wide, x.clone()), (complement, mask(8193) ^ x)] {
+            for s in [0, 1, 63, 64, 65, 4000, 4200, 8192] {
+                if s != 0 && a == wide && s + 64 >= 4100 {
+                    continue;
+                }
+                let v = if s == 0 {
+                    a
+                } else {
+                    m.alloc(Cell::Shifted(a, s))
+                };
+                let value = &exact >> s as usize;
+                for k in [
+                    0, 1, 31, 32, 63, 64, 65, 127, 128, 129, 1024, 4095, 4096, 8192,
+                ] {
+                    let y = BigUint::ONE << k as usize;
+                    let b = if k >= 4096 {
+                        m.alloc(Cell::Power(k))
+                    } else {
+                        m.bigint(y.clone()).unwrap()
+                    };
+                    let r = m.bit_op(Op::Mod, v, b).unwrap();
+                    assert_eq!(m.large(r).unwrap(), &value % &y, "s={s} k={k}");
+                }
+            }
+        }
+        // A power in the high limb does not suffice. Non-power and zero
+        // divisors must still use the ordinary natural-number rules.
+        for y in [BigUint::ZERO, (BigUint::ONE << 2048usize) + 1u32, mask(129)] {
+            let b = m.bigint(y.clone()).unwrap();
+            assert!(m.bit_op(Op::Mod, complement, b).is_none());
+            let got = m.op(Op::Mod, complement, b).unwrap();
+            let a = m.large(complement).unwrap();
+            let expected = if y == BigUint::ZERO { a } else { a % y };
+            assert_eq!(m.large(got).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn shifted_complement() {
         for i in [1, 31, 32, 63, 64, 65, 128, 147, 202] {
