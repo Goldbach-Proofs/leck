@@ -310,31 +310,30 @@ impl Check<'_> {
                 }
             }
             if !observed && self.budget == u64::MAX {
-                if self.scalar(a)
-                    && matches!(self.node(b), App(..) | Let(..) | Proj(..))
-                    && self.top(b) == 0
-                    && {
-                        observed = true;
-                        true
+                // A local in an unused field need not prevent a literal
+                // result. Only try an open term against a concrete numeral,
+                // at a primitive head. The machine uses a short probe and
+                // gets stuck if the value actually depends on the local.
+                let candidate = |t, other| {
+                    matches!(self.node(t), App(..) | Let(..) | Proj(..))
+                        && (self.top(t) == 0
+                            || (self.numeric(t) && matches!(self.node(other), Small(_))))
+                };
+                let side = if self.scalar(a) && candidate(b, a) {
+                    Some(&mut b)
+                } else if self.scalar(b) && candidate(a, b) {
+                    Some(&mut a)
+                } else {
+                    None
+                };
+                if let Some(t) = side {
+                    observed = true;
+                    if let Some(v) = self.compute(*t)?
+                        && v != *t
+                    {
+                        *t = v;
+                        continue;
                     }
-                    && let Some(v) = self.compute(b)?
-                    && v != b
-                {
-                    b = v;
-                    continue;
-                }
-                if self.scalar(b)
-                    && matches!(self.node(a), App(..) | Let(..) | Proj(..))
-                    && self.top(a) == 0
-                    && {
-                        observed = true;
-                        true
-                    }
-                    && let Some(v) = self.compute(a)?
-                    && v != a
-                {
-                    a = v;
-                    continue;
                 }
             }
             if self.trace
@@ -561,6 +560,36 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_operand_can_project_a_constant_without_forcing_a_local() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let pair = p.names.lookup("PProd").unwrap();
+        let levels = c.h.levels.lists.intern(&[1, 1]);
+        let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), levels));
+        let n = c.v(Small(32));
+        let data = c.apps(mk, &[nat, nat, n, x]);
+        let first = c.v(Proj(pair, 0, data));
+        let second = c.v(Proj(pair, 1, data));
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let sum = c.apps(add, &[first, n]);
+        let total = c.v(Small(64));
+        let different = c.v(Small(65));
+        assert_ne!(c.top(sum), 0);
+        assert!(c.eq(total, sum).unwrap());
+        assert_eq!(c.h.memo[sum as usize].delta, 0);
+        assert!(!c.eq(sum, different).unwrap());
+        let unknown = c.apps(add, &[second, n]);
+        assert_eq!(c.compute(unknown).unwrap(), None);
+        assert_eq!(c.h.memo[unknown as usize].wh, 0);
+        assert!(!c.eq(total, unknown).unwrap());
+    }
 
     #[test]
     fn nested_congruence_does_not_evaluate_a_discarded_branch() {

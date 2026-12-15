@@ -240,7 +240,7 @@ pub(super) struct Machine<'a> {
     // Results contain no cell IDs and survive collections. Both misses
     // and hits are local to the current immutable declaration prefix.
     selectors: Map<(Name, u32), Option<u32>>,
-    selecting: bool,
+    short_probe: bool,
     speculative: bool,
 }
 
@@ -294,7 +294,7 @@ impl<'a> Machine<'a> {
             operations: Map::default(),
             found: None,
             selectors: Map::default(),
-            selecting: false,
+            short_probe: false,
             speculative: false,
         }
     }
@@ -483,7 +483,7 @@ impl<'a> Machine<'a> {
                 return Some(self.num(n));
             }
         }
-        if self.selecting {
+        if self.short_probe {
             return None;
         }
         self.op_big(op, a, b)
@@ -639,7 +639,7 @@ impl<'a> Machine<'a> {
         envs: &mut Map<Env, T>,
         depth: usize,
     ) -> Option<T> {
-        if depth > 10000 {
+        if depth > 10000 || self.short_probe && (depth > 256 || self.cells.len() > 4096) {
             return None;
         }
         // Separate observations can share a scalar already reduced by the checker.
@@ -650,6 +650,7 @@ impl<'a> Machine<'a> {
             return Some(t);
         }
         let r = match c.node(v) {
+            Str(_) | Big(_) if self.short_probe => return None,
             Str(i) => self.string(i)?,
             Small(n) => self.num(n),
             Big(i) if i & ABS != 0 => self.alloc(Cell::Big(i)),
@@ -672,6 +673,9 @@ impl<'a> Machine<'a> {
                 let mut pending = Args::new();
                 let mut env = s.1;
                 while c.h.env[env as usize].slot != 0 && !envs.contains_key(&env) {
+                    if self.short_probe && pending.len() >= 4096 {
+                        return None;
+                    }
                     pending.push(env);
                     env = c.h.env[env as usize].jump[1]
                 }
@@ -1198,7 +1202,7 @@ impl<'a> Machine<'a> {
         }
         let scratch = Naturals::default();
         let mut trial = Machine::empty(self.p, self.prim, self.limit, &scratch, self.fetch);
-        trial.selecting = true;
+        trial.short_probe = true;
         trial.cells.extend([Cell::Empty, Cell::Empty]);
         trial.args.extend([NUM | index, 2, 1]);
         trial.drive::<false>(SYM | n, &mut Args::new(), false);
@@ -1246,11 +1250,11 @@ impl<'a> Machine<'a> {
         // continuation. Bound the distance between GC checks. Probes still
         // count every dispatch against their own small search budgets.
         const RUN: usize = 8;
-        let batch = !SYMBOLIC && !self.selecting && !probe;
+        let batch = !SYMBOLIC && !self.short_probe && !probe;
         let mut next = Atom(start);
         'run: loop {
             self.fuel += 1;
-            if self.selecting && (self.fuel > 2048 || self.cells.len() > 4096) {
+            if self.short_probe && (self.fuel > 2048 || self.cells.len() > 4096) {
                 return None;
             }
             if SYMBOLIC && (self.fuel > 128 || self.cells.len() > 1024 || self.big_bytes > 0) {
@@ -1275,7 +1279,7 @@ impl<'a> Machine<'a> {
                         BVAR => Atom(self.slot(env, b)?),
                         CONST => Atom(SYM | a),
                         APP => {
-                            if !SYMBOLIC && !self.selecting && self.args.len() == self.base {
+                            if !SYMBOLIC && !self.short_probe && self.args.len() == self.base {
                                 let left = self.p.expr(a);
                                 if left.tag() == APP
                                     && self.p.uses[left.a() as usize] == 0
@@ -1352,9 +1356,9 @@ impl<'a> Machine<'a> {
                             let v = self.suspend(self.p.lets[a as usize].1, env)?;
                             Code(b, self.alloc(Cell::Slot(v, env)))
                         }
-                        STR if !SYMBOLIC && !self.selecting => Atom(self.string(b)?),
+                        STR if !SYMBOLIC && !self.short_probe => Atom(self.string(b)?),
                         NAT if a == 0 => Atom(self.num(b as u64)),
-                        NAT if !self.selecting => Atom(
+                        NAT if !self.short_probe => Atom(
                             if let Some(k) = self.p.big[b as usize].load(self.fetch).ok()?.to_u64()
                             {
                                 self.num(k)
@@ -1450,7 +1454,7 @@ impl<'a> Machine<'a> {
                     } else {
                         match d.kind {
                             Kind::Def { rhs, .. } => {
-                                if !SYMBOLIC && !self.selecting && arity == 3 && d.params == 0 {
+                                if !SYMBOLIC && !self.short_probe && arity == 3 && d.params == 0 {
                                     if let Some(field) = self.selector(n, self.args[self.base]) {
                                         let record = self.deref(self.args[self.base + 1]);
                                         self.args.truncate(self.base);
@@ -1471,7 +1475,7 @@ impl<'a> Machine<'a> {
                                     }
                                 }
                                 if !SYMBOLIC
-                                    && !self.selecting
+                                    && !self.short_probe
                                     && d.params == 0
                                     && let Some((x, y)) = self.observed_args()
                                 {
@@ -1858,6 +1862,7 @@ impl Check<'_> {
         }
         let mut vm = Machine::new(self);
         vm.speculative = self.budget != u64::MAX;
+        vm.short_probe = self.top(v) != 0;
         let value = vm
             .input(self, v, &mut Map::default(), &mut Map::default(), 0)
             .and_then(|root| vm.run(root, &mut Args::new(), false));
