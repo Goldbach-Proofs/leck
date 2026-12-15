@@ -465,10 +465,11 @@ fn quotient_declarations_and_reductions() {
 
 #[test]
 fn quotient_validation_rejects_malformed_shapes() {
-    const QUOT: &str = include_str!("fixtures/quotient.ndjson");
+    // The mutations below remove whole declarations, including their newline.
+    let quot = include_str!("fixtures/quotient.ndjson").replace("\r\n", "\n");
     // Prefix up to and including each of the four Quot declarations so parallel
     // workers check the mutated declaration itself instead of racing on a later one.
-    let prefix = QUOT
+    let prefix = quot
         .split_once(r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":28"#)
         .unwrap()
         .0;

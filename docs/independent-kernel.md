@@ -144,10 +144,12 @@ artifact records individual verdicts, timings and input digests.
 - An `either` case permits acceptance or rejection. Timeouts, crashes,
   unsupported inputs and missing cases fail the run.
 
-For a benchmark on the build machine, select the host CPU in `RUSTFLAGS`.
+The Arena script builds only `leck-kernel` with Malachite in a separate
+output directory. Local builds target the host CPU. The CI workflow clears
+`RUSTFLAGS` for a portable build. To train a profile on Init, run
 
 ```sh
-RUSTFLAGS="-Ctarget-cpu=native" bash scripts/arena/build.sh --train-init
+bash scripts/arena/build.sh --train-init
 ```
 
 Run the command from the repository root with Lean 4.36.0 installed.
@@ -157,17 +159,16 @@ and trains the checker on this file alone. The binary is written to
 The build needs a matching `llvm-profdata` from Rust's `llvm-tools-preview`
 or on `PATH`. The resulting binary has no Lean runtime dependency.
 
-To reproduce the Mathlib job on x86-64-v3 Linux, install Python 3.12+,
+To reproduce the Mathlib job on x86-64 Linux, install Python 3.12+,
 GNU time, `perf` and Rust with `llvm-tools-preview`. The generator uses
 `venv` and Git and installs Elan if needed. Pick an empty directory for the
 Arena checkout. A VM without hardware counters also needs Valgrind.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.100.1
-rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+rustup component add llvm-tools-preview
 arena=$(mktemp -d)
 bash scripts/arena/exports.sh mathlib "$arena"
-RUSTFLAGS="-Ctarget-cpu=x86-64-v3" bash scripts/arena/build.sh "$arena/_build/tests/init.ndjson"
+RUSTFLAGS="" bash scripts/arena/build.sh "$arena/_build/tests/init.ndjson"
 python3 scripts/arena/run.py mathlib --exports "$arena/_build/tests" --estimate \
   --binary kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel
 ```

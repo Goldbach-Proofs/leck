@@ -3,9 +3,9 @@ name: Lean Kernel Arena
 on:
   push:
     branches: [main, 'feature/**']
-    paths: ['kernel/**', 'scripts/arena/**', '.github/workflows/arena.yml']
+    paths: ['rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'kernel/**', 'scripts/arena/**', '.github/workflows/arena.yml']
   pull_request:
-    paths: ['kernel/**', 'scripts/arena/**', '.github/workflows/arena.yml']
+    paths: ['rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'kernel/**', 'scripts/arena/**', '.github/workflows/arena.yml']
   workflow_dispatch:
     inputs:
       full:
@@ -32,7 +32,6 @@ jobs:
         suite: ${{ fromJSON(inputs.full && '["small","mathlib","core","cedar","con-leche","cslib","navier-stokes-euler","reachability"]' || '["small","mathlib"]') }}
     env:
       SUITE: ${{ matrix.suite }}
-      RUSTUP_TOOLCHAIN: 1.100.1
       BINARY: kernel/target/arena/x86_64-unknown-linux-gnu/release/leck-kernel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,7 +41,9 @@ jobs:
       - name: Check the harness and install the Rust toolchain
         run: |
           python3 -m unittest discover -s scripts/arena -v
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+          rustup toolchain install --no-self-update
+          rustup component add llvm-tools-preview
+          rustc --version
 
       - name: Restore the pinned test inputs
         id: inputs
@@ -67,8 +68,8 @@ jobs:
 
       - name: Build the standalone kernel
         env:
-          # Keep code generation comparable across runners, including Cachegrind.
-          RUSTFLAGS: -Ctarget-cpu=x86-64-v3
+          # Use the portable CPU target for CI, including Cachegrind.
+          RUSTFLAGS: ""
         run: |
           if [[ "$SUITE" == mathlib ]]; then
             bash scripts/arena/build.sh .arena/_build/tests/init.ndjson

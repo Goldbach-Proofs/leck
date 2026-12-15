@@ -1,5 +1,13 @@
 # Installing Leck
 
+For the fastest Rust replay, [build on the target machine](#project-verifier-from-source).
+Use a [release archive](#release-archives) for a mixed fleet or a quick trial.
+Both include the CLI, the Lean worker and the standalone Rust checker.
+
+Both Rust packages support Rust **1.99** and newer. With [rustup](https://rustup.rs/),
+this checkout selects the exact compiler in `rust-toolchain.toml` for local builds,
+CI and releases.
+
 ## Standalone Rust checker
 
 The [release archives](#release-archives) include `leck-kernel` starting with
@@ -7,20 +15,19 @@ v0.5.0. Run `./bin/leck-kernel --stats examples/pair-eta.ndjson` from the
 unpacked directory. Checking a Lean NDJSON export needs no Lean, Lake or Leck
 worker at runtime.
 
-To build just the checker from source, install Rust 1.89 or newer and a C
+To build just the checker from source, install Rust and a C
 compiler for the allocator, then run these commands from the repository root.
 
 ```sh
-cargo install --locked --path kernel
+cargo install --locked --path kernel --features malachite
 leck-kernel --help
 ```
 
-The default build uses Dashu. Add `--features malachite` to select the same
-large-integer arithmetic as the Arena workflow. See [relinking and licenses](redistribution.md).
+Omit `--features malachite` to use Dashu. See [relinking and licenses](redistribution.md).
 
 ## Project verifier from source
 
-Install Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan). Select the repository's
+Install Rust, a C compiler and [Elan](https://github.com/leanprover/elan). Select the repository's
 [Lean toolchain](../lean-toolchain) in the project you plan to check.
 Build the CLI and worker from the same revision. On Linux and macOS, run
 the installer from the repository root.
@@ -38,13 +45,56 @@ separate directories.
 
 ```powershell
 lake build leck-worker
-cargo build --release --locked
-cargo build --release --locked --manifest-path kernel/Cargo.toml
+cargo build --release --locked --features malachite
 $env:LECK_WORKER = (Resolve-Path -LiteralPath .\.lake\build\bin\leck-worker.exe).Path
-$env:PATH = "$PWD\target\release;$PWD\kernel\target\release;$env:PATH"
+$env:PATH = "$PWD\target\release;$env:PATH"
 leck --version
 leck-kernel --version
 ```
+
+## Build options
+
+From the repository root, `cargo build --release` builds both `leck` and
+`leck-kernel` in `target/release/`. Add `-p leck-kernel` for just the
+standalone checker. Both packages share a version, one `Cargo.lock` and
+the same release profile. Lake builds the Lean worker separately.
+
+| Build | CPU | Large integers |
+| --- | --- | --- |
+| `cargo build --release` | Build host | Dashu |
+| `cargo build --release --features malachite` or `./scripts/install.sh` | Build host | Malachite |
+| [Release archive](#release-archives) | Platform baseline | Malachite |
+
+The CLI embeds the Rust kernel. Rebuilding only `leck-kernel` affects the
+standalone export checker. Rebuild `leck` to speed up `verify`, `inspect`
+and `match` with `LECK_KERNEL=independent`. The default project backend
+remains Lean's official kernel.
+
+The repository's `.cargo/config.toml` selects
+[`target-cpu=native`](https://doc.rust-lang.org/rustc/codegen-options/index.html#target-cpu)
+for Rust code and its dependencies. A consuming SDK project controls
+its own build flags. Explicit [Cargo rustflags](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags)
+override the checkout default. Set `RUSTFLAGS=""` for a portable local
+build or when cross-compiling with Cargo. Unset `CARGO_ENCODED_RUSTFLAGS` first if set.
+
+For CI workers, install once per host or group of identical CPUs. Use a
+fresh build directory if you move the checkout to a different CPU. Keep
+the matching Lean worker with the CLI.
+
+### Building a release archive
+
+The [release workflow](https://github.com/Goldbach-Proofs/leck/blob/main/.github/workflows/release.yml) runs the same
+packager and smoke tests on Linux, macOS and Windows. To run them locally
+with Python 3.12+ from the repository root, use
+
+```sh
+python3 scripts/dist.py dist
+python3 scripts/test-dist.py dist
+```
+
+The installer builds under `target/install/`. Packaging builds both Rust
+binaries under `target/dist/` with the platform's default CPU flags.
+The archive includes [licenses and offline rebuild sources](redistribution.md).
 
 ## Release archives
 

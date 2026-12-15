@@ -16,8 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         run: |
-          rustup toolchain install 1.89.0 --profile minimal --component rustfmt,clippy
-          rustup override set 1.89.0
+          rustup toolchain install --no-self-update
+          rustc --version
       - name: Install the pinned Lean toolchain
         run: |
           curl --fail --silent --show-error --location https://raw.githubusercontent.com/leanprover/elan/v4.1.2/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
@@ -51,8 +51,8 @@ jobs:
       - name: Install Rust
         shell: bash
         run: |
-          rustup toolchain install 1.89.0 --profile minimal --component clippy
-          rustup override set 1.89.0
+          rustup toolchain install --no-self-update
+          rustc --version
       - name: Install the pinned Lean toolchain (Unix)
         if: runner.os != 'Windows'
         shell: bash

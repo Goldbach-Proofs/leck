@@ -4,9 +4,11 @@ set -euo pipefail
 target=$(rustc -vV | sed -n 's/^host: //p')
 dest="$PWD/kernel/target/arena"
 binary="$dest/$target/release/leck-kernel"
-build=(cargo build --manifest-path kernel/Cargo.toml --bin leck-kernel --locked --release
-       --features malachite --target "$target" --target-dir "$dest")
-# Leave CPU selection to the caller. Use the same flags in both PGO passes.
+build=(cargo build --release --locked --features malachite -p leck-kernel
+       --target "$target" --target-dir "$dest")
+# Setting RUSTFLAGS overrides the checkout's Cargo defaults. Preserve the
+# local CPU default unless the benchmark host specifies its own flags.
+: "${RUSTFLAGS=-Ctarget-cpu=native}"
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Csymbol-mangling-version=v0"
 if [[ $# == 0 ]]; then
     "${build[@]}"

@@ -153,6 +153,23 @@ mod tests {
     }
 
     #[test]
+    fn dense_products_across_fft_boundaries() {
+        // Malachite 0.14 switches algorithms near 389 and 1000 64-bit limbs.
+        // Force long carries and derive each result using only shifts and subtraction.
+        super::super::on_worker_stack(|| {
+            for limbs in [388usize, 389, 390, 999, 1000, 1001] {
+                let bits = limbs * 64;
+                let x = (BigUint::ONE << bits) - 1u32;
+                for k in [bits - 1, bits, bits + 1] {
+                    let y = (BigUint::ONE << k) - 1u32;
+                    let expected = (&x << k) - &x;
+                    assert!(multiply(&x, &y) == expected, "{bits} by {k} bits");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn same_results_across_digit_boundaries() {
         super::super::on_worker_stack(|| {
             for bits in [

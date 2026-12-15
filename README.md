@@ -41,7 +41,9 @@ You can [create your own export](docs/independent-kernel.md#check-a-lean-export)
 
 ## Install
 
-Starting with v0.5.0, each [release](https://github.com/Goldbach-Proofs/leck/releases/latest) includes `leck`, `leck-worker` and `leck-kernel`. Use the [prebuilt binaries](#release-archives) or build from source. For a source build on Linux or macOS, install Rust 1.89+, a C compiler and [Elan](https://github.com/leanprover/elan), then run the following commands from the repository root. [Windows source build](docs/install.md#project-verifier-from-source)
+**For the best performance with the Rust kernel, build Leck on the machine that will run it.** The installer tunes both `leck` and `leck-kernel` for that CPU. Use a [release archive](#release-archives) when one binary must run on different CPUs.
+
+On Linux or macOS, install [rustup](https://rustup.rs/), a C compiler and [Elan](https://github.com/leanprover/elan). Leck requires Rust 1.99 or newer. From the repository root, run the following commands. [Windows source build](docs/install.md#project-verifier-from-source)
 
 ```sh
 ./scripts/install.sh "$HOME/.local"
@@ -50,9 +52,11 @@ leck --version
 leck-kernel --version
 ```
 
+The installer and release archives use [Malachite](docs/redistribution.md) for large integers. Plain Cargo builds use Dashu. To use the Rust kernel for project verification, set `LECK_KERNEL=independent`. [Build options](docs/install.md#build-options)
+
 ### Release archives
 
-Download the archive for your platform (`x86_64-unknown-linux-gnu.tar.gz`, `x86_64-pc-windows-msvc.zip`, or `aarch64-apple-darwin.tar.gz`) together with its `.sha256` file into an empty directory. For project verification, select Lean **4.36.0** via Elan. The standalone checker can run on its own. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/latest) · [Pinned Lean toolchain](lean-toolchain)
+Starting with v0.5.0, each archive includes `leck`, `leck-worker` and `leck-kernel`. Download the archive for your platform (`x86_64-unknown-linux-gnu.tar.gz`, `x86_64-pc-windows-msvc.zip`, or `aarch64-apple-darwin.tar.gz`) together with its `.sha256` file into an empty directory. For project verification, select Lean **4.36.0** via Elan. The standalone checker can run on its own. [Release downloads](https://github.com/Goldbach-Proofs/leck/releases/latest) · [Pinned Lean toolchain](lean-toolchain)
 
 #### Linux and macOS
 
@@ -83,12 +87,6 @@ $env:PATH = "$((Resolve-Path .\leck\leck-v*\bin).Path);$env:PATH"
 leck --version
 leck-kernel --version
 ```
-
-### Build options
-
-Release archives for all three platforms are built and verified automatically by `.github/workflows/release.yml` via `python3 scripts/dist.py` and `python3 scripts/test-dist.py`.
-
-Release builds from this revision include Malachite (LGPL-3.0-only) for large integers in the experimental Rust kernel, plus the licenses and offline rebuild sources. Ordinary Cargo builds use Dashu. Choose `cargo build --release --locked --features malachite` to match the packaged arithmetic backend. [Components and relinking](docs/redistribution.md)
 
 ## Usage
 

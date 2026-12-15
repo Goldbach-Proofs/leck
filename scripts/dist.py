@@ -80,9 +80,6 @@ def write_zip(tree: Path, archive: Path):
             zf.writestr(zi, p.read_bytes())
 
 
-# This feature is a property of our binary distribution. Cargo's default
-# features stay empty for library users and ordinary local builds.
-RELEASE_FEATURES = "malachite"
 MALACHITE = {"malachite-base", "malachite-nz"}
 
 
@@ -92,7 +89,7 @@ def archive_sources(tree: Path, crates: dict[str, str]):
         raise RuntimeError(f"unexpected Malachite dependency set: {crates}")
     source = tree.parent / "source"
     source.mkdir()
-    for name in ("Cargo.lock", "Cargo.toml", "kernel/Cargo.lock", "kernel/Cargo.toml",
+    for name in ("Cargo.lock", "Cargo.toml", "kernel/Cargo.toml",
                  "LICENSE", "README.md", "lean-toolchain", "lakefile.toml", "lake-manifest.json",
                  "lean/native/lake-manifest.json", "lean/native/nat_bytes.c",
                  "scripts/dist.py", "scripts/test-dist.py", "docs/redistribution.md",
@@ -109,7 +106,7 @@ def archive_sources(tree: Path, crates: dict[str, str]):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
     shutil.copytree(ROOT / "licenses", source / "licenses")
-    subprocess.run(["cargo", "vendor", "--locked", "--sync", "kernel/Cargo.toml",
+    subprocess.run(["cargo", "vendor", "--locked",
                     "--versioned-dirs", "--respect-source-config",
                     str(source / "vendor")], cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
     config = source / ".cargo"
@@ -159,16 +156,19 @@ def crate_notices(notices: Path, packages: list[dict]) -> dict[str, str]:
 
 def package(dest):
     triple, exe, fmt = detect_target()
-    # The CLI links the kernel library. The standalone binary has its own
-    # manifest, lockfile and release profile. Cover both dependency graphs.
-    packages = {}
-    for manifest in ("Cargo.toml", "kernel/Cargo.toml"):
-        options = ["--manifest-path", manifest, "--locked", "--features", RELEASE_FEATURES]
-        metadata = json.loads(output("cargo", "metadata", "--format-version", "1",
-                                     "--filter-platform", triple, *options))
-        packages.update((p["id"], p) for p in metadata["packages"])
-        subprocess.run(["cargo", "build", "--release", *options], cwd=ROOT, check=True)
-    project = next(p for p in packages.values() if Path(p["manifest_path"]).resolve() == (ROOT / "Cargo.toml").resolve())
+    # Cargo gives the encoded flags precedence over RUSTFLAGS and the checkout's
+    # native CPU setting. Use rustc's portable target defaults for both binaries.
+    portable = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="", RUSTFLAGS="")
+    # Do not pick up a binary from a previous install or an SDK build.
+    dist_target = ROOT / "target" / "dist"
+    binaries = dist_target / triple / "release"
+    options = ["--locked", "--features", "malachite"]
+    metadata = json.loads(output("cargo", "metadata", "--format-version", "1",
+                                 "--filter-platform", triple, *options, env=portable))
+    packages = metadata["packages"]
+    project = next(p for p in packages if p["name"] == "leck" and p["id"] in metadata["workspace_members"])
+    subprocess.run(["cargo", "build", "--release", *options, "--target", triple,
+                    "--target-dir", str(dist_target)], cwd=ROOT, env=portable, check=True)
     version = project["version"]
     archive_stem = f"leck-v{version}-{triple}"
     subprocess.run(["lake", "build", "leck-worker"], cwd=ROOT, check=True)
@@ -176,8 +176,8 @@ def package(dest):
     with tempfile.TemporaryDirectory() as work:
         tree = Path(work) / archive_stem
         (tree / "bin").mkdir(parents=True)
-        for file in (ROOT / f"target/release/leck{exe}", ROOT / f".lake/build/bin/leck-worker{exe}",
-                     ROOT / f"kernel/target/release/leck-kernel{exe}"):
+        for file in (binaries / f"leck{exe}", ROOT / f".lake/build/bin/leck-worker{exe}",
+                     binaries / f"leck-kernel{exe}"):
             target = tree / "bin" / file.name
             shutil.copy2(file, target)
             strip_binary(target)
@@ -236,7 +236,7 @@ def package(dest):
             src_r = rust / name
             if src_r.is_file():
                 shutil.copy2(src_r, notices / "rust" / name)
-        crates = crate_notices(notices, list(packages.values()))
+        crates = crate_notices(notices, packages)
         shutil.copy2(ROOT / "docs/redistribution.md", tree / "THIRD-PARTY.md")
         archive_sources(tree, crates)
         dest.mkdir(parents=True, exist_ok=True)

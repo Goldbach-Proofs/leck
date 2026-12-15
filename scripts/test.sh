@@ -3,12 +3,10 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo fmt --manifest-path kernel/Cargo.toml -- --check
-cargo clippy --locked --manifest-path kernel/Cargo.toml --all-targets --all-features -- -D warnings
-cargo test --locked --manifest-path kernel/Cargo.toml --features worker
-cargo test --locked --manifest-path kernel/Cargo.toml --features worker,malachite
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace
+cargo test --locked -p leck-kernel --features worker,malachite
 cargo build --locked --bins --example judge
 lake build leck-worker Leck:shared
 sh scripts/test-nat-export.sh
@@ -20,4 +18,15 @@ python3 tests/goal.py
 python3 tests/public_api.py
 python3 tests/concurrency.py
 python3 scripts/benchmark.py --binary "$LECK_BIN" --runs 1 --depth 8 --require-overlap
-python3 "$root/scripts/test-dist.py"
+# Exercise the installed pair before building a portable archive in the same checkout.
+(
+    prefix=$(mktemp -d)
+    trap 'rm -rf -- "$prefix"' EXIT
+    unset LECK_WORKER
+    ./scripts/install.sh "$prefix"
+    "$prefix/bin/leck-kernel" -j 2 kernel/src/input/fixtures/pair-eta.ndjson
+    cd examples/specification
+    LECK_KERNEL=independent "$prefix/bin/leck" match +Lab.Proof --theorem Lab.answer \
+        --expect expected.txt --context +Lab.Spec --artifact-dir "$prefix/store"
+)
+sh "$root/scripts/test-dist.sh"

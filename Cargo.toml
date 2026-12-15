@@ -1,11 +1,24 @@
-[package]
-name = "leck"
+[workspace]
+members = ["kernel"]
+default-members = [".", "kernel"]
+resolver = "3"
+
+[workspace.package]
 version = "0.5.1"
 edition = "2024"
-rust-version = "1.89"
-description = "Incremental kernel verification for Lean 4"
+rust-version = "1.99"
 license = "Apache-2.0"
 repository = "https://github.com/Goldbach-Proofs/leck"
+
+[package]
+name = "leck"
+default-run = "leck"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Incremental kernel verification for Lean 4"
+license.workspace = true
+repository.workspace = true
 
 [features]
 malachite = ["leck-kernel/malachite"]
@@ -21,3 +34,13 @@ tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.bench-dev]
+inherits = "release"
+lto = "off"
+codegen-units = 8
+debug = "line-tables-only"

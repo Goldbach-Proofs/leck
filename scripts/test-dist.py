@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from dist import MALACHITE, detect_target, package  # noqa: E402
+from dist import MALACHITE, detect_target, package, worker_env  # noqa: E402
 
 
 def check_source_bundle(package_dir: Path, scratch: Path) -> None:
@@ -24,20 +24,18 @@ def check_source_bundle(package_dir: Path, scratch: Path) -> None:
         bundle.extractall(scratch, filter="data")
     source = scratch / "source"
     assert not list((source / "lean").rglob(".lake"))
-    for file in ("Cargo.lock", "kernel/Cargo.lock", "src/main.rs", "kernel/src/main.rs",
+    assert not (source / "kernel/Cargo.lock").exists()
+    for file in ("Cargo.lock", "Cargo.toml", "kernel/Cargo.toml", "src/main.rs", "kernel/src/main.rs",
                  "kernel/src/lib.rs", "kernel/src/check/arithmetic.rs",
                  "lean/native/lakefile.lean", "lean/native/lake-manifest.json", "lean/native/nat_bytes.c"):
         assert (source / file).read_bytes() == (ROOT / file).read_bytes()
     args = ["cargo", "metadata", "--offline", "--features", "malachite", "--format-version", "1"]
-    manifests = ["Cargo.toml", "kernel/Cargo.toml"]
-    vendor = {}
-    for manifest in manifests:
-        locked = json.loads(subprocess.check_output(
-            [*args, "--locked", "--manifest-path", manifest], cwd=source,
-        ))
-        crates = {p["name"]: p["version"] for p in locked["packages"] if p["name"] in MALACHITE}
-        assert set(crates) == MALACHITE and (not vendor or crates == vendor), (manifest, crates)
-        vendor = crates
+    locked = json.loads(subprocess.check_output([*args, "--locked"], cwd=source))
+    members = {p["name"]: p["version"] for p in locked["packages"]
+               if p["id"] in locked["workspace_default_members"]}
+    assert set(members) == {"leck", "leck-kernel"} and len(set(members.values())) == 1, members
+    vendor = {p["name"]: p["version"] for p in locked["packages"] if p["name"] in MALACHITE}
+    assert set(vendor) == MALACHITE, vendor
     for name, version in vendor.items():
         folder = f"{name}-{version}"
         for text in ("LGPL-3.0.txt", "GPL-3.0.txt"):
@@ -45,19 +43,16 @@ def check_source_bundle(package_dir: Path, scratch: Path) -> None:
             assert license_file.read_bytes() == (ROOT / "licenses" / text).read_bytes()
         with (source / "vendor" / folder / "src/lib.rs").open("a", encoding="utf-8") as f:
             f.write("\n// Local change for the relinking test.\n")
-    for manifest in manifests:
-        editable = json.loads(subprocess.check_output(
-            [*args, "--config", ".cargo/relink.toml", "--manifest-path", manifest], cwd=source,
-        ))
-        patched = [p for p in editable["packages"] if p["name"] in MALACHITE]
-        assert {p["name"] for p in patched} == MALACHITE
-        for pkg in patched:
-            name = pkg["name"]
-            expected = source / "vendor" / f"{name}-{vendor[name]}" / "Cargo.toml"
-            # macOS can expose the same temporary directory via /var and /private/var.
-            assert pkg["source"] is None and expected.samefile(pkg["manifest_path"]), (
-                manifest, pkg["source"], pkg["manifest_path"], expected,
-            )
+    editable = json.loads(subprocess.check_output([*args, "--config", ".cargo/relink.toml"], cwd=source))
+    patched = [p for p in editable["packages"] if p["name"] in MALACHITE]
+    assert {p["name"] for p in patched} == MALACHITE
+    for pkg in patched:
+        name = pkg["name"]
+        expected = source / "vendor" / f"{name}-{vendor[name]}" / "Cargo.toml"
+        # macOS can expose the same directory via /var and /private/var.
+        assert pkg["source"] is None and expected.samefile(pkg["manifest_path"]), (
+            name, pkg["source"], pkg["manifest_path"], expected,
+        )
 
 
 def check_standalone(package_dir: Path, scratch: Path, exe: str, version: str) -> None:
@@ -84,7 +79,7 @@ def check_standalone(package_dir: Path, scratch: Path, exe: str, version: str) -
 
 def verify(assets_dir: Path | None) -> None:
     triple, exe, fmt = detect_target()
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     stem = f"leck-v{version}-{triple}"
     archive_name = f"{stem}.{fmt}"
 
@@ -121,6 +116,13 @@ def verify(assets_dir: Path | None) -> None:
         env["XDG_CACHE_HOME"] = str(scratch / "cache")
         env.pop("LECK_WORKER", None)
         env.pop("LECK_KERNEL", None)
+
+        worker_version = subprocess.check_output(
+            [str(bin_dir / f"leck-worker{exe}"), "version"], env=worker_env(), text=True, cwd=ROOT,
+        ).strip()
+        assert worker_version == subprocess.check_output(
+            ["lean", "--githash"], cwd=ROOT, text=True, env=env,
+        ).strip(), "worker and pinned Lean versions differ"
 
         got_ver = subprocess.check_output([str(leck_bin), "--version"], text=True, env=env).strip()
         assert got_ver == f"leck {version}", f"unexpected version: {got_ver}"
