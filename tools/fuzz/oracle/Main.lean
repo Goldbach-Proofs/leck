@@ -75,7 +75,41 @@ private def checkStructuralMetadata
         throw <| IO.userError s!"Recursor metadata mismatch on: {n}"
     | _ => pure ()
 
-private def checkPayload (bytes : ByteArray) : IO Json := do
+private def normLevel : Level → Level
+  | .zero => .zero
+  | .param n => .param n
+  | .mvar id => .mvar id
+  | .succ u => (Level.succ (normLevel u)).normalize
+  | .max a b => (Level.max (normLevel a) (normLevel b)).normalize
+  | .imax a b => (Level.imax (normLevel a) (normLevel b)).normalize
+
+private def normExpr : Expr → Expr
+  | .sort u => .sort (normLevel u)
+  | .const n us => .const n (us.map normLevel)
+  | .app f a => .app (normExpr f) (normExpr a)
+  | .lam n d b bi => .lam n (normExpr d) (normExpr b) bi
+  | .forallE n d b bi => .forallE n (normExpr d) (normExpr b) bi
+  | .letE n t v b nd => .letE n (normExpr t) (normExpr v) (normExpr b) nd
+  | .mdata d e => .mdata d (normExpr e)
+  | .proj n i s => .proj n i (normExpr s)
+  | e => e
+
+private def normConstInfo : ConstantInfo → ConstantInfo
+  | .axiomInfo v => .axiomInfo { v with type := normExpr v.type }
+  | .defnInfo v => .defnInfo { v with type := normExpr v.type, value := normExpr v.value }
+  | .thmInfo v => .thmInfo { v with type := normExpr v.type, value := normExpr v.value }
+  | .opaqueInfo v => .opaqueInfo { v with type := normExpr v.type, value := normExpr v.value }
+  | .quotInfo v => .quotInfo { v with type := normExpr v.type }
+  | .inductInfo v => .inductInfo { v with type := normExpr v.type }
+  | .ctorInfo v => .ctorInfo { v with type := normExpr v.type }
+  | .recInfo v =>
+    .recInfo {
+      v with
+      type := normExpr v.type
+      rules := v.rules.map fun r => { r with rhs := normExpr r.rhs }
+    }
+
+private def checkPayload (bytes : ByteArray) (normalizeLevels : Bool) : IO Json := do
   let bufRef ← IO.mkRef ({ data := bytes, pos := 0 } : IO.FS.Stream.Buffer)
   let memStream := IO.FS.Stream.ofBuffer bufRef
   let exportEnv ←
@@ -87,7 +121,11 @@ private def checkPayload (bytes : ByteArray) : IO Json := do
         ("stage", Json.str "parse"),
         ("error", Json.str (toString e))
       ]
-  let origConstMap := exportEnv.constMap
+  let origConstMap :=
+    if normalizeLevels then
+      exportEnv.constMap.fold (init := {}) fun acc k v => acc.insert k (normConstInfo v)
+    else
+      exportEnv.constMap
   try
     checkSafeOnly origConstMap
   catch e =>
@@ -136,8 +174,10 @@ def main : IO UInt32 := do
     else if line == "PING" then
       stdout.putStrLn (Json.mkObj [("status", Json.str "pong")]).compress
       stdout.flush
-    else if line.startsWith "CASE " then
-      let lenStr := (line.drop 5).toString
+    else if line.startsWith "CASE " || line.startsWith "CASE_NORM " then
+      let normalizeLevels := line.startsWith "CASE_NORM "
+      let prefixLen := if normalizeLevels then 10 else 5
+      let lenStr := (line.drop prefixLen).toString
       let some len := lenStr.toNat? | do
         stdout.putStrLn (Json.mkObj [
           ("status", Json.str "protocol_error"),
@@ -146,7 +186,7 @@ def main : IO UInt32 := do
         stdout.flush
         return 2
       let bytes ← readExact stdin len
-      let resp ← checkPayload bytes
+      let resp ← checkPayload bytes normalizeLevels
       stdout.putStrLn resp.compress
       stdout.flush
     else if line.isEmpty then

@@ -363,6 +363,17 @@ impl OfficialOracle {
     }
 
     pub fn check(&mut self, ndjson: &[u8]) -> CheckOutcome {
+        self.check_cmd("CASE", ndjson)
+    }
+
+    /// Re-check with Lean's `Level.normalize` applied after parsing (used strictly as a
+    /// second-pass filter on `oracle=rejected, leck=accepted` to distinguish Lean 4.36.0's
+    /// `LeanExport.Parse` missing `imax` normalization from genuine `leck-kernel` P0 bugs).
+    pub fn check_normalized(&mut self, ndjson: &[u8]) -> CheckOutcome {
+        self.check_cmd("CASE_NORM", ndjson)
+    }
+
+    fn check_cmd(&mut self, cmd: &str, ndjson: &[u8]) -> CheckOutcome {
         self.total_cases += 1;
         // Allow one transparent retry if the pipe broke right before sending a new case.
         for attempt in 0..2 {
@@ -373,7 +384,7 @@ impl OfficialOracle {
             }
             let live = self.live.as_mut().unwrap();
             let write_res = (|| -> io::Result<()> {
-                writeln!(live.stdin, "CASE {}", ndjson.len())?;
+                writeln!(live.stdin, "{cmd} {}", ndjson.len())?;
                 live.stdin.write_all(ndjson)?;
                 live.stdin.flush()
             })();

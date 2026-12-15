@@ -55,9 +55,9 @@ tools/fuzz/target/release/leck-fuzz run \
 
 ## Severity buckets & shrinking
 
-Findings are deduplicated by normalized error signature and saved under `--out`:
-- `P0_false_accept/`: Official kernel rejected while `leck-kernel` accepted, or `compute=on` accepted while `compute=off` / GC rejected. Automatically declaration-shrunk to `minimal.ndjson`.
-- `P1_false_reject/`: Official kernel accepted while `leck-kernel` rejected or returned `Unsupported` (excluding intentional `kernel/src/prelude.rs` primitive-pin rejections). Automatically declaration-shrunk to `minimal.ndjson`.
-- `P2_crash_timeout/`: Panic, crash, abort, timeout, or parallel nondeterminism in either `leck-kernel` or the official oracle.
+Findings are saved under `--out`:
+- `P0_false_accept/`: Official kernel rejected while `leck-kernel` accepted (after second-pass `CASE_NORM` level-normalization verification to filter out Lean 4.36.0's `LeanExport.Parse` missing `imax` normalization), or `compute=on` accepted while `compute=off` / GC rejected (explicit 3-state matching so `compute=off` returning `Unsupported` is counted separately rather than misclassified as P0). P0 findings are **always declaration-shrunk first** and deduplicated strictly by the SHA-256 of their canonical `minimal.ndjson` so distinct soundness bugs are never collapsed by generic error lines.
+- `P1_false_reject/`: Official kernel accepted while `leck-kernel` rejected or returned `Unsupported` (excluding intentional `kernel/src/prelude.rs` primitive-pin rejections), or `compute=on` rejected/declined while `compute=off` accepted. Automatically declaration-shrunk to `minimal.ndjson`.
+- `P2_crash_timeout/`: Panic, crash, abort, timeout, GC `Unsupported` divergence, or `-j 1` vs `-j N` parallel nondeterminism (checked on both Layer 1 and Layer 2).
 
 Each finding directory contains `original.ndjson`, `minimal.ndjson` (for P0/P1), and `report.json`.

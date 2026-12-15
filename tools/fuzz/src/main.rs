@@ -2,15 +2,18 @@
 //!
 //! Layers:
 //! - Layer 1 (`layer1`): Targeted well-typed generator for `compute.rs`, `gc.rs`, `digits.rs`,
-//!   `bits.rs`, `List`/`ite` shortcuts, and `Check::separated`, running in-process `compute=on`
-//!   vs `compute=off` + low-threshold high-frequency GC + large-heap-path GC + `-j 4` self-diff
+//!   `bits.rs`, `List`/`ite` shortcuts, and `Check::separated`, running `compute=on` vs
+//!   `compute=off` + low-threshold high-frequency GC + large-heap-path GC + `-j N` self-diff
 //!   and official Lean 4.36.0 oracle comparison.
 //! - Layer 2 (`layer2`): Seed-based near-well-typed semantic mutator across universe levels,
 //!   closures, inductives, positivity, projections, quotients, hints, and proofs against the
-//!   persistent official Lean 4.36.0 oracle and isolated `leck-kernel` worker.
+//!   persistent official Lean 4.36.0 oracle and isolated `leck-kernel` worker (including `-j N`
+//!   concurrent cross-checking).
 //!
 //! Findings are bucketed into `P0_false_accept`, `P1_false_reject`, and `P2_crash_timeout`,
-//! with declaration-level shrinking for P0 and P1.
+//! with declaration-level shrinking for P0 and P1. P0 findings are always shrunk before
+//! deduplication (by canonical minimal NDJSON hash) so distinct soundness bugs are never
+//! collapsed by generic error lines.
 #![forbid(unsafe_code)]
 
 mod bucket;
@@ -21,7 +24,9 @@ mod rng;
 mod runner;
 mod shrink;
 
-use bucket::{ArtifactStore, Bucket, classify_self_diff, classify_vs_oracle};
+use bucket::{
+    ArtifactStore, Bucket, SelfDiffClass, classify_parallel, classify_self_diff, classify_vs_oracle,
+};
 use layer1::{FULL_PRELUDE_ROOTS, PreludeCapabilities};
 use ndjson::ExportDoc;
 use rng::Rng;
@@ -88,6 +93,7 @@ struct CampaignSummary {
     elapsed_ms: u64,
     layer1_cases: u64,
     layer2_cases: u64,
+    layer2_parallel_checks: u64,
     oracle_cases: u64,
     oracle_restarts: u64,
     leck_worker_restarts: u64,
@@ -97,6 +103,8 @@ struct CampaignSummary {
     separated_hits: u64,
     low_gc_collections: u64,
     large_gc_collections: u64,
+    compute_off_unsupported: u64,
+    known_oracle_level_norm_diffs: u64,
     p0_hits: u64,
     p1_hits: u64,
     p2_hits: u64,
@@ -122,7 +130,7 @@ USAGE:
       --timeout-ms <MS>        Per-case timeout for oracle & isolated worker (default: 5000)
       --gc-threshold <N>       Low-threshold GC cell trigger for Layer 1 (default: 32)
       --gc-byte-target <N>     Low-threshold GC big-int byte trigger (default: 512)
-      --jobs <N>               Parallel job count for multi-thread cross-check (default: 4)
+      --jobs <N>               Parallel job count for multi-thread cross-check in L1 & L2 (default: 4)
       --oracle-every <K>       In Layer 1, call official oracle every K cases (default: 1)
       --shrink-evals <N>       Max evaluations during P0/P1 declaration shrinking (default: 200)
       --in-process-layer1      Run Layer 1 self-diff in-process without per-case timeout isolation
@@ -190,6 +198,33 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+/// Check `leck` vs `oracle` with second-pass `CASE_NORM` verification on potential P0s.
+/// Returns `Ok(None)` when they agree or when `CASE_NORM` confirms official Lean only rejected
+/// due to un-normalized `Level.imax` in `LeanExport.Parse`.
+enum OracleVerdict {
+    Agree,
+    KnownLevelNormDiff,
+    Finding(Bucket, &'static str),
+}
+
+fn evaluate_vs_oracle(
+    leck: &CheckOutcome,
+    oracle_raw: &CheckOutcome,
+    bytes: &[u8],
+    oracle: &mut OfficialOracle,
+) -> OracleVerdict {
+    let Some((bkt, sub)) = classify_vs_oracle(leck, oracle_raw) else {
+        return OracleVerdict::Agree;
+    };
+    if bkt == Bucket::P0FalseAccept {
+        let norm_res = oracle.check_normalized(bytes);
+        if norm_res.is_accepted() {
+            return OracleVerdict::KnownLevelNormDiff;
+        }
+    }
+    OracleVerdict::Finding(bkt, sub)
+}
+
 fn cmd_extract_prelude(args: &[String]) -> Result<ExitCode, String> {
     let mut from: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
@@ -209,7 +244,6 @@ fn cmd_extract_prelude(args: &[String]) -> Result<ExitCode, String> {
     let doc = ExportDoc::from_ndjson(&raw)?;
     let closure = doc.extract_closure(FULL_PRELUDE_ROOTS)?;
     let ndjson = closure.to_ndjson();
-    // Sanity-check that leck-kernel accepts the extracted prelude!
     let check = check_leck_in_process(ndjson.as_bytes(), LeckRunOptions::default());
     if !check.is_accepted() {
         return Err(format!(
@@ -295,14 +329,28 @@ fn cmd_replay(args: &[String]) -> Result<ExitCode, String> {
         let mut oracle = OfficialOracle::new(op, Duration::from_millis(timeout_ms))?;
         let ores = oracle.check(&bytes);
         println!("oracle       : {}", serde_json::to_string(&ores).unwrap());
-        if let Some((bucket, sub)) = classify_vs_oracle(&on, &ores) {
-            println!("VERDICT      : {} ({sub})", bucket.dir_name());
-            return Ok(ExitCode::from(1));
+        match evaluate_vs_oracle(&on, &ores, &bytes, &mut oracle) {
+            OracleVerdict::Finding(bucket, sub) => {
+                println!("VERDICT      : {} ({sub})", bucket.dir_name());
+                return Ok(ExitCode::from(1));
+            }
+            OracleVerdict::KnownLevelNormDiff => {
+                println!(
+                    "oracle_norm  : accepted (known Lean 4.36.0 LeanExport.Parse un-normalized level quirk)"
+                );
+            }
+            OracleVerdict::Agree => {}
         }
     }
-    if let Some((bucket, sub)) = classify_self_diff(&on, &off, &low_gc, &large_gc, None) {
-        println!("SELF-DIFF    : {} ({sub})", bucket.dir_name());
-        return Ok(ExitCode::from(1));
+    match classify_self_diff(&on, &off, &low_gc, &large_gc, None) {
+        SelfDiffClass::Finding(bucket, sub) => {
+            println!("SELF-DIFF    : {} ({sub})", bucket.dir_name());
+            return Ok(ExitCode::from(1));
+        }
+        SelfDiffClass::ComputeOffUnsupported => {
+            println!("SELF-DIFF    : compute=off returned Unsupported (not a P0 bug)");
+        }
+        SelfDiffClass::Agree => {}
     }
     println!("VERDICT      : AGREE");
     Ok(ExitCode::SUCCESS)
@@ -341,18 +389,24 @@ fn cmd_shrink(args: &[String]) -> Result<ExitCode, String> {
     let nd = doc.to_ndjson();
     let leck0 = worker.check(nd.as_bytes(), LeckRunOptions::default());
     let oracle0 = oracle.check(nd.as_bytes());
-    let Some((target_bucket, sub)) = classify_vs_oracle(&leck0, &oracle0) else {
+    let OracleVerdict::Finding(target_bucket, sub) =
+        evaluate_vs_oracle(&leck0, &oracle0, nd.as_bytes(), &mut oracle)
+    else {
         return Err(format!(
-            "input does not exhibit a discrepancy (leck={}, oracle={})",
+            "input does not exhibit an actionable discrepancy (leck={}, oracle={})",
             leck0.short_label(),
             oracle0.short_label()
         ));
     };
     let shrunk = shrink::shrink_declarations(&doc, shrink_evals, |cand| {
         let txt = cand.to_ndjson();
-        let l = worker.check(txt.as_bytes(), LeckRunOptions::default());
-        let o = oracle.check(txt.as_bytes());
-        matches!(classify_vs_oracle(&l, &o), Some((b, _)) if b == target_bucket)
+        let bs = txt.as_bytes();
+        let l = worker.check(bs, LeckRunOptions::default());
+        let o = oracle.check(bs);
+        matches!(
+            evaluate_vs_oracle(&l, &o, bs, &mut oracle),
+            OracleVerdict::Finding(b, _) if b == target_bucket
+        )
     });
     fs::write(&out, shrunk.minimal.to_ndjson())
         .map_err(|e| format!("failed writing {}: {e}", out.display()))?;
@@ -365,6 +419,103 @@ fn cmd_shrink(args: &[String]) -> Result<ExitCode, String> {
         out.display()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// Record a finding into the store:
+/// - For `P0FalseAccept`: ALWAYS shrink first (with timeout-protected worker/oracle) and
+///   deduplicate strictly by the canonical minimized NDJSON hash so distinct soundness bugs
+///   sharing generic error lines are NEVER swallowed.
+/// - For `P1FalseReject`: deduplicate by enriched `(source_tag + 2 error lines)` signature,
+///   then shrink before saving.
+/// - For `P2CrashTimeout`: deduplicate by enriched signature and save original immediately.
+#[allow(clippy::too_many_arguments)]
+fn record_and_maybe_save<F>(
+    store: &mut ArtifactStore,
+    bucket: Bucket,
+    sub_kind: &str,
+    layer: &str,
+    seed: u64,
+    case_index: u64,
+    source_tag: &str,
+    source_desc: String,
+    original: &ExportDoc,
+    leck_outcome: CheckOutcome,
+    reference_label: &str,
+    reference_outcome: CheckOutcome,
+    shrink_evals: usize,
+    reproduces_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&ExportDoc) -> bool,
+{
+    store.record_hit(bucket);
+
+    if bucket == Bucket::P0FalseAccept {
+        let sr = shrink::shrink_declarations(original, shrink_evals, reproduces_fn);
+        let sig = ArtifactStore::p0_minimal_signature(sub_kind, &sr.minimal);
+        if !store.is_duplicate(&sig) {
+            let saved = store.save_finding(
+                bucket,
+                sub_kind,
+                &sig,
+                layer,
+                seed,
+                case_index,
+                source_desc.clone(),
+                original,
+                Some((&sr.minimal, sr.evals)),
+                leck_outcome,
+                reference_label,
+                reference_outcome,
+            )?;
+            eprintln!(
+                "[P0] {layer} ({sub_kind}) case={case_index} decls={}->{} ({source_desc}) saved -> {}",
+                sr.original_decls,
+                sr.minimal_decls,
+                saved.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let sig = ArtifactStore::signature(
+        bucket,
+        sub_kind,
+        source_tag,
+        &leck_outcome,
+        &reference_outcome,
+    );
+    if store.is_duplicate(&sig) {
+        return Ok(());
+    }
+
+    let shrunk = if bucket == Bucket::P1FalseReject {
+        let sr = shrink::shrink_declarations(original, shrink_evals, reproduces_fn);
+        Some((sr.minimal, sr.evals))
+    } else {
+        None
+    };
+    let min_ref = shrunk.as_ref().map(|(d, e)| (d, *e));
+    let saved = store.save_finding(
+        bucket,
+        sub_kind,
+        &sig,
+        layer,
+        seed,
+        case_index,
+        source_desc.clone(),
+        original,
+        min_ref,
+        leck_outcome,
+        reference_label,
+        reference_outcome,
+    )?;
+    eprintln!(
+        "[{}] {layer} ({sub_kind}) case={case_index} ({source_desc}) saved -> {}",
+        bucket.code(),
+        saved.display()
+    );
+    Ok(())
 }
 
 fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
@@ -534,60 +685,50 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                 summary.large_gc_collections += gc_collections;
             }
 
-            // 1) Check self-differential (compute=on vs compute=off vs low-GC vs large-GC vs -j N).
-            if let Some((bkt, sub)) =
-                classify_self_diff(&on, &off, &low_gc, &large_gc, par.as_ref())
-            {
-                store.record_hit(bkt);
-                let ref_out = if sub.contains("low_gc") {
-                    low_gc.clone()
-                } else if sub.contains("large_heap") || sub.contains("large_gc") {
-                    large_gc.clone()
-                } else if sub.contains("parallel") {
-                    par.clone().unwrap_or_else(|| off.clone())
-                } else {
-                    off.clone()
-                };
-                let sig = ArtifactStore::signature(bkt, sub, &on, &ref_out);
-                if !store.is_duplicate(&sig) {
-                    let shrunk = if matches!(bkt, Bucket::P0FalseAccept | Bucket::P1FalseReject) {
-                        let sr =
-                            shrink::shrink_declarations(&generated.doc, cfg.shrink_evals, |cand| {
-                                let s = cand.to_ndjson();
-                                let bs = s.as_bytes();
-                                let c_on = check_leck_in_process(bs, opts_on);
-                                let c_off = check_leck_in_process(bs, opts_off);
-                                let c_low = check_leck_in_process(bs, opts_low_gc);
-                                let c_lg = check_leck_in_process(bs, opts_large_gc);
-                                matches!(
-                                    classify_self_diff(&c_on, &c_off, &c_low, &c_lg, None),
-                                    Some((b, _)) if b == bkt
-                                )
-                            });
-                        Some((sr.minimal, sr.evals))
+            // 1) Self-differential check with explicit 3-state semantics.
+            match classify_self_diff(&on, &off, &low_gc, &large_gc, par.as_ref()) {
+                SelfDiffClass::Agree => {}
+                SelfDiffClass::ComputeOffUnsupported => {
+                    summary.compute_off_unsupported += 1;
+                }
+                SelfDiffClass::Finding(bkt, sub) => {
+                    let ref_out = if sub.contains("low_gc") {
+                        low_gc.clone()
+                    } else if sub.contains("large_heap") || sub.contains("large_gc") {
+                        large_gc.clone()
+                    } else if sub.contains("parallel") {
+                        par.clone().unwrap_or_else(|| off.clone())
                     } else {
-                        None
+                        off.clone()
                     };
-                    let min_ref = shrunk.as_ref().map(|(d, e)| (d, *e));
-                    let saved = store.save_finding(
+                    // Shrink ALWAYS runs through the isolated `worker` subprocess with hard timeout!
+                    record_and_maybe_save(
+                        &mut store,
                         bkt,
                         sub,
-                        &sig,
                         "layer1_self_diff",
                         cfg.seed,
                         case_idx,
+                        generated.family,
                         format!("{}: {}", generated.family, generated.summary),
                         &generated.doc,
-                        min_ref,
                         on.clone(),
                         "compute_off_or_gc",
                         ref_out,
+                        cfg.shrink_evals,
+                        |cand| {
+                            let s = cand.to_ndjson();
+                            let bs = s.as_bytes();
+                            let c_on = worker.check(bs, opts_on);
+                            let c_off = worker.check(bs, opts_off);
+                            let c_low = worker.check(bs, opts_low_gc);
+                            let c_lg = worker.check(bs, opts_large_gc);
+                            matches!(
+                                classify_self_diff(&c_on, &c_off, &c_low, &c_lg, None),
+                                SelfDiffClass::Finding(b, _) if b == bkt
+                            )
+                        },
                     )?;
-                    eprintln!(
-                        "[{}] layer1 self-diff ({sub}) case={case_idx} saved -> {}",
-                        bkt.code(),
-                        saved.display()
-                    );
                 }
             }
 
@@ -597,104 +738,119 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             {
                 summary.oracle_cases += 1;
                 let o_res = ora.check(bytes);
-                if let Some((bkt, sub)) = classify_vs_oracle(&on, &o_res) {
-                    store.record_hit(bkt);
-                    let sig = ArtifactStore::signature(bkt, sub, &on, &o_res);
-                    if !store.is_duplicate(&sig) {
-                        let shrunk = if matches!(bkt, Bucket::P0FalseAccept | Bucket::P1FalseReject)
-                        {
-                            let sr = shrink::shrink_declarations(
-                                &generated.doc,
-                                cfg.shrink_evals,
-                                |cand| {
-                                    let s = cand.to_ndjson();
-                                    let l = worker.check(s.as_bytes(), opts_on);
-                                    let o = ora.check(s.as_bytes());
-                                    matches!(classify_vs_oracle(&l, &o), Some((b, _)) if b == bkt)
-                                },
-                            );
-                            Some((sr.minimal, sr.evals))
-                        } else {
-                            None
-                        };
-                        let min_ref = shrunk.as_ref().map(|(d, e)| (d, *e));
-                        let saved = store.save_finding(
+                match evaluate_vs_oracle(&on, &o_res, bytes, ora) {
+                    OracleVerdict::Agree => {}
+                    OracleVerdict::KnownLevelNormDiff => {
+                        summary.known_oracle_level_norm_diffs += 1;
+                    }
+                    OracleVerdict::Finding(bkt, sub) => {
+                        record_and_maybe_save(
+                            &mut store,
                             bkt,
                             sub,
-                            &sig,
                             "layer1_vs_oracle",
                             cfg.seed,
                             case_idx,
+                            generated.family,
                             format!("{}: {}", generated.family, generated.summary),
                             &generated.doc,
-                            min_ref,
                             on,
                             "official_lean_4_36",
                             o_res,
+                            cfg.shrink_evals,
+                            |cand| {
+                                let s = cand.to_ndjson();
+                                let bs = s.as_bytes();
+                                let l = worker.check(bs, opts_on);
+                                let o = ora.check(bs);
+                                matches!(
+                                    evaluate_vs_oracle(&l, &o, bs, ora),
+                                    OracleVerdict::Finding(b, _) if b == bkt
+                                )
+                            },
                         )?;
-                        eprintln!(
-                            "[{}] layer1 vs oracle ({sub}) case={case_idx} saved -> {}",
-                            bkt.code(),
-                            saved.display()
-                        );
                     }
                 }
             }
         } else {
-            // Layer 2: seed-based semantic mutator vs isolated LeckWorker + persistent OfficialOracle.
+            // Layer 2: seed-based semantic mutator vs isolated LeckWorker (-j 1 & -j N) + OfficialOracle.
             summary.layer2_cases += 1;
             let mutated = layer2::mutate_seed(&seeds, &mut case_rng);
             let ndjson = mutated.doc.to_ndjson();
             let bytes = ndjson.as_bytes();
+            let source_tag = format!("{}|{}", mutated.seed_name, mutated.mutations.join(","));
+            let source_desc = format!(
+                "seed={} muts=[{}]",
+                mutated.seed_name,
+                mutated.mutations.join(", ")
+            );
 
-            let opts = LeckRunOptions::default();
-            let l_res = worker.check(bytes, opts);
+            let opts_serial = LeckRunOptions::default();
+            let l_res = worker.check(bytes, opts_serial);
+
+            // Multi-threaded cross-check for mutated exports (catches concurrent group/inductive races).
+            if cfg.jobs > 1 {
+                summary.layer2_parallel_checks += 1;
+                let opts_par = LeckRunOptions {
+                    jobs: cfg.jobs,
+                    ..opts_serial
+                };
+                let l_par = worker.check(bytes, opts_par);
+                if let Some((bkt, sub)) = classify_parallel(&l_res, &l_par) {
+                    record_and_maybe_save(
+                        &mut store,
+                        bkt,
+                        sub,
+                        "layer2_parallel",
+                        cfg.seed,
+                        case_idx,
+                        &source_tag,
+                        source_desc.clone(),
+                        &mutated.doc,
+                        l_res.clone(),
+                        &format!("leck_jobs_{}", cfg.jobs),
+                        l_par,
+                        cfg.shrink_evals,
+                        |_| false,
+                    )?;
+                }
+            }
+
             let ora = oracle.as_mut().unwrap();
             summary.oracle_cases += 1;
             let o_res = ora.check(bytes);
 
-            if let Some((bkt, sub)) = classify_vs_oracle(&l_res, &o_res) {
-                store.record_hit(bkt);
-                let sig = ArtifactStore::signature(bkt, sub, &l_res, &o_res);
-                if !store.is_duplicate(&sig) {
-                    let shrunk = if matches!(bkt, Bucket::P0FalseAccept | Bucket::P1FalseReject) {
-                        let sr =
-                            shrink::shrink_declarations(&mutated.doc, cfg.shrink_evals, |cand| {
-                                let s = cand.to_ndjson();
-                                let l = worker.check(s.as_bytes(), opts);
-                                let o = ora.check(s.as_bytes());
-                                matches!(classify_vs_oracle(&l, &o), Some((b, _)) if b == bkt)
-                            });
-                        Some((sr.minimal, sr.evals))
-                    } else {
-                        None
-                    };
-                    let min_ref = shrunk.as_ref().map(|(d, e)| (d, *e));
-                    let saved = store.save_finding(
+            match evaluate_vs_oracle(&l_res, &o_res, bytes, ora) {
+                OracleVerdict::Agree => {}
+                OracleVerdict::KnownLevelNormDiff => {
+                    summary.known_oracle_level_norm_diffs += 1;
+                }
+                OracleVerdict::Finding(bkt, sub) => {
+                    record_and_maybe_save(
+                        &mut store,
                         bkt,
                         sub,
-                        &sig,
                         "layer2_mutator",
                         cfg.seed,
                         case_idx,
-                        format!(
-                            "seed={} muts=[{}]",
-                            mutated.seed_name,
-                            mutated.mutations.join(", ")
-                        ),
+                        &source_tag,
+                        source_desc,
                         &mutated.doc,
-                        min_ref,
                         l_res,
                         "official_lean_4_36",
                         o_res,
+                        cfg.shrink_evals,
+                        |cand| {
+                            let s = cand.to_ndjson();
+                            let bs = s.as_bytes();
+                            let l = worker.check(bs, opts_serial);
+                            let o = ora.check(bs);
+                            matches!(
+                                evaluate_vs_oracle(&l, &o, bs, ora),
+                                OracleVerdict::Finding(b, _) if b == bkt
+                            )
+                        },
                     )?;
-                    eprintln!(
-                        "[{}] layer2 ({sub}) seed={} muts=[{}] case={case_idx} saved -> {}",
-                        bkt.code(),
-                        mutated.seed_name,
-                        mutated.mutations.join(", "),
-                        saved.display()
-                    );
                 }
             }
         }
@@ -703,16 +859,19 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             let secs = start.elapsed().as_secs_f64().max(1e-6);
             let rate = (case_idx + 1) as f64 / secs;
             eprintln!(
-                "progress {}/{} ({:.1} cases/s) | L1={} L2={} oracle={} | compute_hits={} low_gc={} large_gc={} | P0={}({}) P1={}({}) P2={}({}) | restarts(oracle={}, worker={})",
+                "progress {}/{} ({:.1} cases/s) | L1={} L2={} L2_par={} oracle={} | compute_hits={} low_gc={} large_gc={} | off_unsup={} norm_diff={} | P0={}({}) P1={}({}) P2={}({}) | restarts(oracle={}, worker={})",
                 case_idx + 1,
                 cfg.cases,
                 rate,
                 summary.layer1_cases,
                 summary.layer2_cases,
+                summary.layer2_parallel_checks,
                 summary.oracle_cases,
                 summary.compute_hits,
                 summary.low_gc_collections,
                 summary.large_gc_collections,
+                summary.compute_off_unsupported,
+                summary.known_oracle_level_norm_diffs,
                 store.counts[0],
                 store.unique_saved[0],
                 store.counts[1],
@@ -771,6 +930,16 @@ fn load_prelude(path: Option<&Path>) -> Result<PreludeCapabilities, String> {
 mod tests {
     use super::*;
     use crate::ndjson::{BinderInfo, ExportBuilder};
+
+    fn dummy_accepted() -> CheckOutcome {
+        CheckOutcome::Accepted {
+            compute_calls: 0,
+            compute_hits: 0,
+            separated_calls: 0,
+            separated_hits: 0,
+            gc_collections: 0,
+        }
+    }
 
     #[test]
     fn embedded_seeds_all_roundtrip_and_check_cleanly() {
@@ -849,8 +1018,9 @@ mod tests {
                 generated.family,
                 generated.summary
             );
-            assert!(
-                classify_self_diff(&on, &off, &low_gc, &large_gc, None).is_none(),
+            assert_eq!(
+                classify_self_diff(&on, &off, &low_gc, &large_gc, None),
+                SelfDiffClass::Agree,
                 "self-diff mismatch on case {i} ({}): on={on:?} off={off:?} low={low_gc:?} large={large_gc:?}",
                 generated.summary
             );
@@ -870,25 +1040,15 @@ mod tests {
             }
         }
         assert!(accepted > 0 && rejected > 0);
-        assert!(
-            total_compute_hits > 0,
-            "expected compute.rs fast path to activate in Layer 1"
-        );
-        assert!(
-            total_low_gc > 0,
-            "expected low-threshold GC mode to actually trigger collections"
-        );
-        assert!(
-            total_large_gc > 0,
-            "expected large-heap-path GC mode to actually trigger collections"
-        );
+        assert!(total_compute_hits > 0);
+        assert!(total_low_gc > 0);
+        assert!(total_large_gc > 0);
     }
 
     #[test]
     fn declaration_shrinker_minimizes_and_abstracts_to_minimal_reproducer() {
         let mut b = ExportBuilder::new();
         let prop = b.sort(0);
-        // 15 unrelated dummy axioms + 1 target definition + 5 trailing dummy axioms.
         for i in 0..15 {
             let n = b.name(&format!("Dummy.pre_{i}"));
             b.add_axiom(n, vec![], prop);
@@ -897,7 +1057,6 @@ mod tests {
         b.add_axiom(target_p, vec![], prop);
         let p_c = b.cnst_id(target_p, vec![]);
         let bad_thm = b.name("Target.bad");
-        // Intentionally ill-typed proof: `Prop` does not have type `Target.P`.
         b.add_thm(bad_thm, vec![], p_c, prop);
         for i in 0..5 {
             let n = b.name(&format!("Dummy.post_{i}"));
@@ -906,7 +1065,6 @@ mod tests {
         let doc = b.finish();
         assert_eq!(doc.decls.len(), 22);
 
-        // Predicate: target bug is `leck-kernel` rejects `Target.bad` for type mismatch (not missing const).
         let shrunk = shrink::shrink_declarations(&doc, 200, |cand| {
             let txt = cand.to_ndjson();
             let res = check_leck_in_process(txt.as_bytes(), LeckRunOptions::default());
@@ -918,11 +1076,7 @@ mod tests {
         });
 
         assert_eq!(shrunk.original_decls, 22);
-        assert_eq!(
-            shrunk.minimal_decls, 2,
-            "should shrink 22 decls down to [Target.P, Target.bad], got {}",
-            shrunk.minimal_decls
-        );
+        assert_eq!(shrunk.minimal_decls, 2);
         let names: Vec<String> = shrunk
             .minimal
             .decls
@@ -933,17 +1087,77 @@ mod tests {
     }
 
     #[test]
-    fn bucketing_and_artifact_store_classify_p0_p1_p2_and_deduplicate() {
-        let acc = CheckOutcome::Accepted {
-            compute_calls: 0,
-            compute_hits: 0,
-            separated_calls: 0,
-            separated_hits: 0,
-            gc_collections: 0,
-        };
+    fn self_diff_uses_three_state_matching_and_p0_dedup_preserves_distinct_repros() {
+        let acc = dummy_accepted();
         let rej = CheckOutcome::Rejected {
             stage: "check".into(),
-            error: "type mismatch at decl 12".into(),
+            error: "type mismatch".into(),
+        };
+        let unsup = CheckOutcome::Unsupported {
+            error: "incomplete: recursion depth".into(),
+        };
+
+        // Review fix #2: `(compute_on=Accepted, compute_off=Unsupported)` must NOT be P0!
+        assert_eq!(
+            classify_self_diff(&acc, &unsup, &acc, &acc, None),
+            SelfDiffClass::ComputeOffUnsupported
+        );
+        // Only `(compute_on=Accepted, compute_off=Rejected)` is P0!
+        assert_eq!(
+            classify_self_diff(&acc, &rej, &acc, &acc, None),
+            SelfDiffClass::Finding(Bucket::P0FalseAccept, "compute_on_accept_off_reject")
+        );
+        // `(compute_on=Unsupported, compute_off=Accepted)` is P1 completeness!
+        assert_eq!(
+            classify_self_diff(&unsup, &acc, &unsup, &unsup, None),
+            SelfDiffClass::Finding(Bucket::P1FalseReject, "compute_on_unsupported_off_accept")
+        );
+        // GC changing Accepted <-> Unsupported or Rejected <-> Unsupported is flagged as P2!
+        assert_eq!(
+            classify_self_diff(&acc, &acc, &unsup, &acc, None),
+            SelfDiffClass::Finding(Bucket::P2CrashTimeout, "low_gc_unsupported_mismatch")
+        );
+        assert_eq!(
+            classify_self_diff(&rej, &rej, &rej, &unsup, None),
+            SelfDiffClass::Finding(Bucket::P2CrashTimeout, "large_heap_gc_unsupported_mismatch")
+        );
+        // Parallel 3-state mismatch (including Rejected vs Unsupported) is caught as P2!
+        assert_eq!(
+            classify_parallel(&rej, &unsup),
+            Some((Bucket::P2CrashTimeout, "parallel_verdict_nondeterminism"))
+        );
+
+        // Review fix #1: two distinct minimal P0 docs with identical generic error strings MUST NOT collide!
+        let mut b1 = ExportBuilder::new();
+        let prop1 = b1.sort(0);
+        let n1 = b1.name("BugA");
+        b1.add_axiom(n1, vec![], prop1);
+        let doc1 = b1.finish();
+
+        let mut b2 = ExportBuilder::new();
+        let prop2 = b2.sort(0);
+        let n2 = b2.name("BugB");
+        b2.add_axiom(n2, vec![], prop2);
+        let doc2 = b2.finish();
+
+        let p0_sig1 = ArtifactStore::p0_minimal_signature("oracle_reject_leck_accept", &doc1);
+        let p0_sig2 = ArtifactStore::p0_minimal_signature("oracle_reject_leck_accept", &doc2);
+        assert_ne!(
+            p0_sig1, p0_sig2,
+            "distinct minimal P0 reproducers must keep distinct signatures"
+        );
+        assert_eq!(
+            p0_sig1,
+            ArtifactStore::p0_minimal_signature("oracle_reject_leck_accept", &doc1)
+        );
+    }
+
+    #[test]
+    fn bucketing_and_artifact_store_classify_p0_p1_p2_and_deduplicate() {
+        let acc = dummy_accepted();
+        let rej = CheckOutcome::Rejected {
+            stage: "check".into(),
+            error: "while replaying 'A':\n(kernel) type mismatch at decl 12".into(),
         };
         let pin = CheckOutcome::Rejected {
             stage: "check".into(),
@@ -969,26 +1183,34 @@ mod tests {
             Some((Bucket::P2CrashTimeout, "oracle_timeout"))
         );
 
-        // Signature deduplication collapses numeric differences.
         let rej2 = CheckOutcome::Rejected {
             stage: "check".into(),
-            error: "type mismatch at decl 999".into(),
+            error: "while replaying 'A':\n(kernel) type mismatch at decl 999".into(),
         };
         let s1 = ArtifactStore::signature(
             Bucket::P1FalseReject,
             "oracle_accept_leck_reject",
+            "seedA|mut1",
             &rej,
             &acc,
         );
         let s2 = ArtifactStore::signature(
             Bucket::P1FalseReject,
             "oracle_accept_leck_reject",
+            "seedA|mut1",
+            &rej2,
+            &acc,
+        );
+        let s3 = ArtifactStore::signature(
+            Bucket::P1FalseReject,
+            "oracle_accept_leck_reject",
+            "seedB|mut2",
             &rej2,
             &acc,
         );
         assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
 
-        // Verify artifact directory layout writes original + minimal + report.json.
         let mut tmp = std::env::temp_dir();
         tmp.push(format!("leck-fuzz-bucket-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -998,11 +1220,12 @@ mod tests {
         let n = b.name("A");
         b.add_axiom(n, vec![], prop);
         let doc = b.finish();
+        let p0_sig = ArtifactStore::p0_minimal_signature("oracle_reject_leck_accept", &doc);
         let saved = store
             .save_finding(
                 Bucket::P0FalseAccept,
                 "oracle_reject_leck_accept",
-                &s1,
+                &p0_sig,
                 "unit_test",
                 1,
                 0,
@@ -1027,7 +1250,6 @@ mod tests {
         for _ in 0..80 {
             let m = layer2::mutate_seed(&seeds, &mut rng);
             let txt = m.doc.to_ndjson();
-            // Output must always remain syntactically valid NDJSON parseable back into ExportDoc.
             let round = ExportDoc::from_ndjson(&txt);
             assert!(
                 round.is_ok(),
@@ -1036,7 +1258,6 @@ mod tests {
             );
             let _ = check_leck_in_process(txt.as_bytes(), LeckRunOptions::default());
         }
-        // Keep BinderInfo import exercised in test module if needed.
         let _ = BinderInfo::Default;
     }
 }

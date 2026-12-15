@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Bucket {
     /// Soundness failure: official kernel rejected while `leck-kernel` accepted,
-    /// OR `compute=on` vs `compute=off` self-differential verdict mismatch!
+    /// OR `compute=on` accepted while `compute=off`/GC rejected (explicit 3-state match).
     P0FalseAccept,
-    /// Completeness failure: official kernel accepted while `leck-kernel` rejected or declined.
+    /// Completeness failure: official kernel accepted while `leck-kernel` rejected or declined,
+    /// OR `compute=on` rejected/declined while `compute=off` accepted.
     P1FalseReject,
-    /// Stability / reliability issue: crash, panic, timeout, or concurrency/GC divergence.
+    /// Stability / reliability issue: crash, panic, timeout, GC unsupported divergence,
+    /// or multi-thread `-j 1` vs `-j N` nondeterminism.
     P2CrashTimeout,
 }
 
@@ -33,6 +35,34 @@ impl Bucket {
             Self::P1FalseReject => "P1",
             Self::P2CrashTimeout => "P2",
         }
+    }
+}
+
+/// Result of classifying Layer 1 self-differential modes with explicit 3-state matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfDiffClass {
+    /// All modes agree cleanly.
+    Agree,
+    /// `compute=on` accepted while `compute=off` returned `Unsupported` (e.g. recursion depth /
+    /// resource bound on slow general conversion) — expected, NOT a P0 soundness bug.
+    ComputeOffUnsupported,
+    /// Actionable P0 / P1 / P2 finding.
+    Finding(Bucket, &'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriState {
+    Accepted,
+    Rejected,
+    Unsupported,
+}
+
+fn tri_state(o: &CheckOutcome) -> Option<TriState> {
+    match o {
+        CheckOutcome::Accepted { .. } => Some(TriState::Accepted),
+        CheckOutcome::Rejected { .. } => Some(TriState::Rejected),
+        CheckOutcome::Unsupported { .. } => Some(TriState::Unsupported),
+        CheckOutcome::Timeout { .. } | CheckOutcome::Crash { .. } => None,
     }
 }
 
@@ -58,7 +88,7 @@ pub fn classify_vs_oracle(
         return Some((Bucket::P2CrashTimeout, sub));
     }
 
-    // 2. Verdict comparison.
+    // 2. Explicit 3-state verdict comparison.
     match (leck, oracle) {
         (CheckOutcome::Accepted { .. }, CheckOutcome::Accepted { .. }) => None,
         (CheckOutcome::Rejected { .. }, CheckOutcome::Rejected { .. }) => None,
@@ -80,19 +110,44 @@ pub fn classify_vs_oracle(
     }
 }
 
-/// Classify an in-process Layer 1 self-differential run across:
+/// Classify a `-j 1` vs `-j N` parallel cross-check (used by both Layer 1 and Layer 2).
+pub fn classify_parallel(
+    serial: &CheckOutcome,
+    parallel: &CheckOutcome,
+) -> Option<(Bucket, &'static str)> {
+    if parallel.is_crash_or_timeout() {
+        let sub = match parallel {
+            CheckOutcome::Timeout { .. } => "parallel_timeout",
+            _ => "parallel_crash",
+        };
+        return Some((Bucket::P2CrashTimeout, sub));
+    }
+    if serial.is_crash_or_timeout() {
+        return None;
+    }
+    if tri_state(serial) != tri_state(parallel) {
+        return Some((Bucket::P2CrashTimeout, "parallel_verdict_nondeterminism"));
+    }
+    None
+}
+
+/// Classify a Layer 1 self-differential run across:
 /// - `compute_on`: default `compute.rs` fast path
 /// - `compute_off`: `disable_compute = true` (ordinary conversion fallback)
-/// - `low_gc`: low-threshold high-frequency GC (`gc_threshold = Some(32)` + byte target)
+/// - `low_gc`: low-threshold high-frequency GC
 /// - `large_gc`: low-threshold GC + `force_large_heap_paths = true`
-/// - `parallel`: multi-threaded `-j 4`
+/// - `parallel`: multi-threaded `-j N`
+///
+/// Uses explicit 3-state (`Accepted` / `Rejected` / `Unsupported`) matching so that
+/// `(compute_on=Accepted, compute_off=Unsupported)` is counted separately rather than
+/// misreported as a P0 soundness bug.
 pub fn classify_self_diff(
     compute_on: &CheckOutcome,
     compute_off: &CheckOutcome,
     low_gc: &CheckOutcome,
     large_gc: &CheckOutcome,
     parallel: Option<&CheckOutcome>,
-) -> Option<(Bucket, &'static str)> {
+) -> SelfDiffClass {
     for (tag, o) in [
         ("compute_on", compute_on),
         ("compute_off", compute_off),
@@ -100,7 +155,7 @@ pub fn classify_self_diff(
         ("large_gc", large_gc),
     ] {
         if o.is_crash_or_timeout() {
-            return Some((
+            return SelfDiffClass::Finding(
                 Bucket::P2CrashTimeout,
                 match (tag, o) {
                     ("low_gc", CheckOutcome::Crash { .. }) => "low_gc_crash",
@@ -109,35 +164,63 @@ pub fn classify_self_diff(
                     (_, CheckOutcome::Timeout { .. }) => "leck_timeout",
                     _ => "leck_crash",
                 },
-            ));
+            );
         }
     }
     if let Some(par) = parallel
-        && par.is_crash_or_timeout()
+        && let Some((b, sub)) = classify_parallel(compute_on, par)
     {
-        return Some((Bucket::P2CrashTimeout, "parallel_crash_or_timeout"));
+        return SelfDiffClass::Finding(b, sub);
     }
 
-    // Check `compute=on` vs `compute=off` soundness / completeness discrepancy!
-    match (compute_on.is_accepted(), compute_off.is_accepted()) {
-        (true, false) => return Some((Bucket::P0FalseAccept, "compute_on_accept_off_reject")),
-        (false, true) => return Some((Bucket::P1FalseReject, "compute_on_reject_off_accept")),
-        _ => {}
+    let (Some(s_on), Some(s_off), Some(s_low), Some(s_large)) = (
+        tri_state(compute_on),
+        tri_state(compute_off),
+        tri_state(low_gc),
+        tri_state(large_gc),
+    ) else {
+        return SelfDiffClass::Finding(Bucket::P2CrashTimeout, "unexpected_state");
+    };
+
+    // 1) Check low-threshold GC and large-heap-path GC against `compute_on`.
+    // Same algorithm with different GC thresholds should never change any of the 3 states!
+    for (s_gc, verdict_sub, unsup_sub) in [
+        (
+            s_low,
+            "low_gc_verdict_mismatch",
+            "low_gc_unsupported_mismatch",
+        ),
+        (
+            s_large,
+            "large_heap_gc_verdict_mismatch",
+            "large_heap_gc_unsupported_mismatch",
+        ),
+    ] {
+        match (s_on, s_gc) {
+            (a, b) if a == b => {}
+            (TriState::Accepted, TriState::Rejected) | (TriState::Rejected, TriState::Accepted) => {
+                return SelfDiffClass::Finding(Bucket::P0FalseAccept, verdict_sub);
+            }
+            _ => {
+                return SelfDiffClass::Finding(Bucket::P2CrashTimeout, unsup_sub);
+            }
+        }
     }
 
-    // Check GC modes vs `compute_on`.
-    if low_gc.is_accepted() != compute_on.is_accepted() {
-        return Some((Bucket::P0FalseAccept, "low_gc_verdict_mismatch"));
+    // 2) Check `compute=on` vs `compute=off` using explicit 3-state semantics.
+    match (s_on, s_off) {
+        (TriState::Accepted, TriState::Rejected) => {
+            SelfDiffClass::Finding(Bucket::P0FalseAccept, "compute_on_accept_off_reject")
+        }
+        (TriState::Rejected, TriState::Accepted) => {
+            SelfDiffClass::Finding(Bucket::P1FalseReject, "compute_on_reject_off_accept")
+        }
+        (TriState::Unsupported, TriState::Accepted) => {
+            SelfDiffClass::Finding(Bucket::P1FalseReject, "compute_on_unsupported_off_accept")
+        }
+        (TriState::Accepted, TriState::Unsupported) => SelfDiffClass::ComputeOffUnsupported,
+        _ => SelfDiffClass::Agree,
     }
-    if large_gc.is_accepted() != compute_on.is_accepted() {
-        return Some((Bucket::P0FalseAccept, "large_heap_gc_verdict_mismatch"));
-    }
-    if let Some(par) = parallel
-        && par.is_accepted() != compute_on.is_accepted()
-    {
-        return Some((Bucket::P2CrashTimeout, "parallel_verdict_nondeterminism"));
-    }
-    None
 }
 
 #[derive(Debug, Serialize)]
@@ -192,38 +275,68 @@ impl ArtifactStore {
         }
     }
 
+    /// Signature for P0 findings based on the canonical minimized NDJSON reproducer so that
+    /// distinct soundness bugs sharing a generic error header are never silently deduplicated.
+    pub fn p0_minimal_signature(sub_kind: &str, minimal: &ExportDoc) -> String {
+        let mut h = Sha256::new();
+        h.update(b"P0-minimal|");
+        h.update(sub_kind.as_bytes());
+        h.update(b"|");
+        h.update(minimal.to_ndjson().as_bytes());
+        let hex = format!("{:x}", h.finalize());
+        format!("{}_{}", sub_kind, &hex[..12])
+    }
+
+    /// Signature for P1 / P2 findings combining bucket, sub_kind, normalized source tag,
+    /// and the first 2 non-empty normalized error lines from both sides.
     pub fn signature(
         bucket: Bucket,
         sub_kind: &str,
+        source_tag: &str,
         leck: &CheckOutcome,
         reference: &CheckOutcome,
     ) -> String {
-        let norm = |s: &str| -> String {
-            // Collapse runs of digits into `#` so structurally identical errors deduplicate cleanly.
+        let norm_text = |s: &str| -> String {
             let mut out = String::new();
             let mut in_digits = false;
-            for c in s.lines().next().unwrap_or("").chars() {
-                if c.is_ascii_digit() {
-                    if !in_digits {
-                        out.push('#');
-                        in_digits = true;
-                    }
-                } else {
-                    in_digits = false;
-                    out.push(c);
+            let mut lines_taken = 0usize;
+            for line in s.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
                 }
-                if out.len() >= 120 {
+                if lines_taken > 0 {
+                    out.push_str(" // ");
+                }
+                for c in t.chars() {
+                    if c.is_ascii_digit() {
+                        if !in_digits {
+                            out.push('#');
+                            in_digits = true;
+                        }
+                    } else {
+                        in_digits = false;
+                        out.push(c);
+                    }
+                    if out.len() >= 180 {
+                        return out;
+                    }
+                }
+                in_digits = false;
+                lines_taken += 1;
+                if lines_taken >= 2 {
                     break;
                 }
             }
             out
         };
         let key = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
             bucket.code(),
             sub_kind,
-            norm(leck.error_text()),
-            norm(reference.error_text())
+            norm_text(source_tag),
+            norm_text(leck.error_text()),
+            norm_text(reference.error_text())
         );
         let mut h = Sha256::new();
         h.update(key.as_bytes());
