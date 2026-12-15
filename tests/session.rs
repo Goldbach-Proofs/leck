@@ -1034,9 +1034,14 @@ fn lazy_foundation_skips_unused_modules_and_preserves_keys_and_goal_matching() -
     )?;
     fs::write(
         root.join("lakefile.toml"),
-        "name=\"lazyf\"\n[[lean_lib]]\nname=\"UsedFoundation\"\n[[lean_lib]]\nname=\"UnusedFoundation\"\n[[lean_lib]]\nname=\"Submission\"\n",
+        "name=\"lazyf\"\n[[lean_lib]]\nname=\"Leaf\"\n[[lean_lib]]\nname=\"UsedFoundation\"\n[[lean_lib]]\nname=\"UnusedFoundation\"\n[[lean_lib]]\nname=\"Submission\"\n",
     )?;
-    fs::write(root.join("UsedFoundation.lean"), "def UsedVal : Nat := 1\n")?;
+    // A distinct transitive package root first encountered inside UsedFoundation.olean.
+    fs::write(root.join("Leaf.lean"), "def Leaf.value : Nat := 1\n")?;
+    fs::write(
+        root.join("UsedFoundation.lean"),
+        "import Leaf\ndef UsedVal : Nat := Leaf.value\n",
+    )?;
     fs::write(
         root.join("UnusedFoundation.lean"),
         "def UnusedAlias : Prop := True\naxiom UnusedOpaque : Prop\n",
@@ -1061,6 +1066,7 @@ fn lazy_foundation_skips_unused_modules_and_preserves_keys_and_goal_matching() -
     );
     let lib = root.join(".lake/build/lib/lean");
     let mut hasher = Sha256::new();
+    hasher.update(fs::read(lib.join("Leaf.olean"))?);
     hasher.update(fs::read(lib.join("UsedFoundation.olean"))?);
     hasher.update(fs::read(lib.join("UnusedFoundation.olean"))?);
     let identity = format!("{:x}", hasher.finalize());
@@ -1224,9 +1230,19 @@ fn lazy_foundation_skips_unused_modules_and_preserves_keys_and_goal_matching() -
             "retain": false
         }),
     )?;
-    let _ = fs::rename(&hidden_olean, &unused_olean);
-    drop(stdin);
-    let _ = child.wait();
+    fs::rename(&hidden_olean, &unused_olean)?;
     assert_eq!(reply["state"], "replayed", "{reply}");
+    // Expanding this same worker's imports frees the old basis. A stale package
+    // name in Lean's path cache would crash the next lookup before any replay.
+    let warmed = send(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "warmImports": {"external": ["Init", "UnusedFoundation"], "deps": []}
+        }),
+    )?;
+    assert_eq!(warmed["state"], "warmed", "{warmed}");
+    drop(stdin);
+    assert!(child.wait()?.success());
     Ok(())
 }

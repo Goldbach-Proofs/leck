@@ -269,7 +269,7 @@ unsafe def checkGoalContext (ctx : GoalContext) (goal : Goal) (actual : Kernel.E
     -- Render the complete diagnostic while that environment is still alive.
     return (firstDifference spec.toKernelEnv actual (goal.references.map (·.1)).toList).map
       fun n => s!"different or hidden specification declaration: {n}"
-  finally spec.freeRegions
+  finally freeImportedEnvironment spec
 
 structure GoalRequest where
   sysroot : FilePath

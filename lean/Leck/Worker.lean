@@ -91,7 +91,7 @@ private unsafe def releaseBasis (state : IO.Ref WorkerState) : IO Unit := do
   let emptyBasis ← mkEmptyEnvironment
   let oldBasis ← state.modifyGet fun s =>
     (s.basis, {s with basis := emptyBasis, basisRoots := #[], basisModules := {}, extraRoots := #[], prefixEnvs := #[]})
-  oldBasis.freeRegions
+  freeImportedEnvironment oldBasis
 
 /-- Both warmup and replay use exactly the same prefix identity and conflict rules. -/
 private unsafe def restoreImports (config : WorkerConfig) (state : IO.Ref WorkerState)
@@ -326,7 +326,7 @@ private unsafe def workerFoundation (config : WorkerConfig) :
 private unsafe def freeOptionalEnv (ref : IO.Ref (Option Environment)) : IO Unit := do
   let env? ← ref.modifyGet fun e => (e, none)
   if let some env := env? then
-    env.freeRegions
+    freeImportedEnvironment env
 
 private unsafe def extendRetainedEnv (config : WorkerConfig) (state : IO.Ref WorkerState)
     (v : VerifiedModule) (extRef : IO.Ref (Option Environment)) (missingMods : Array Name) :

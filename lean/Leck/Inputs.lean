@@ -33,6 +33,23 @@ def trustedEnvironment (sysroot : FilePath) (path : Array FilePath) (roots : Arr
   if roots.isEmpty then return ← mkEmptyEnvironment
   importModules (roots.map fun n => {module := n.toName}) {} (loadExts := false)
 
+/-- Release an import-only environment after all its users have gone away.
+    Lean 4.36's `findOLean` caches package names, including names backed by
+    transitive imports' compacted regions. A successful lookup on a different
+    search path replaces that cache. Merely setting `searchPathRef` does not. -/
+@[noinline]
+unsafe def freeImportedEnvironment (env : Environment) : IO Unit := do
+  if env.header.regions.isEmpty then return
+  let path ← searchPathRef.get
+  try
+    -- Repeat the first directory to change the key without changing resolution.
+    if let first :: _ := path then
+      searchPathRef.set (first :: path)
+      discard <| findOLean `Init
+  finally
+    searchPathRef.set path
+  env.freeRegions
+
 /-- Read the private view used by Lean's independent checker. Split modules store a complete
     view in the last part, with references into the preceding compacted regions. -/
 def readInput (parts : Array FilePath) : IO ModuleData := do
