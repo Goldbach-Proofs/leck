@@ -105,10 +105,10 @@ pub struct GeneratedCase {
     pub doc: ExportDoc,
 }
 
-/// Generate one Layer 1 testcase targeting `compute.rs`, `gc.rs`, `digits.rs`, `bits.rs`,
-/// `capture.rs`, shortcuts, `Check::separated`, and open recursors.
+/// Generate one Layer 1 testcase targeting `compute.rs`, `gc.rs`, `indexed.rs`, `digits.rs`,
+/// `bits.rs`, `capture.rs`, shortcuts, `Check::separated`, and open recursors.
 pub fn generate_case(prelude: &PreludeCapabilities, rng: &mut Rng, case_id: u64) -> GeneratedCase {
-    let family_pick = rng.gen_range(10);
+    let family_pick = rng.gen_range(11);
     match family_pick {
         0 => gen_deep_binders_and_closures(prelude, rng, case_id),
         1 => gen_nat_rec_pair_gc_churn(prelude, rng, case_id),
@@ -119,7 +119,8 @@ pub fn generate_case(prelude: &PreludeCapabilities, rng: &mut Rng, case_id: u64)
         6 => gen_open_arithmetic_and_partial(prelude, rng, case_id),
         7 => gen_shared_closure_multi_callers(prelude, rng, case_id),
         8 => gen_deep_binder_capture_high(prelude, rng, case_id),
-        _ => gen_limb_identities_and_open_recursor(prelude, rng, case_id),
+        9 => gen_limb_identities_and_open_recursor(prelude, rng, case_id),
+        _ => gen_indexed_calls_across_gc(prelude, rng, case_id),
     }
 }
 
@@ -1630,5 +1631,422 @@ fn gen_limb_identities_and_open_recursor(
                 doc: b.finish(),
             }
         }
+    }
+}
+
+/// Family 10: Targets `8591756` (`compute/indexed.rs` + two-phase `gc.rs` tracing):
+/// repeated monomorphic 3-arg calls `f x y i` with surviving heap inputs (`PProd` or `Cell::Big`)
+/// across multiple GCs, direct `NUM` vs suspended binary-op `ready_index` (`myOp k j`), swapped
+/// inputs `f y x i`, distinct functions `f2`, tail-call `self.update` reuse, and forced thunks.
+fn gen_indexed_calls_across_gc(
+    prelude: &PreludeCapabilities,
+    rng: &mut Rng,
+    case_id: u64,
+) -> GeneratedCase {
+    let mut b = ExportBuilder::from_doc(prelude.doc.clone());
+    let l1 = b.level_succ(0);
+    let nat = nat_expr(&mut b);
+    let has = |s: &str| prelude.names.contains_key(s);
+    let expect_accept = rng.gen_bool(3, 4);
+
+    // Helper: `Nat.rec.{1} (fun _ => Nat) 1 (fun k ih => (ih + k) + 1) steps`
+    // Evaluates to `1 + steps * (steps + 1) / 2` while allocating enough thunks to trigger GC.
+    let mk_churn = |b: &mut ExportBuilder, steps: u64| -> (u32, u64) {
+        let n_n = b.name("n");
+        let k_n = b.name("k");
+        let ih_n = b.name("ih");
+        let motive = b.lam(n_n, nat, nat, BinderInfo::Default);
+        let one = b.nat_lit("1");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let ih_k = nat_add_expr(b, bv0, bv1);
+        let step_body = nat_add_expr(b, ih_k, one);
+        let step1 = b.lam(ih_n, nat, step_body, BinderInfo::Default);
+        let step = b.lam(k_n, nat, step1, BinderInfo::Default);
+        let nat_rec = b.cnst("Nat.rec", vec![l1]);
+        let steps_e = b.nat_lit(steps.to_string());
+        let expr = b.app_many(nat_rec, &[motive, one, step, steps_e]);
+        (expr, 1 + steps * (steps + 1) / 2)
+    };
+
+    // Pick a binary primitive wrapper `Fuzz.idxOp_{case_id} : Nat -> Nat -> Nat` to populate
+    // `self.operations` and exercise `ready_index` on suspended `Cell::Thunk(myOp k j, env)`.
+    let idx = rng.gen_range_u64(1, 12);
+    let full_ops = has("Nat.sub")
+        && has("Nat.div")
+        && has("Nat.mod")
+        && has("Nat.shiftRight")
+        && has("Nat.xor");
+    let op_pick = if full_ops { rng.gen_range(6) } else { 0 };
+    let (op_const_name, k_val, j_val, ke_val, je_val, edge_res, warm_k, warm_j, warm_res): (
+        &str,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) = match op_pick {
+        1 => {
+            let j = rng.gen_range_u64(1, 16);
+            ("Nat.sub", idx + j, j, 2, 7, 0, 7, 2, 5)
+        }
+        2 => {
+            let j = rng.gen_range_u64(2, 8);
+            let rem = rng.gen_range_u64(0, j);
+            ("Nat.div", idx * j + rem, j, 9, 0, 0, 7, 2, 3)
+        }
+        3 => {
+            let j = idx + 1 + rng.gen_range_u64(0, 7);
+            let q = rng.gen_range_u64(1, 5);
+            ("Nat.mod", q * j + idx, j, idx, 0, idx, 7, 2, 1)
+        }
+        4 => {
+            let j = rng.gen_range_u64(1, 4);
+            let low = rng.gen_range_u64(0, 1u64 << j);
+            ("Nat.shiftRight", (idx << j) + low, j, 15, 70, 0, 12, 1, 6)
+        }
+        5 => {
+            let j = rng.gen_range_u64(1, 16);
+            ("Nat.xor", idx ^ j, j, idx, 0, idx, 7, 2, 5)
+        }
+        _ => {
+            let j = rng.gen_range_u64(0, idx + 1);
+            ("Nat.add", idx - j, j, 1, 2, 3, 7, 2, 9)
+        }
+    };
+
+    let a_n = b.name("a");
+    let b_n = b.name("b");
+    let bv0 = b.bvar(0);
+    let bv1 = b.bvar(1);
+    let bv2 = b.bvar(2);
+    let op_c = b.cnst(op_const_name, vec![]);
+    let op_body = b.app_many(op_c, &[bv1, bv0]);
+    let op_lam1 = b.lam(b_n, nat, op_body, BinderInfo::Default);
+    let op_val = b.lam(a_n, nat, op_lam1, BinderInfo::Default);
+    let nat_to_nat = b.forall_e(b_n, nat, nat, BinderInfo::Default);
+    let bin_ty = b.forall_e(a_n, nat, nat_to_nat, BinderInfo::Default);
+    let idx_op_name = b.name(&format!("Fuzz.idxOp_{case_id}"));
+    b.add_def(idx_op_name, vec![], bin_ty, op_val, Hints::Regular(1));
+    let idx_op_c = b.cnst_id(idx_op_name, vec![]);
+
+    let use_big = has("Nat.shiftLeft")
+        && has("Nat.shiftRight")
+        && has("Nat.land")
+        && has("Nat.sub")
+        && (!prelude.has_pprod || rng.gen_bool(2, 5));
+
+    if use_big {
+        // Sub-mode B: `Cell::Big` (> 2^64) inputs and `Cell::Big` cached results across GCs.
+        let a = rng.gen_range_u64(1, 25);
+        let mut bv_hi = rng.gen_range_u64(1, 25);
+        if bv_hi == a {
+            bv_hi += 1;
+        }
+        let x_lo = rng.gen_range_u64(1, 80);
+        let y_lo = rng.gen_range_u64(1, 80);
+
+        let shl = b.cnst("Nat.shiftLeft", vec![]);
+        let shr = b.cnst("Nat.shiftRight", vec![]);
+        let land = b.cnst("Nat.land", vec![]);
+        let k70 = b.nat_lit("70");
+        let one = b.nat_lit("1");
+        let (cw5_e, cw5_v) = mk_churn(&mut b, 5);
+
+        // `fBig (x y i : Nat) : Nat := (((x + x) + y) + ((i + 1) << 70)) + churn(5)`
+        let x_n = b.name("x");
+        let y_n = b.name("y");
+        let i_n = b.name("i");
+        let xx = nat_add_expr(&mut b, bv2, bv2);
+        let xxy = nat_add_expr(&mut b, xx, bv1);
+        let i_p1 = nat_add_expr(&mut b, bv0, one);
+        let i_hi = b.app_many(shl, &[i_p1, k70]);
+        let s1 = nat_add_expr(&mut b, xxy, i_hi);
+        let f_body = nat_add_expr(&mut b, s1, cw5_e);
+        let f_l2 = b.lam(i_n, nat, f_body, BinderInfo::Default);
+        let f_l1 = b.lam(y_n, nat, f_l2, BinderInfo::Default);
+        let f_val = b.lam(x_n, nat, f_l1, BinderInfo::Default);
+        let f_ty = b.forall_e(x_n, nat, bin_ty, BinderInfo::Default);
+        let f_name = b.name(&format!("Fuzz.idxBigF_{case_id}"));
+        b.add_def(f_name, vec![], f_ty, f_val, Hints::Regular(2));
+        let f_c = b.cnst_id(f_name, vec![]);
+
+        let ae = b.nat_lit(a.to_string());
+        let be = b.nat_lit(bv_hi.to_string());
+        let x_lo_e = b.nat_lit(x_lo.to_string());
+        let y_lo_e = b.nat_lit(y_lo.to_string());
+        let x_hi = b.app_many(shl, &[ae, k70]);
+        let y_hi = b.app_many(shl, &[be, k70]);
+        let x_init = nat_add_expr(&mut b, x_hi, x_lo_e);
+        let y_init = nat_add_expr(&mut b, y_hi, y_lo_e);
+
+        // Bind `x, y, k, j` -> inside body: j=0, k=1, y=2, x=3.
+        // Force `x` and `y` to `Cell::Big` BEFORE `churn(10)` (GC #1) so both enter `t1` as
+        // surviving `Cell::Big` heap cells (`< survivors`), get relocated by `t2` (GC #2) along
+        // with `f_big`'s cached `Cell::Big` result, and get a true cross-GC hit in `t3`!
+        let bv3 = b.bvar(3);
+        let wk = b.nat_lit(warm_k.to_string());
+        let wj = b.nat_lit(warm_j.to_string());
+        let warm_op = b.app_many(idx_op_c, &[wk, wj]);
+        let x_bit = b.app_many(land, &[bv3, one]);
+        let y_bit = b.app_many(land, &[bv2, one]);
+        let force_xy = nat_add_expr(&mut b, x_bit, y_bit);
+        let warm_and_force = nat_add_expr(&mut b, warm_op, force_xy);
+        let (c10_e, c10_v) = mk_churn(&mut b, 10);
+        let t0 = nat_add_expr(&mut b, warm_and_force, c10_e);
+        let idx_e = b.nat_lit(idx.to_string());
+        let idx1_e = b.nat_lit((idx + 1).to_string());
+        let t1 = b.app_many(f_c, &[bv3, bv2, idx_e]);
+        let (c8_e, c8_v) = mk_churn(&mut b, 8);
+        let susp_idx = b.app_many(idx_op_c, &[bv1, bv0]);
+        let t3 = b.app_many(f_c, &[bv3, bv2, susp_idx]);
+        let t4 = b.app_many(f_c, &[bv2, bv3, idx_e]);
+        let t5 = b.app_many(f_c, &[bv3, bv2, idx1_e]);
+        let t6 = b.app_many(f_c, &[bv3, bv2, susp_idx]);
+
+        let sum01 = nat_add_expr(&mut b, t0, t1);
+        let sum02 = nat_add_expr(&mut b, sum01, c8_e);
+        let sum03 = nat_add_expr(&mut b, sum02, t3);
+        let sum04 = nat_add_expr(&mut b, sum03, t4);
+        let sum05 = nat_add_expr(&mut b, sum04, t5);
+        let total = nat_add_expr(&mut b, sum05, t6);
+
+        let k255 = b.nat_lit("255");
+        let tot_n = b.name("tot");
+        let hi_part = b.app_many(shr, &[bv0, k70]);
+        let lo_part = b.app_many(land, &[bv0, k255]);
+        let obs = nat_add_expr(&mut b, hi_part, lo_part);
+        let body = b.let_e(tot_n, nat, total, obs, false);
+
+        let k_n = b.name("k");
+        let j_n = b.name("j");
+        let k_lit = b.nat_lit(k_val.to_string());
+        let j_lit = b.nat_lit(j_val.to_string());
+        let e1 = b.let_e(j_n, nat, j_lit, body, false);
+        let e2 = b.let_e(k_n, nat, k_lit, e1, false);
+        let e3 = b.let_e(y_n, nat, y_init, e2, false);
+        let lhs = b.let_e(x_n, nat, x_init, e3, false);
+
+        let hi_expected = 9 * a + 6 * bv_hi + 5 * idx + 6;
+        let force_v = (x_lo & 1) + (y_lo & 1);
+        let lo_sum = (warm_res + force_v + c10_v)
+            + c8_v
+            + 4 * (2 * x_lo + y_lo + cw5_v)
+            + (2 * y_lo + x_lo + cw5_v);
+        let expected = hi_expected + (lo_sum & 255);
+        let rhs_val = if expect_accept {
+            expected
+        } else {
+            expected + 1
+        };
+        let rhs = b.nat_lit(rhs_val.to_string());
+        let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+        let thm = b.name(&format!("Fuzz.indexedBig_{case_id}"));
+        b.add_thm(thm, vec![], eq_ty, refl_val);
+
+        return GeneratedCase {
+            family: "indexed_calls_gc",
+            expect_accept,
+            summary: format!("big op={op_const_name} idx={idx}, accept={expect_accept}"),
+            doc: b.finish(),
+        };
+    }
+
+    // Sub-mode A: `PProd Nat Nat` surviving heap cells (works in both embedded and full preludes).
+    let pp = b.cnst("PProd", vec![l1, l1]);
+    let pair_ty = b.app_many(pp, &[nat, nat]);
+    let pp_mk = b.cnst("PProd.mk", vec![l1, l1]);
+    let pprod_n = b.name("PProd");
+
+    let x1_raw = rng.gen_range_u64(1, 20);
+    let x2_raw = rng.gen_range_u64(1, 20);
+    let mut y1 = rng.gen_range_u64(1, 20);
+    if y1 == x1_raw {
+        y1 += 1;
+    }
+    let y2 = rng.gen_range_u64(1, 20);
+    let work = rng.gen_range_u64(4, 9);
+    let via_thunk = rng.gen_bool(1, 2);
+
+    let x_n = b.name("x");
+    let y_n = b.name("y");
+    let i_n = b.name("i");
+    let p_to_nat = b.forall_e(i_n, nat, nat, BinderInfo::Default);
+    let pp_to_nat = b.forall_e(y_n, pair_ty, p_to_nat, BinderInfo::Default);
+    let f_ty = b.forall_e(x_n, pair_ty, pp_to_nat, BinderInfo::Default);
+
+    // `f1 x y i := ((x.1 + 2*x.2) + (4*y.1 + y.2 + i)) + churn(work)`
+    let x1_p = b.proj(pprod_n, 0, bv2);
+    let x2_p = b.proj(pprod_n, 1, bv2);
+    let y1_p = b.proj(pprod_n, 0, bv1);
+    let y2_p = b.proj(pprod_n, 1, bv1);
+    let x2_2 = nat_add_expr(&mut b, x2_p, x2_p);
+    let x_part = nat_add_expr(&mut b, x1_p, x2_2);
+    let y1_2 = nat_add_expr(&mut b, y1_p, y1_p);
+    let y1_4 = nat_add_expr(&mut b, y1_2, y1_2);
+    let y2_i = nat_add_expr(&mut b, y2_p, bv0);
+    let y_part = nat_add_expr(&mut b, y1_4, y2_i);
+    let xy_part = nat_add_expr(&mut b, x_part, y_part);
+    let (cw_e, cw_v) = mk_churn(&mut b, work);
+    let f1_body = nat_add_expr(&mut b, xy_part, cw_e);
+    let f1_l2 = b.lam(i_n, nat, f1_body, BinderInfo::Default);
+    let f1_l1 = b.lam(y_n, pair_ty, f1_l2, BinderInfo::Default);
+    let f1_val = b.lam(x_n, pair_ty, f1_l1, BinderInfo::Default);
+    let f1_name = b.name(&format!("Fuzz.idxF1_{case_id}"));
+    b.add_def(f1_name, vec![], f_ty, f1_val, Hints::Regular(2));
+    let f1_c = b.cnst_id(f1_name, vec![]);
+
+    // `f2 x y i := (2*x.1 + x.2) + (y.1 + 3*y.2 + i + 1)` (distinct monomorphic function!)
+    let x1_2 = nat_add_expr(&mut b, x1_p, x1_p);
+    let f2_x = nat_add_expr(&mut b, x1_2, x2_p);
+    let y2_2 = nat_add_expr(&mut b, y2_p, y2_p);
+    let y2_3 = nat_add_expr(&mut b, y2_2, y2_p);
+    let one = b.nat_lit("1");
+    let i_p1 = nat_add_expr(&mut b, bv0, one);
+    let y2_3_i1 = nat_add_expr(&mut b, y2_3, i_p1);
+    let f2_y = nat_add_expr(&mut b, y1_p, y2_3_i1);
+    let f2_body = nat_add_expr(&mut b, f2_x, f2_y);
+    let f2_l2 = b.lam(i_n, nat, f2_body, BinderInfo::Default);
+    let f2_l1 = b.lam(y_n, pair_ty, f2_l2, BinderInfo::Default);
+    let f2_val = b.lam(x_n, pair_ty, f2_l1, BinderInfo::Default);
+    let f2_name = b.name(&format!("Fuzz.idxF2_{case_id}"));
+    b.add_def(f2_name, vec![], f_ty, f2_val, Hints::Regular(2));
+    let f2_c = b.cnst_id(f2_name, vec![]);
+
+    // `g x y i := f1 x y i` (tail-call wrapper exercising `self.update` reuse!)
+    let g_body = b.app_many(f1_c, &[bv2, bv1, bv0]);
+    let g_l2 = b.lam(i_n, nat, g_body, BinderInfo::Default);
+    let g_l1 = b.lam(y_n, pair_ty, g_l2, BinderInfo::Default);
+    let g_val = b.lam(x_n, pair_ty, g_l1, BinderInfo::Default);
+    let g_name = b.name(&format!("Fuzz.idxTailG_{case_id}"));
+    b.add_def(g_name, vec![], f_ty, g_val, Hints::Regular(3));
+    let g_c = b.cnst_id(g_name, vec![]);
+
+    let (x_init, x1, x2) = if via_thunk {
+        let (c3_e, c3_v) = mk_churn(&mut b, 3);
+        let mk_fst = nat_add_expr(&mut b, bv1, c3_e);
+        let mk_snd = nat_add_expr(&mut b, bv0, one);
+        let mk_body = b.app_many(pp_mk, &[nat, nat, mk_fst, mk_snd]);
+        let mk_l1 = b.lam(b_n, nat, mk_body, BinderInfo::Default);
+        let mk_val = b.lam(a_n, nat, mk_l1, BinderInfo::Default);
+        let nat_to_pair = b.forall_e(b_n, nat, pair_ty, BinderInfo::Default);
+        let mk_ty = b.forall_e(a_n, nat, nat_to_pair, BinderInfo::Default);
+        let mk_name = b.name(&format!("Fuzz.mkPair_{case_id}"));
+        b.add_def(mk_name, vec![], mk_ty, mk_val, Hints::Regular(1));
+        let mk_c = b.cnst_id(mk_name, vec![]);
+        let e_x1 = b.nat_lit(x1_raw.to_string());
+        let e_x2 = b.nat_lit(x2_raw.to_string());
+        (b.app_many(mk_c, &[e_x1, e_x2]), x1_raw + c3_v, x2_raw + 1)
+    } else {
+        let e_x1 = b.nat_lit(x1_raw.to_string());
+        let e_x2 = b.nat_lit(x2_raw.to_string());
+        (b.app_many(pp_mk, &[nat, nat, e_x1, e_x2]), x1_raw, x2_raw)
+    };
+    let e_y1 = b.nat_lit(y1.to_string());
+    let e_y2 = b.nat_lit(y2.to_string());
+    let y_init = b.app_many(pp_mk, &[nat, nat, e_y1, e_y2]);
+
+    // Inside 6 nested `let`s (`x, y, k, j, ke, je`):
+    // je=0, ke=1, j=2, k=3, y=4, x=5.
+    let bv3 = b.bvar(3);
+    let bv4 = b.bvar(4);
+    let bv5 = b.bvar(5);
+
+    let wk = b.nat_lit(warm_k.to_string());
+    let wj = b.nat_lit(warm_j.to_string());
+    let warm_op = b.app_many(idx_op_c, &[wk, wj]);
+    let (c10_e, c10_v) = mk_churn(&mut b, 10);
+    // When `!via_thunk`, force `x.1 + y.1` BEFORE GC #1 (`c10_e`) so `x` and `y` enter `t1`
+    // already as surviving `Cell::Data` cells and `t3` hits their cross-GC relocated entry.
+    // When `via_thunk`, leave `x` unforced before `t1` so `t1` forces `Thunk -> Alias`, GC #2
+    // drops the old key, `t3` caches the new `Cell::Data` key, `c6_e` triggers GC #3, and `t7`
+    // gets a cross-GC tail-call cache hit!
+    let (t0, t0_v) = if via_thunk {
+        (nat_add_expr(&mut b, warm_op, c10_e), warm_res + c10_v)
+    } else {
+        let fx = b.proj(pprod_n, 0, bv5);
+        let fy = b.proj(pprod_n, 0, bv4);
+        let fxy = nat_add_expr(&mut b, fx, fy);
+        let wf = nat_add_expr(&mut b, warm_op, fxy);
+        (nat_add_expr(&mut b, wf, c10_e), warm_res + x1 + y1 + c10_v)
+    };
+
+    let idx_e = b.nat_lit(idx.to_string());
+    let idx1_e = b.nat_lit((idx + 1).to_string());
+    let t1 = b.app_many(f1_c, &[bv5, bv4, idx_e]);
+    let (c8_e, c8_v) = mk_churn(&mut b, 8);
+    let susp_idx = b.app_many(idx_op_c, &[bv3, bv2]);
+    let t3 = b.app_many(f1_c, &[bv5, bv4, susp_idx]);
+    let t4 = b.app_many(f1_c, &[bv4, bv5, idx_e]);
+    let t5 = b.app_many(f1_c, &[bv5, bv4, idx1_e]);
+    let t6 = b.app_many(f2_c, &[bv5, bv4, idx_e]);
+    let (c6_e, c6_v) = mk_churn(&mut b, 6);
+    let t7 = b.app_many(g_c, &[bv5, bv4, susp_idx]);
+    let susp_edge = b.app_many(idx_op_c, &[bv1, bv0]);
+    let t8 = b.app_many(f1_c, &[bv5, bv4, susp_edge]);
+
+    let s1 = nat_add_expr(&mut b, t0, t1);
+    let s2 = nat_add_expr(&mut b, s1, c8_e);
+    let s3 = nat_add_expr(&mut b, s2, t3);
+    let s4 = nat_add_expr(&mut b, s3, t4);
+    let s5 = nat_add_expr(&mut b, s4, t5);
+    let s6 = nat_add_expr(&mut b, s5, t6);
+    let s6b = nat_add_expr(&mut b, s6, c6_e);
+    let s7 = nat_add_expr(&mut b, s6b, t7);
+    let body = nat_add_expr(&mut b, s7, t8);
+
+    let k_n = b.name("k");
+    let j_n = b.name("j");
+    let ke_n = b.name("ke");
+    let je_n = b.name("je");
+    let k_lit = b.nat_lit(k_val.to_string());
+    let j_lit = b.nat_lit(j_val.to_string());
+    let ke_lit = b.nat_lit(ke_val.to_string());
+    let je_lit = b.nat_lit(je_val.to_string());
+
+    let e0 = b.let_e(je_n, nat, je_lit, body, false);
+    let e1 = b.let_e(ke_n, nat, ke_lit, e0, false);
+    let e2 = b.let_e(j_n, nat, j_lit, e1, false);
+    let e3 = b.let_e(k_n, nat, k_lit, e2, false);
+    let e4 = b.let_e(y_n, pair_ty, y_init, e3, false);
+    let lhs = b.let_e(x_n, pair_ty, x_init, e4, false);
+
+    let f1_eval = |a1: u64, a2: u64, b1: u64, b2: u64, iv: u64| -> u64 {
+        a1 + 2 * a2 + 4 * b1 + b2 + iv + cw_v
+    };
+    let f2_eval =
+        |a1: u64, a2: u64, b1: u64, b2: u64, iv: u64| -> u64 { 2 * a1 + a2 + b1 + 3 * b2 + iv + 1 };
+
+    let expected = t0_v
+        + f1_eval(x1, x2, y1, y2, idx)
+        + c8_v
+        + f1_eval(x1, x2, y1, y2, idx)
+        + f1_eval(y1, y2, x1, x2, idx)
+        + f1_eval(x1, x2, y1, y2, idx + 1)
+        + f2_eval(x1, x2, y1, y2, idx)
+        + c6_v
+        + f1_eval(x1, x2, y1, y2, idx)
+        + f1_eval(x1, x2, y1, y2, edge_res);
+
+    let rhs_val = if expect_accept {
+        expected
+    } else {
+        expected + 1
+    };
+    let rhs = b.nat_lit(rhs_val.to_string());
+    let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+    let thm = b.name(&format!("Fuzz.indexedPair_{case_id}"));
+    b.add_thm(thm, vec![], eq_ty, refl_val);
+
+    GeneratedCase {
+        family: "indexed_calls_gc",
+        expect_accept,
+        summary: format!(
+            "pair op={op_const_name} thunk={via_thunk} idx={idx}, accept={expect_accept}"
+        ),
+        doc: b.finish(),
     }
 }

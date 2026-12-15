@@ -176,7 +176,12 @@ impl Machine<'_> {
                     break;
                 }
                 // Decide which keys survived before tracing any cached value.
-                self.sharing.trace(old, &mut live, bytes);
+                let sharing_bytes = if self.fuzz_large() {
+                    (1 << 20) + 1
+                } else {
+                    bytes
+                };
+                self.sharing.trace(old, &mut live, sharing_bytes);
                 traced_keys = true;
                 continue;
             }
