@@ -13,6 +13,7 @@ use std::borrow::Cow;
 mod bits;
 mod digits;
 mod gc;
+mod indexed;
 pub(super) use digits::band;
 use digits::{View, Wide};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
@@ -225,6 +226,7 @@ pub(super) struct Machine<'a> {
     // can be recycled. A key is the source expression and *all* slots it
     // reads, in de Bruijn order. It cannot contain open universes.
     weak: Map<[T; 4], T>,
+    indexed: indexed::Calls,
     // Keep a bounded set of single-slot thunks through collection. Both
     // the captured slot and its result are GC roots with movable IDs.
     // Larger heaps revert to generation-local sharing.
@@ -282,6 +284,7 @@ impl<'a> Machine<'a> {
             mask_cache: Map::default(),
             last: Atom(0),
             weak: Map::default(),
+            indexed: indexed::Calls::default(),
             captured: Map::default(),
             symbol: 0,
             lengths: Map::default(),
@@ -438,35 +441,42 @@ impl<'a> Machine<'a> {
         (n != 0 && self.p.by_name[n as usize] < self.limit && self.p.ctor(n).is_some())
             .then_some(SYM | n)
     }
+    fn small_nat(op: Op, x: u64, y: u64) -> Option<u64> {
+        use Op::*;
+        match op {
+            Add => x.checked_add(y),
+            Sub => Some(x.saturating_sub(y)),
+            Mul => x.checked_mul(y),
+            Div => Some(x.checked_div(y).unwrap_or(0)),
+            Mod => Some(x.checked_rem(y).unwrap_or(x)),
+            Pow if y <= u32::MAX as u64 => x.checked_pow(y as u32),
+            Pow => None,
+            Gcd => {
+                let (mut x, mut y) = (x, y);
+                while y != 0 {
+                    (x, y) = (y, x % y)
+                }
+                Some(x)
+            }
+            And => Some(x & y),
+            Or => Some(x | y),
+            Xor => Some(x ^ y),
+            Shl if y < 64 && y <= x.leading_zeros() as u64 => Some(x << y),
+            Shl => None,
+            Shr => Some(if y >= 64 { 0 } else { x >> y }),
+            Beq | Ble => None,
+        }
+    }
     #[inline]
     pub(super) fn op(&mut self, op: Op, a: T, b: T) -> Option<T> {
-        use Op::*;
         if let (Some(x), Some(y)) = (self.small(a), self.small(b)) {
-            let z = match op {
-                Add => x.checked_add(y),
-                Sub => Some(x.saturating_sub(y)),
-                Mul => x.checked_mul(y),
-                Div => Some(x.checked_div(y).unwrap_or(0)),
-                Mod => Some(x.checked_rem(y).unwrap_or(x)),
-                Pow if y <= u32::MAX as u64 => x.checked_pow(y as u32),
-                Pow => None,
-                Gcd => {
-                    let (mut x, mut y) = (x, y);
-                    while y != 0 {
-                        (x, y) = (y, x % y)
-                    }
-                    Some(x)
-                }
-                And => Some(x & y),
-                Or => Some(x | y),
-                Xor => Some(x ^ y),
-                Shl if y < 64 && y <= x.leading_zeros() as u64 => Some(x << y),
-                Shl => None,
-                Shr => Some(if y >= 64 { 0 } else { x >> y }),
-                Beq => return self.boolean(x == y),
-                Ble => return self.boolean(x <= y),
-            };
-            if let Some(n) = z {
+            if matches!(op, Op::Beq) {
+                return self.boolean(x == y);
+            }
+            if matches!(op, Op::Ble) {
+                return self.boolean(x <= y);
+            }
+            if let Some(n) = Self::small_nat(op, x, y) {
                 return Some(self.num(n));
             }
         }
@@ -1408,21 +1418,25 @@ impl<'a> Machine<'a> {
                     } else {
                         match d.kind {
                             Kind::Def { rhs, .. } => {
-                                if !SYMBOLIC
-                                    && !self.selecting
-                                    && arity == 3
-                                    && d.params == 0
-                                    && let Some(field) = self.selector(n, self.args[self.base])
-                                {
-                                    let record = self.deref(self.args[self.base + 1]);
-                                    self.args.truncate(self.base);
-                                    next = if let Some(v) = self.project(record, field) {
-                                        Atom(v)
-                                    } else {
-                                        self.need(Need::Project(field));
-                                        Atom(record)
-                                    };
-                                    continue;
+                                if !SYMBOLIC && !self.selecting && arity == 3 && d.params == 0 {
+                                    if let Some(field) = self.selector(n, self.args[self.base]) {
+                                        let record = self.deref(self.args[self.base + 1]);
+                                        self.args.truncate(self.base);
+                                        next = if let Some(v) = self.project(record, field) {
+                                            Atom(v)
+                                        } else {
+                                            self.need(Need::Project(field));
+                                            Atom(record)
+                                        };
+                                        continue;
+                                    }
+                                    if self.indexed.survivors != 0
+                                        && let Some(v) = self.indexed_call(n)
+                                    {
+                                        self.args.truncate(self.base);
+                                        next = Atom(v);
+                                        continue;
+                                    }
                                 }
                                 if !SYMBOLIC && !self.selecting && arity == 2 && d.params == 0 {
                                     let x = self.args[self.base + 1];
@@ -1932,6 +1946,56 @@ mod tests {
             fields: 1,
         });
         p
+    }
+
+    #[test]
+    fn indexed_computation_shares_only_the_same_call_across_collections() {
+        // f x y i = x - (y - i). Reversing x and y changes the answer.
+        let mut p = two_symbols();
+        // The inner subtraction is suspended, so it must not be an opaque axiom.
+        p.decls[0].kind = Kind::Def { rhs: 0, height: 1 };
+        p.decls[1].kind = Kind::Def { rhs: 10, height: 1 };
+        p.exprs.extend([
+            Expr::new(CONST, 1, 0),
+            Expr::new(BVAR, 0, 2),
+            Expr::new(BVAR, 0, 1),
+            Expr::new(BVAR, 0, 0),
+            Expr::new(APP, 0, 2),
+            Expr::new(APP, 4, 3),
+            Expr::new(APP, 0, 1),
+            Expr::new(APP, 6, 5),
+            Expr::new(LAM, 0, 7),
+            Expr::new(LAM, 0, 8),
+            Expr::new(LAM, 0, 9),
+        ]);
+        p.uses.extend([0, 4, 2, 1, 2, 3, 4, 7, 3, 1, 0]);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.prim.ops.insert(1, Op::Sub);
+        c.limit = 2;
+        let mut m = Machine::new(&c);
+        let call = |m: &mut Machine<'_>, x, y, i, expected| {
+            m.args.extend([NUM | i, y, x]);
+            let before = m.fuel;
+            assert!(m.run(SYM | 2, &mut Args::new(), false) == Some(Scalar::Number(expected)));
+            m.fuel - before
+        };
+        let x = m.alloc(Cell::Wide(11));
+        let y = m.alloc(Cell::Wide(7));
+        let unshared = call(&mut m, x, y, 3, 7);
+        m.args.extend([x, y]);
+        m.collect(&mut Atom(NUM)).unwrap();
+        let y = m.args.pop().unwrap();
+        let x = m.args.pop().unwrap();
+        assert_eq!(call(&mut m, x, y, 3, 7), unshared);
+        m.args.extend([y, x]);
+        m.collect(&mut Atom(NUM)).unwrap();
+        let moved_x = m.args.pop().unwrap();
+        let moved_y = m.args.pop().unwrap();
+        assert_ne!(x, moved_x);
+        assert!(call(&mut m, moved_x, moved_y, 3, 7) < unshared);
+        assert_eq!(call(&mut m, moved_y, moved_x, 3, 0), unshared);
+        assert_eq!(call(&mut m, moved_x, moved_y, 2, 6), unshared);
     }
 
     #[test]

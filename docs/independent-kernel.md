@@ -89,6 +89,13 @@ diagram illustrates what happens during longer reductions.
    During long computations the evaluator follows live values from pending
    operations and reclaims unreachable intermediate terms.
 
+For a repeated call such as `f x y i`, the scalar evaluator can keep the
+result across collections while both inputs remain live. For example,
+`f x y 5` and `f x y (k - j)` can share a result when `k` and `j` already
+hold the natural numbers 9 and 4. The evaluator checks the operation and
+the identities of both inputs. It never forces an argument to find a match.
+Discarding a cached result just means computing it again on demand.
+
 Deeply nested proofs can use the same expression in many local contexts.
 For example, `fun x => x + a` captures `a`. Changing an unrelated hypothesis
 leaves that closure unchanged. For distant variables the checker computes

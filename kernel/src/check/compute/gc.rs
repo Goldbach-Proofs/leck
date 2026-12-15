@@ -17,7 +17,7 @@ fn link(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
     }
     forward(src, dest, t);
 }
-fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
+pub(super) fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
     if *t == 0 || *t & KIND != 0 {
         return;
     }
@@ -191,7 +191,17 @@ impl Machine<'_> {
         }
         self.calls = calls;
         let mut i = 1;
-        while i < live.len() {
+        let mut traced_index = false;
+        loop {
+            if i == live.len() {
+                if traced_index {
+                    break;
+                }
+                // Decide which keys survived before tracing any cached value.
+                self.indexed.trace(old, &mut live, bytes);
+                traced_index = true;
+                continue;
+            }
             let mut node = live[i];
             match &mut node {
                 Cell::Apply2(f, a, b) => {
@@ -256,6 +266,7 @@ impl Machine<'_> {
         // computation is allowed to complete. Bound the extra allocation
         // between copies of large heaps, rather than dropping the result.
         let used = live.len() + packed.len().div_ceil(4);
+        self.indexed.survivors = live.len();
         self.threshold = (used + used.min(8 << 20)).max(1 << 20);
         self.cells = live;
         self.packed = packed;
