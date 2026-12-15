@@ -228,6 +228,9 @@ pub(super) struct Machine<'a> {
     // can be recycled. A key is the source expression and *all* slots it
     // reads, in de Bruijn order. It cannot contain open universes.
     weak: Map<[T; 4], T>,
+    // Same lifetime as weak. A closure ID includes its entire environment.
+    // Keep a separate allowance so a scan cannot displace suspended terms.
+    applications: Map<(T, T), T>,
     indexed: indexed::Calls,
     // Keep a bounded set of single-slot thunks through collection. Both
     // the captured slot and its result are GC roots with movable IDs.
@@ -287,6 +290,7 @@ impl<'a> Machine<'a> {
             mask_cache: Map::default(),
             last: Atom(0),
             weak: Map::default(),
+            applications: Map::default(),
             indexed: indexed::Calls::default(),
             captured: Map::default(),
             symbol: 0,
@@ -883,6 +887,29 @@ impl<'a> Machine<'a> {
         }
         self.cells[t as usize] = Cell::Busy;
         self.update = t;
+    }
+    // A recursor may return a function which is shared, then applied at
+    // the same index down both branches of a recursion. Share the ordinary
+    // thunk update, never a partial result or an evaluation still in flight.
+    fn application(&mut self, closure: T) -> Option<T> {
+        let index = self.deref(self.args[self.base]);
+        if index & KIND != NUM {
+            return None;
+        }
+        let key = (closure, index);
+        if let Some(&id) = self.applications.get(&key) {
+            return match self.cells[id as usize] {
+                Cell::Alias(result) => Some(result),
+                _ => None,
+            };
+        }
+        if self.applications.len() < 8192 {
+            if self.update == 0 {
+                self.update = self.alloc(Cell::Busy);
+            }
+            self.applications.insert(key, self.update);
+        }
+        None
     }
     fn option(&mut self, value: Option<T>) -> Option<T> {
         let ctor = if value.is_some() {
@@ -1618,6 +1645,14 @@ impl<'a> Machine<'a> {
                         if self.args.len() == self.base {
                             return None;
                         }
+                        if batch
+                            && self.args.len() == self.base + 1
+                            && let Some(result) = self.application(t)
+                        {
+                            self.args.pop();
+                            next = Atom(result);
+                            continue;
+                        }
                         let x = self.args.bind(&mut self.cells, e, env)?;
                         next = Code(e, self.alloc(Cell::Slot(x, env)));
                         continue;
@@ -1649,6 +1684,7 @@ impl<'a> Machine<'a> {
                     self.cells[self.update as usize] = Cell::Alias(value);
                 }
                 let Some(frame) = self.frames.pop() else {
+                    self.update = 0;
                     let result = self.result(value);
                     if !probe || result.is_some() || path.len() >= 4 {
                         return result;
@@ -1659,7 +1695,6 @@ impl<'a> Machine<'a> {
                         return None;
                     }
                     path.push(ctor);
-                    self.update = 0;
                     next = Atom(self.project(value, 0)?);
                     continue 'run;
                 };
@@ -2100,6 +2135,58 @@ mod tests {
         assert!(matches!(m.cells[lazy as usize], Cell::Thunk(..)));
         assert_eq!(m.calls.len(), 2);
         assert!(naturals.store.lock().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn closure_applications_use_exact_keys_only_until_collection() {
+        // Two instances of the same body, fun i => x + i.
+        let mut p = two_symbols();
+        p.exprs.extend([
+            Expr::new(CONST, 1, 0),
+            Expr::new(BVAR, 0, 1),
+            Expr::new(BVAR, 0, 0),
+            Expr::new(APP, 0, 1),
+            Expr::new(APP, 3, 2),
+        ]);
+        p.uses.extend([0, 2, 1, 2, 3]);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.prim.ops.insert(1, Op::Add);
+        c.limit = 2;
+        let mut m = Machine::new(&c);
+        let closure = |m: &mut Machine<'_>, x| {
+            let env = m.alloc(Cell::Slot(NUM | x, 0));
+            m.alloc(Cell::Lam(4, env))
+        };
+        let call = |m: &mut Machine<'_>, f, i, expected| {
+            m.args.push(i);
+            let before = m.fuel;
+            assert!(m.run(f, &mut Args::new(), false) == Some(Scalar::Number(expected)));
+            m.fuel - before
+        };
+        let f = closure(&mut m, 3);
+        let g = closure(&mut m, 8);
+        let cost = call(&mut m, f, NUM | 4, 7);
+        let alias = m.alloc(Cell::Alias(NUM | 4));
+        assert!(call(&mut m, f, alias, 7) < cost);
+        assert_eq!(call(&mut m, g, NUM | 4, 12), cost);
+        assert_eq!(call(&mut m, f, NUM | 5, 8), cost);
+        let pending = m.alloc(Cell::Thunk(2, 0));
+        m.args.push(pending);
+        assert_eq!(m.application(f), None);
+        assert!(matches!(m.cells[pending as usize], Cell::Thunk(..)));
+        m.args.pop();
+        m.args.push(NUM | 9);
+        assert_eq!(m.application(f), None);
+        assert_eq!(m.application(f), None);
+        m.args.pop();
+        m.update = 0;
+        m.collect(&mut Atom(NUM)).unwrap();
+        assert!(m.applications.is_empty());
+        assert_eq!(m.cells.len(), 1);
+        let recycled = closure(&mut m, 12);
+        assert_eq!(recycled, f);
+        assert_eq!(call(&mut m, recycled, NUM | 4, 16), cost);
     }
 
     #[test]

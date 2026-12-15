@@ -136,6 +136,7 @@ impl Machine<'_> {
         }
         self.projections.clear();
         self.weak.clear();
+        self.applications.clear();
         self.lengths.clear();
         if self.big_bytes > 1 << 20 || self.threshold > 1 << 20 {
             self.captured.clear();

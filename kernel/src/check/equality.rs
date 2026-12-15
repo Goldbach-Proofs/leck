@@ -119,6 +119,28 @@ impl Check<'_> {
         let r = self.inst(t, x)?;
         self.eq(l, r)
     }
+    // A recursor or a direct wrapper such as casesOn can select just
+    // one of its function arguments. This only changes the order in which
+    // conversion proceeds. It never establishes equality by itself.
+    fn case_split(&self, v: V) -> bool {
+        let Const(k, _) = self.node(self.head(v)) else {
+            return false;
+        };
+        match self.p.get(k).map(|d| d.kind) {
+            Some(Kind::Rec(_)) => true,
+            Some(Kind::Def { rhs, .. }) => {
+                let mut e = self.p.expr(rhs);
+                while e.tag() == LAM {
+                    e = self.p.expr(e.b());
+                }
+                while e.tag() == APP {
+                    e = self.p.expr(e.a());
+                }
+                e.tag() == CONST && matches!(self.p.get(e.a()).map(|d| d.kind), Some(Kind::Rec(_)))
+            }
+            _ => false,
+        }
+    }
     // Try a potentially costly congruence step, then change direction if it
     // did not settle quickly. Interrupted comparisons are never memoized.
     fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
@@ -145,15 +167,13 @@ impl Check<'_> {
             }
         }
         if self.budget != u64::MAX {
-            // Inside an existing congruence attempt, comparing functions
-            // under fresh binders can spend the entire attempt on branches
-            // that the enclosing application discards. Give reduction a
-            // chance to select the branch first. If the head stays stuck,
-            // compare still checks all the arguments.
+            // A discarded branch can consume the whole attempt. For
+            // ordinary higher-order calls, however, comparing predicates
+            // first can avoid evaluating a whole collection.
             if !congr
-                || self.slice(a).iter().zip(self.slice(b)).any(|(&x, &y)| {
+                || (self.slice(a).iter().zip(self.slice(b)).any(|(&x, &y)| {
                     x != y && (matches!(self.node(x), Lam(..)) || matches!(self.node(y), Lam(..)))
-                })
+                }) && self.case_split(a))
             {
                 return Ok(None);
             }
@@ -241,7 +261,10 @@ impl Check<'_> {
         let mut observed = false;
         let mut path: SmallVec<[(V, V); 12]> = SmallVec::new();
         loop {
-            if a == b {
+            // The reduced sides may meet at different iterations, even
+            // inside a congruence probe. Compare exact interned values
+            // before attempting to force either of them any further.
+            if a == b || path.iter().rev().any(|&(l, r)| l == b || r == a) {
                 return Ok(true);
             }
             match (self.node(a), self.node(b)) {
@@ -287,9 +310,6 @@ impl Check<'_> {
             // before forcing a large recursor past the common head.
             if self.budget == u64::MAX {
                 for &(l, r) in path.iter().rev() {
-                    if l == b || r == a {
-                        return Ok(true);
-                    }
                     if l != a
                         && self.head(l) == self.head(b)
                         && matches!(self.node(b), App(..))
@@ -305,9 +325,9 @@ impl Check<'_> {
                         return Ok(true);
                     }
                 }
-                if path.len() < 32 {
-                    path.push((a, b))
-                }
+            }
+            if path.len() < 32 {
+                path.push((a, b));
             }
             if !observed && self.budget == u64::MAX {
                 // A local in an unused field need not prevent a literal
@@ -367,6 +387,19 @@ impl Check<'_> {
                 || (self.delta_height(b).is_some() && self.literal_eta(a, b)?)
             {
                 return Ok(true);
+            }
+            // In a bounded probe, first see if the other definition
+            // exposes the same projection. Reducing the projection itself
+            // can force an entire recursive computation.
+            if self.budget != u64::MAX {
+                if matches!(self.node(a), Proj(..)) && self.delta_height(b).is_some() {
+                    b = self.delta(b)?;
+                    continue;
+                }
+                if matches!(self.node(b), Proj(..)) && self.delta_height(a).is_some() {
+                    a = self.delta(a)?;
+                    continue;
+                }
             }
             let left = self.core(a)?;
             let right = self.core(b)?;
@@ -562,6 +595,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shared_projection_survives_asymmetric_unfolding() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let mut p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        // Add wrap : Nat → Nat := fun x => x at the height of Nat.add.
+        let nat_name = p.names.lookup("Nat").unwrap();
+        let ty = p.get(p.names.lookup("Nat.succ").unwrap()).unwrap().ty;
+        let wrap = p.by_name.len() as u32;
+        let e = p.exprs.len() as E;
+        p.exprs.extend([
+            Expr::new(CONST, nat_name, 0),
+            Expr::new(BVAR, 0, 0),
+            Expr::new(LAM, e, e + 1),
+        ]);
+        p.uses.extend([0, 1, 0]);
+        p.by_name.push(p.decls.len() as u32);
+        p.decls.push(Decl {
+            name: wrap,
+            params: 0,
+            ty,
+            kind: Kind::Def {
+                rhs: e + 2,
+                height: 1,
+            },
+            group: 0,
+        });
+
+        let outer = wrap + 1;
+        p.by_name.push(p.decls.len() as u32);
+        p.decls.push(Decl {
+            name: outer,
+            ..p.get(wrap).unwrap()
+        });
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let wrap = c.v(Const(wrap, 0));
+        let nat = c.v(Const(nat_name, 0));
+        let pair = p.names.lookup("PProd").unwrap();
+        let levels = c.h.levels.lists.intern(&[1, 1]);
+        let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), levels));
+        let one = c.v(Small(1));
+        let two = c.v(Small(2));
+        let record = c.apps(mk, &[nat, nat, one, two]);
+        let field = c.v(Proj(pair, 0, record));
+        let wrapped = c.app(wrap, field);
+        assert_eq!(c.speculate(field, wrapped, false).unwrap(), Some(true));
+        assert_eq!(c.h.memo[record as usize].wh, 0);
+        // After one simultaneous step (wrap x, outer (wrap x))
+        // becomes (x, wrap x). The two paths have already met.
+        let outer = c.v(Const(outer, 0));
+        let long = c.app(outer, wrapped);
+        assert_eq!(c.speculate(wrapped, long, false).unwrap(), Some(true));
+        assert_eq!(c.h.memo[record as usize].wh, 0);
+
+        let other = c.v(Proj(pair, 1, record));
+        assert!(!c.eq(wrapped, other).unwrap());
+    }
+
+    #[test]
     fn an_open_operand_can_project_a_constant_without_forcing_a_local() {
         let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
         let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
@@ -589,6 +681,31 @@ mod tests {
         assert_eq!(c.compute(unknown).unwrap(), None);
         assert_eq!(c.h.memo[unknown as usize].wh, 0);
         assert!(!c.eq(total, unknown).unwrap());
+    }
+
+    #[test]
+    fn nested_congruence_still_compares_function_fields() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let ty = c.abstract_pi(x, nat);
+        let zero = c.v(Small(0));
+        let body = c.v(Let(nat, x, x));
+        let f = c.abstract_lam(x, x);
+        let g = c.abstract_lam(x, body);
+        let h = c.abstract_lam(x, zero);
+        let levels = c.h.levels.lists.intern(&[1, 1]);
+        let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), levels));
+        let a = c.apps(mk, &[ty, nat, f, zero]);
+        let b = c.apps(mk, &[ty, nat, g, zero]);
+        let d = c.apps(mk, &[ty, nat, h, zero]);
+        c.budget = 3072;
+        assert_eq!(c.speculate(a, b, true).unwrap(), Some(true));
+        assert_eq!(c.speculate(a, d, true).unwrap(), Some(false));
     }
 
     #[test]
