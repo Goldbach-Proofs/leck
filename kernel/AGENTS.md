@@ -22,6 +22,11 @@ arguments, then vary each live input as a negative control. Include a case
 with no repeated work. Keep the check off the ordinary lambda-step path
 unless measurements justify that cost.
 
+Distinguish a suspended argument from a demanded call. Building keys for
+every intermediate argument can cost more than the work it saves. A
+lookup must leave the original environment available on a miss. Test
+both a short scope and a distant binding by forcing the resulting thunk.
+
 Check how early reuse interacts with later observations. Tail calls can
 publish to the same result slot. A second pending update can hide an
 existing lookup after a guard has exposed a large integer. Exercise both

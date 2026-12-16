@@ -61,12 +61,41 @@ impl Sharing {
 }
 
 impl Machine<'_> {
-    // Walk the linked environment once, even with many distant variables.
-    // Never demand an argument just to obtain a key.
+    // A suspended argument might never be demanded. Intern it by ready
+    // values, without building tuples of transient heap identities. A
+    // single captured field also has a dedicated root across collections.
+    // Once a body is actually entered, all stable identities are useful.
     #[inline]
-    fn bindings(&mut self, body: E, mut env: T) -> Option<Key> {
+    fn binding<const ENTERING: bool>(&self, raw: T, single: bool) -> Option<T> {
+        let v = self.deref(raw);
+        if !ENTERING && !single && v & KIND == 0 {
+            return None;
+        }
+        self.same_atom(v, v).then_some(v)
+    }
+
+    // Leave the caller's environment intact for the thunk on a miss.
+    // Walk it once. Stop at the first unavailable binding on short scopes.
+    #[inline]
+    fn bindings<const ENTERING: bool>(&mut self, body: E, mut env: T) -> Option<Key> {
         let mut key = Key::new();
         key.push(body);
+        let mut mask = self.p.uses[body as usize];
+        if mask & HIGH == 0 {
+            let single = mask.is_power_of_two();
+            while mask != 0 {
+                let Cell::Slot(raw, parent) = self.cells[env as usize] else {
+                    return None;
+                };
+                if mask & 1 != 0 {
+                    key.push(self.binding::<ENTERING>(raw, single)?);
+                }
+                env = parent;
+                mask >>= 1;
+            }
+            return Some(key);
+        }
+
         let mut pos = 0usize;
         for i in self.free.indices(self.p, body) {
             loop {
@@ -80,6 +109,10 @@ impl Machine<'_> {
                     break;
                 }
             }
+        }
+        let single = key.len() == 2;
+        for v in &mut key[1..] {
+            *v = self.binding::<ENTERING>(*v, single)?;
         }
         Some(key)
     }
@@ -119,15 +152,10 @@ impl Machine<'_> {
             let t = self.shared(body);
             return (!matches!(self.cells[t as usize], Cell::Busy)).then_some(t);
         }
-        let mut key = self.bindings(body, env)?;
-        let mut old = false;
-        for v in &mut key[1..] {
-            *v = self.deref(*v);
-            if !self.same_atom(*v, *v) {
-                return None;
-            }
-            old |= (*v as usize) < self.sharing.survivors;
-        }
+        let mut key = self.bindings::<ENTERING>(body, env)?;
+        let old = key[1..]
+            .iter()
+            .any(|&v| (v as usize) < self.sharing.survivors);
 
         // A shared table can be indexed by a suspended arithmetic expression.
         // Read only proven, ready operations, independent of argument order.
@@ -374,6 +402,40 @@ mod tests {
         assert!(matches!(m.enter(nested, scope), Code(..)));
         assert_eq!(m.sharing.young.len(), 1);
         assert_ne!(m.update, 0);
+    }
+
+    #[test]
+    fn suspension_keeps_the_original_environment_on_a_miss() {
+        for n in [4, 65] {
+            let p = difference(n, &[n - 1, 1, 0]);
+            let body = p.exprs.len() as E - n - 1;
+            let naturals = Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.prim.ops.insert(1, Op::Sub);
+            c.limit = 2;
+            let mut m = Machine::new(&c);
+            let outer = m.alloc(Cell::Wide(19));
+            let mut scope = m.alloc(Cell::Slot(outer, 0));
+            for i in (0..n - 1).rev() {
+                scope = m.alloc(Cell::Slot(NUM | (i + 2), scope));
+            }
+            let thunk = m.suspend(body, scope).unwrap();
+            assert!(
+                matches!(m.cells[thunk as usize], Cell::Thunk(e, x) if e == body && x == scope)
+            );
+            assert!(m.sharing.young.is_empty());
+            assert!(m.run(thunk, &mut Args::new(), false) == Some(Scalar::Number(14)));
+            // Entering the definition with the same heap input still shares.
+            let mut run = || {
+                m.args.extend((0..n - 1).map(|i| NUM | (i + 2)));
+                m.args.push(outer);
+                let before = m.fuel;
+                assert!(m.run(SYM | 2, &mut Args::new(), false) == Some(Scalar::Number(14)));
+                m.fuel - before
+            };
+            let cold = run();
+            assert!(run() < cold);
+        }
     }
 
     #[test]

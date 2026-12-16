@@ -94,8 +94,14 @@ evaluation of the same body. The key contains the body expression and the
 values of every free variable it references, in binding order. For example,
 in `def f (x y z : Nat) := x - y`, changing `z` leaves the key unchanged.
 Exchanging `x` and `y` can change the result and requires a separate entry.
-The same rule applies to suspended applications and stored closures. It
-works across binder batches and uses a sparse set for distant variables.
+Stored closures follow the same rule, including across binder batches.
+The evaluator uses a sparse set for distant variables.
+
+Before an argument is demanded, it may never need to run. The evaluator
+can share it by already available immediate values or a single captured
+field. It skips building a key from multiple bindings that still include
+heap references. Once the definition is called, the body can use the
+identities of all its heap inputs regardless of their number or order.
 A constructor that just wraps existing slots can use the fields directly
 without another lookup. An application with pending arguments cannot
 publish the caller's answer under the partially applied function.
