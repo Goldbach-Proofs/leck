@@ -125,7 +125,7 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
         packs := packs.insert (if owner.isEmpty then .anonymous else owner.toName) pack
         for (key, val) in pack do known := known.insert key val
   mark "auditing checked declarations"
-  let (axs, state) ← match auditDeclaration v.env n known with
+  let (axs, state) ← match auditNewDeclarations v.env n known with
     | .ok pair => pure pair
     | .error why => return result "incomplete" "incomplete_axiom_audit" [("reason", toJson why)]
   mark s!"audit complete ({state.visited} declarations visited)"
@@ -135,7 +135,6 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
   let mut imported := previous
   if state.visited > 0 then
     for (key, facts) in state.facts do
-      if known.contains key then continue
       if v.owners.contains key then
         if v.owners.find? key == some v.name then own := own.insert key facts
         else imported := imported.insert key facts
@@ -143,7 +142,9 @@ unsafe def queryTheorem (v : VerifiedModule) (req : TheoremRequest)
           for dep in info.getUsedConstantsAsSet do
             unless v.owners.contains dep do boundaries := boundaries.insert dep
     for k in boundaries do
-      if let some facts := state.facts[k]? then imported := imported.insert k facts
+      -- An entry point reached by a new declaration may already be in a shared pack.
+      if let some facts := state.facts[k]? <|> state.seed[k]? then
+        imported := imported.insert k facts
   let writeImports : Bool := imported.size > previous.size
   let writeTarget : Bool := own.size > localFacts.size
   mark s!"writing audit summaries ({imported.size} import facts, {own.size} target facts)"

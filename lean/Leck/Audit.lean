@@ -43,8 +43,12 @@ private partial def visit (env : Kernel.Environment) (name : Name) :
     StateT AuditState (Except String) Visit := do
   let s ← get
   if let some axs := s.facts[name]? then
-    modify fun s => { s with hits := s.hits + 1, used := if s.seed.contains name then s.used.insert name else s.used }
+    modify fun s => { s with hits := s.hits + 1 }
     return .done axs
+  unless s.seed.isEmpty do
+    if let some axs := s.seed[name]? then
+      modify fun s => { s with hits := s.hits + 1, used := s.used.insert name }
+      return .done axs
   if let some idx := s.active[name]? then return .active idx
   let some c := env.find? name | throw s!"missing checked declaration {name}"
   if c.isUnsafe || c.isPartial then throw s!"unverified dependency {name}"
@@ -77,11 +81,23 @@ private partial def visit (env : Kernel.Environment) (name : Name) :
     return { s with facts, active, partials, stack := s.stack.shrink index }
   return .done axs
 
-def auditDeclaration (env : Kernel.Environment) (name : Name) (known : AxiomTable := {}) :
+/-- Keep completed declarations separate from the immutable seed. Queries can publish
+    new summaries without copying or walking all the previously checked declarations. -/
+def auditNewDeclarations (env : Kernel.Environment) (name : Name) (known : AxiomTable) :
     Except String (Array Name × AuditState) := do
-  let (result, state) ← (visit env name).run {facts := known, seed := known}
+  let (result, state) ← (visit env name).run {seed := known}
   match result with
   | .done axs => return (axs, state)
   | .active _ => throw "unfinished axiom component"
+
+/-- Return the complete table, including the caller's previously checked declarations. -/
+def auditDeclaration (env : Kernel.Environment) (name : Name) (known : AxiomTable := {}) :
+    Except String (Array Name × AuditState) := do
+  let (axs, state) ← auditNewDeclarations env name known
+  if known.isEmpty then return (axs, state)
+  let mut facts := known
+  for (key, summary) in state.facts do
+    facts := facts.insert key summary
+  return (axs, { state with facts })
 
 end Leck
