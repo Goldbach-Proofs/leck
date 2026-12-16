@@ -19,7 +19,7 @@ Select the matching native worker through `LECK_WORKER`. Use the host's policy w
 | `session.prepare_goal(text)` | Elaborate or restore the expected proposition under the session's foundation. |
 | `session.pin_imports(&library)` | Resolve the actual import graph, digest-check compiled parts, obtain successful verification records and copy their certificates into private storage. |
 | `session.warm_imports(&imports, threads)` | Optionally restore the dependency prefix in the current worker before the first submission. Returns the length of the compatible prefix. The example exposes this through `--warm-imports`. |
-| `session.verify_with_imports(&imports, &submission)` | Snapshot the submitted bytes, validate their ordered imports and select the reachable verified dependencies. A new or changed dependency takes the ordinary verification path. |
+| `session.verify_with_imports(&imports, &submission)` | Snapshot the submitted bytes, validate their ordered imports and select the reachable verified dependencies. An already verified suffix can follow the pinned prefix. Other changes use ordinary verification. |
 | `module.theorem(name).check(&goal)` | Inspect the theorem declared by the target, audit its transitive axioms, ask the kernel to check the witness, then run the configured goal policy. |
 
 ```mermaid
@@ -38,6 +38,8 @@ flowchart LR
 ## Reuse and ownership
 
 The controller selects the worker, immutable foundation, toolchain and writable record store. Every non-foundation import still needs a binding in the submission manifest. Matching uses its logical name, ordered digests of the compiled parts and reachable import graph. Targets with split public and private parts keep their Lean visibility rules. When two imports define the same name, the target's actual import order determines the view used to audit the theorem.
+
+For a partial hit, Leck considers manifests with at most two unpinned modules besides the target. Each extra header requires a separate process. The reachable extras must follow the pinned prefix in dependency order. Leck snapshots their compiled parts, checks the manifest digests, and recomputes each replay key from its actual ordered imports. It reuses these modules only when every matching record and certificate in the writable store validates. A miss or damaged record triggers ordinary verification and repair. The same fallback applies if the order interleaves new and pinned modules, a pinned binding changes, or the manifest exceeds the extra module limit. The reported pinned count excludes these ordinary cache hits. The submitted target still follows the selected replay policy.
 
 The handle owns its copied files until it is dropped. An issued handle can survive a moved input file, a replaced shared certificate or a restarted worker. The ordinary store remains usable across processes and machines. To use the pinned snapshot in another session, that session must select the same worker, store path, toolchain and foundation. Each process issues its own in-memory handle. Applications can retain an old handle for work bound to that version while issuing the next one. An altered or unreadable submitted file produces an incomplete result.
 
@@ -62,7 +64,7 @@ session.warm_imports(&imports, 1)?;
 let checked = session.verify_with_imports(&imports, &submission)?;
 ```
 
-Opening checks the manifest digest, authority, object sizes, record identities and dependency edges. Workers share the same compiled parts and certificates on disk. Each target is still snapshotted and digest-checked. A changed binding or new import takes the ordinary resolver. The consumer can have an empty writable kernel store. For mutable library files use `session.pin_imports`, which takes private copies.
+Opening checks the manifest digest, authority, object sizes, record identities and dependency edges. Workers share the same compiled parts and certificates on disk. Each target is still snapshotted and digest-checked. The same prefix and suffix rules apply to read-only snapshots. The consumer can have an empty writable kernel store. For mutable library files use `session.pin_imports`, which takes private copies.
 
 The example judge can use an admitted snapshot with `--authority library.json --readonly-imports "$SNAPSHOTS/$snapshot_id" --snapshot-id "$snapshot_id"`. Put the publisher, workers and validating CLI on the same Lean toolchain and architecture.
 

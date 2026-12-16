@@ -513,6 +513,201 @@ fn foundation_operator_preserves_universes_references_and_axioms() -> Result<()>
 
 #[test]
 #[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
+fn warm_suffix_reuses_only_an_exact_pinned_prefix() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("lean-toolchain"),
+        include_str!("../lean-toolchain"),
+    )?;
+    fs::write(
+        root.join("lakefile.toml"),
+        "name=\"test\"\n[[lean_lib]]\nname=\"Lib\"\nglobs=[\"Lib.+\"]\n",
+    )?;
+    fs::create_dir(root.join("Lib"))?;
+    for (name, text) in [
+        (
+            "Base",
+            "module\npublic axiom First : True\npublic theorem Lib.base : True := First\n",
+        ),
+        (
+            "Mid",
+            "module\npublic import Lib.Base\npublic theorem Lib.mid : True := Lib.base\n",
+        ),
+        ("New", "theorem newLemma : True := True.intro\n"),
+        (
+            "After",
+            "module\npublic import Lib.Mid\npublic theorem Lib.after : True := Lib.mid\n",
+        ),
+        (
+            "Next",
+            "import Lib.After\ntheorem Lib.next : True := Lib.after\n",
+        ),
+        (
+            "Mixed",
+            "import Lib.Next\nimport Lib.After\ntheorem Lib.mixed : True := Lib.next\n",
+        ),
+        (
+            "Top",
+            "import Lib.Mixed\ntheorem Lib.top : True := Lib.mixed\n",
+        ),
+        (
+            "Outside",
+            "import Lib.New\nimport Lib.Mid\ntheorem Lib.outside : True := newLemma\n",
+        ),
+    ] {
+        fs::write(root.join("Lib").join(name).with_extension("lean"), text)?;
+    }
+    let build = || -> Result<()> {
+        let build = Command::new("lake")
+            .args(["build", "+Lib.Outside:olean", "+Lib.Top:olean"])
+            .current_dir(root)
+            .output()?;
+        ensure!(
+            build.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        Ok(())
+    };
+    build()?;
+    let roots = prepared(root, &["Lib.Mid"], &["Lib.Base", "Lib.Mid"])?;
+    let mut session = Session::open(&roots)?;
+    let goal = session.prepare_goal("True")?;
+    let wrong = session.prepare_goal("False")?;
+    let pin = session.pin_imports(&roots).unwrap();
+    // A new dependency before a pinned one is not a suffix, even when warm.
+    let outside = prepared(
+        root,
+        &["Lib.Outside"],
+        &["Lib.New", "Lib.Base", "Lib.Mid", "Lib.Outside"],
+    )?;
+    for _ in 0..2 {
+        let module = session.verify_with_imports(&pin, &outside).unwrap();
+        assert_eq!(module.pinned_imports(), 0);
+        assert_eq!(module.report().modules[0].name, "Lib.New");
+    }
+    // A cold suffix goes through ordinary replay. Once warm, the only
+    // direct imports are unpinned, but both share the same pinned prefix.
+    let mixed = prepared(
+        root,
+        &["Lib.Mixed"],
+        &["Lib.Mixed", "Lib.Next", "Lib.After", "Lib.Mid", "Lib.Base"],
+    )?;
+    let mut cold = session.verify_with_imports(&pin, &mixed).unwrap();
+    assert_eq!(cold.pinned_imports(), 0);
+    let original = cold.theorem("Lib.mixed").check(&goal);
+    let keys = |r: &leck::TheoremReport| {
+        r.verification
+            .modules
+            .iter()
+            .map(|m| (m.name.clone(), m.key.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(original.axioms.as_ref().unwrap(), &["First"]);
+    assert_eq!(original.verification.modules[2].name, "Lib.After");
+    assert_eq!(original.verification.modules[2].replay_count, 1);
+    assert_eq!(original.verification.modules[3].replay_count, 1);
+    drop(cold);
+    let check_mixed = |session: &mut Session| {
+        let mut warm = session.verify_with_imports(&pin, &mixed).unwrap();
+        assert_eq!(warm.pinned_imports(), 2);
+        let report = warm.theorem("Lib.mixed").check(&goal);
+        assert_eq!(keys(&report), keys(&original));
+        assert_eq!(report.axioms, original.axioms);
+        assert_eq!(report.ty, original.ty);
+        assert_eq!(report.matches_goal, Some(true));
+        assert_eq!(
+            report
+                .verification
+                .modules
+                .iter()
+                .map(|m| m.replay_count)
+                .collect::<Vec<_>>(),
+            [0, 0, 0, 0, 1]
+        );
+        assert_eq!(
+            warm.theorem("Lib.mixed").check(&wrong).matches_goal,
+            Some(false)
+        );
+    };
+    check_mixed(&mut session);
+    // All three extra imports have warm records. Avoid launching a header
+    // process per dependency for a longer chain.
+    let longer = prepared(
+        root,
+        &["Lib.Top"],
+        &[
+            "Lib.Base",
+            "Lib.Mid",
+            "Lib.After",
+            "Lib.Next",
+            "Lib.Mixed",
+            "Lib.Top",
+        ],
+    )?;
+    let mut top = session.verify_with_imports(&pin, &longer).unwrap();
+    assert_eq!(top.pinned_imports(), 0);
+    assert_eq!(top.theorem("Lib.top").check(&goal).axioms, original.axioms);
+    drop(top);
+    drop(session);
+    let mut session = Session::open(&roots)?;
+    // A damaged suffix certificate must be repaired by ordinary dispatch.
+    let damage = |index: usize| -> Result<()> {
+        let key = original.verification.modules[index].key.as_ref().unwrap();
+        let path = root.join("store/records").join(format!("{key}.leck"));
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        fs::write(
+            root.join("store/objects")
+                .join(record["object"].as_str().unwrap()),
+            b"damaged",
+        )?;
+        Ok(())
+    };
+    damage(2)?;
+    let repaired = session.verify_with_imports(&pin, &mixed).unwrap();
+    assert_eq!(repaired.pinned_imports(), 0);
+    assert_eq!(repaired.report().modules[2].replay_count, 1);
+    drop(repaired);
+    let mut bad_suffix = mixed.clone();
+    if let Inputs::PreparedModules(p) = &mut bad_suffix.inputs {
+        assert_eq!(p.modules[2].name, "Lib.After");
+        p.modules[2].sha256[2] = "0".repeat(64);
+    }
+    assert!(
+        matches!(session.verify_with_imports(&pin, &bad_suffix), Err(r) if r.outcome == Outcome::Incomplete)
+    );
+    // The original files and shared certificates may disappear or be replaced after issuance.
+    // A rotated worker must use the exact verified bytes owned by the handle.
+    damage(0)?;
+    fs::remove_file(root.join(".lake/build/lib/lean/Lib/Base.olean"))?;
+    check_mixed(&mut session);
+    fs::write(
+        root.join("Lib/Base.lean"),
+        "module\npublic axiom Second : True\npublic theorem Lib.base : True := Second\n",
+    )?;
+    build()?;
+    let changed_mixed = prepared(
+        root,
+        &["Lib.Mixed"],
+        &["Lib.Base", "Lib.Mid", "Lib.After", "Lib.Next", "Lib.Mixed"],
+    )?;
+    let mut changed_module = session.verify_with_imports(&pin, &changed_mixed).unwrap();
+    assert_eq!(changed_module.pinned_imports(), 0);
+    assert_eq!(
+        changed_module
+            .theorem("Lib.mixed")
+            .check(&goal)
+            .axioms
+            .unwrap(),
+        ["Second"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned native worker; scripts/test.sh runs this after building it"]
 fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
