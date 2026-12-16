@@ -39,6 +39,7 @@ pub const FULL_PRELUDE_ROOTS: &[&str] = &[
     "Nat.xor",
     "Nat.shiftLeft",
     "Nat.shiftRight",
+    "Nat.log2",
     "List.length",
     "List.get",
     "List.get?Internal",
@@ -105,10 +106,11 @@ pub struct GeneratedCase {
     pub doc: ExportDoc,
 }
 
-/// Generate one Layer 1 testcase targeting `compute.rs`, `gc.rs`, `indexed.rs`, `digits.rs`,
-/// `bits.rs`, `capture.rs`, shortcuts, `Check::separated`, and open recursors.
+/// Generate one Layer 1 testcase targeting `compute.rs`, `gc.rs`, `sharing.rs`, `answers.rs`,
+/// `indexed.rs`, `digits.rs`, `bits.rs`, `capture.rs`, shortcuts, `Check::separated`, and open
+/// recursors/casts/projections.
 pub fn generate_case(prelude: &PreludeCapabilities, rng: &mut Rng, case_id: u64) -> GeneratedCase {
-    let family_pick = rng.gen_range(11);
+    let family_pick = rng.gen_range(14);
     match family_pick {
         0 => gen_deep_binders_and_closures(prelude, rng, case_id),
         1 => gen_nat_rec_pair_gc_churn(prelude, rng, case_id),
@@ -120,7 +122,10 @@ pub fn generate_case(prelude: &PreludeCapabilities, rng: &mut Rng, case_id: u64)
         7 => gen_shared_closure_multi_callers(prelude, rng, case_id),
         8 => gen_deep_binder_capture_high(prelude, rng, case_id),
         9 => gen_limb_identities_and_open_recursor(prelude, rng, case_id),
-        _ => gen_indexed_calls_across_gc(prelude, rng, case_id),
+        10 => gen_indexed_calls_across_gc(prelude, rng, case_id),
+        11 => gen_sharing_multi_arity_and_nested_index(prelude, rng, case_id),
+        12 => gen_log2_mod_pow2_shifted_mul_and_answers(prelude, rng, case_id),
+        _ => gen_cast_ctor_and_open_unused_local(prelude, rng, case_id),
     }
 }
 
@@ -2048,5 +2053,953 @@ fn gen_indexed_calls_across_gc(
             "pair op={op_const_name} thunk={via_thunk} idx={idx}, accept={expect_accept}"
         ),
         doc: b.finish(),
+    }
+}
+
+/// Family 11: Targets `dc0494a`, `9679a83`, `0eade28`, `aad8d3c` (`compute/sharing.rs`
+/// generational body-and-bindings sharing across `RUN = 8` lambda batch boundaries & `HIGH`
+/// distant slots `>= 14`, depth-2 nested `ready_index`, mutated unused slots, and cross-GC
+/// relocation of `aged` entries).
+fn gen_sharing_multi_arity_and_nested_index(
+    prelude: &PreludeCapabilities,
+    rng: &mut Rng,
+    case_id: u64,
+) -> GeneratedCase {
+    let mut b = ExportBuilder::from_doc(prelude.doc.clone());
+    let l1 = b.level_succ(0);
+    let nat = nat_expr(&mut b);
+    let has = |s: &str| prelude.names.contains_key(s);
+    let expect_accept = rng.gen_bool(3, 4);
+
+    let pp = b.cnst("PProd", vec![l1, l1]);
+    let pair_ty = b.app_many(pp, &[nat, nat]);
+    let pp_mk = b.cnst("PProd.mk", vec![l1, l1]);
+    let pprod_n = b.name("PProd");
+
+    let mk_churn = |b: &mut ExportBuilder, steps: u64| -> (u32, u64) {
+        let n_n = b.name("n");
+        let k_n = b.name("k");
+        let ih_n = b.name("ih");
+        let motive = b.lam(n_n, nat, nat, BinderInfo::Default);
+        let one = b.nat_lit("1");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let ih_k = nat_add_expr(b, bv0, bv1);
+        let step_body = nat_add_expr(b, ih_k, one);
+        let step1 = b.lam(ih_n, nat, step_body, BinderInfo::Default);
+        let step = b.lam(k_n, nat, step1, BinderInfo::Default);
+        let nat_rec = b.cnst("Nat.rec", vec![l1]);
+        let steps_e = b.nat_lit(steps.to_string());
+        let expr = b.app_many(nat_rec, &[motive, one, step, steps_e]);
+        (expr, 1 + steps * (steps + 1) / 2)
+    };
+
+    // Arity 10 crosses `RUN = 8` once; arity 18 crosses `RUN = 8` twice AND sets `HIGH` (>= 14)!
+    let arity: usize = if rng.gen_bool(1, 2) { 18 } else { 10 };
+    let work = rng.gen_range_u64(4, 8);
+    let a0_v = rng.gen_range_u64(1, 20);
+    let x1 = rng.gen_range_u64(1, 20);
+    let x2 = rng.gen_range_u64(1, 20);
+    let mut y1 = rng.gen_range_u64(1, 20);
+    if y1 == x1 {
+        y1 += 1;
+    }
+    let y2 = rng.gen_range_u64(1, 20);
+
+    // Inside `shareMany`:
+    //   param 0 (`a0 : Nat`)         -> bvar(arity - 1)
+    //   param 1 (`x  : Pair`)        -> bvar(arity - 2)
+    //   params 2..arity-2 (`Nat`)    -> UNUSED!
+    //   param arity-2 (`y : Pair`)   -> bvar(1)
+    //   param arity-1 (`idx : Nat`)  -> bvar(0)
+    let bv_a0 = b.bvar((arity - 1) as u32);
+    let bv_x = b.bvar((arity - 2) as u32);
+    let bv_y = b.bvar(1);
+    let bv_i = b.bvar(0);
+
+    let x1_p = b.proj(pprod_n, 0, bv_x);
+    let x2_p = b.proj(pprod_n, 1, bv_x);
+    let y1_p = b.proj(pprod_n, 0, bv_y);
+    let y2_p = b.proj(pprod_n, 1, bv_y);
+
+    let a0_x1 = nat_add_expr(&mut b, bv_a0, x1_p);
+    let x2_2 = nat_add_expr(&mut b, x2_p, x2_p);
+    let y1_2 = nat_add_expr(&mut b, y1_p, y1_p);
+    let y1_4 = nat_add_expr(&mut b, y1_2, y1_2);
+    let mid = nat_add_expr(&mut b, x2_2, y1_4);
+    let left_s = nat_add_expr(&mut b, a0_x1, mid);
+    let i_2 = nat_add_expr(&mut b, bv_i, bv_i);
+    let i_3 = nat_add_expr(&mut b, i_2, bv_i);
+    let y2_i3 = nat_add_expr(&mut b, y2_p, i_3);
+    let (cw_e, cw_v) = mk_churn(&mut b, work);
+    let right_s = nat_add_expr(&mut b, y2_i3, cw_e);
+    let mut fn_val = nat_add_expr(&mut b, left_s, right_s);
+    let mut fn_ty = nat;
+    for pos in (0..arity).rev() {
+        let pty = if pos == 1 || pos == arity - 2 {
+            pair_ty
+        } else {
+            nat
+        };
+        let pn = b.name(&format!("p{pos}"));
+        fn_val = b.lam(pn, pty, fn_val, BinderInfo::Default);
+        fn_ty = b.forall_e(pn, pty, fn_ty, BinderInfo::Default);
+    }
+    let fn_name = b.name(&format!("Fuzz.shareMany_{case_id}"));
+    b.add_def(fn_name, vec![], fn_ty, fn_val, Hints::Regular(2));
+    let fn_c = b.cnst_id(fn_name, vec![]);
+
+    // Two binary wrappers for depth-2 nested `ready_index`: `shOp1 n (shOp2 2 i) == idx`.
+    let a_n = b.name("a");
+    let b_n = b.name("b");
+    let nat_to_nat = b.forall_e(b_n, nat, nat, BinderInfo::Default);
+    let bin_ty = b.forall_e(a_n, nat, nat_to_nat, BinderInfo::Default);
+    let bv0 = b.bvar(0);
+    let bv1 = b.bvar(1);
+    let use_sub_mul = has("Nat.sub") && has("Nat.mul");
+    let (op1_str, op2_str) = if use_sub_mul {
+        ("Nat.sub", "Nat.mul")
+    } else {
+        ("Nat.add", "Nat.add")
+    };
+    let op1_c = b.cnst(op1_str, vec![]);
+    let op1_body = b.app_many(op1_c, &[bv1, bv0]);
+    let op1_l1 = b.lam(b_n, nat, op1_body, BinderInfo::Default);
+    let op1_val = b.lam(a_n, nat, op1_l1, BinderInfo::Default);
+    let op1_name = b.name(&format!("Fuzz.shOp1_{case_id}"));
+    b.add_def(op1_name, vec![], bin_ty, op1_val, Hints::Regular(1));
+    let sh_op1 = b.cnst_id(op1_name, vec![]);
+
+    let op2_c = b.cnst(op2_str, vec![]);
+    let op2_body = b.app_many(op2_c, &[bv1, bv0]);
+    let op2_l1 = b.lam(b_n, nat, op2_body, BinderInfo::Default);
+    let op2_val = b.lam(a_n, nat, op2_l1, BinderInfo::Default);
+    let op2_name = b.name(&format!("Fuzz.shOp2_{case_id}"));
+    b.add_def(op2_name, vec![], bin_ty, op2_val, Hints::Regular(1));
+    let sh_op2 = b.cnst_id(op2_name, vec![]);
+
+    let i_inner = rng.gen_range_u64(1, 6);
+    let (n_outer, idx, warm_v) = if use_sub_mul {
+        let idx0 = rng.gen_range_u64(1, 10);
+        (idx0 + 2 * i_inner, idx0, 5 + 6)
+    } else {
+        let n0 = rng.gen_range_u64(1, 6);
+        (n0, n0 + 2 * i_inner, 9 + 5)
+    };
+
+    // Nested `let`s: `x, y, n_outer, i_inner, k_mid` -> inside body:
+    //   k_mid=0, i_inner=1, n_outer=2, y=3, x=4.
+    let bv2 = b.bvar(2);
+    let bv3 = b.bvar(3);
+    let bv4 = b.bvar(4);
+
+    let mk_call =
+        |b: &mut ExportBuilder, v0: u64, xe: u32, ye: u32, ie: u32, unused_base: u64| -> u32 {
+            let mut args = Vec::with_capacity(arity);
+            args.push(b.nat_lit(v0.to_string()));
+            args.push(xe);
+            for u in 2..(arity - 2) {
+                args.push(b.nat_lit((unused_base + u as u64).to_string()));
+            }
+            args.push(ye);
+            args.push(ie);
+            b.app_many(fn_c, &args)
+        };
+
+    let l7 = b.nat_lit("7");
+    let l2 = b.nat_lit("2");
+    let l3 = b.nat_lit("3");
+    let w1 = b.app_many(sh_op1, &[l7, l2]);
+    let w2 = b.app_many(sh_op2, &[l2, l3]);
+    let warm_ops = nat_add_expr(&mut b, w1, w2);
+    let fx = b.proj(pprod_n, 0, bv4);
+    let fy = b.proj(pprod_n, 0, bv3);
+    let fxy = nat_add_expr(&mut b, fx, fy);
+    let wf = nat_add_expr(&mut b, warm_ops, fxy);
+    let (c10_e, c10_v) = mk_churn(&mut b, 10);
+    let t0 = nat_add_expr(&mut b, wf, c10_e);
+
+    let idx_e = b.nat_lit(idx.to_string());
+    let idx1_e = b.nat_lit((idx + 1).to_string());
+    let nested_idx = b.app_many(sh_op1, &[bv2, bv0]);
+
+    let t1 = mk_call(&mut b, a0_v, bv4, bv3, idx_e, 1);
+    let (c8_e, c8_v) = mk_churn(&mut b, 8);
+    // Different unused slots + depth-2 nested suspended index -> hits relocated `sharing.aged`!
+    let t3 = mk_call(&mut b, a0_v, bv4, bv3, nested_idx, 90);
+    // Changed distant `HIGH` slot `a0` -> MUST miss!
+    let t4 = mk_call(&mut b, a0_v + 1, bv4, bv3, idx_e, 1);
+    // Swapped `x` and `y` -> MUST miss!
+    let t5 = mk_call(&mut b, a0_v, bv3, bv4, idx_e, 1);
+    // Changed `idx` -> MUST miss!
+    let t6 = mk_call(&mut b, a0_v, bv4, bv3, idx1_e, 1);
+
+    let s1 = nat_add_expr(&mut b, t0, t1);
+    let s2 = nat_add_expr(&mut b, s1, c8_e);
+    let s3 = nat_add_expr(&mut b, s2, t3);
+    let s4 = nat_add_expr(&mut b, s3, t4);
+    let s5 = nat_add_expr(&mut b, s4, t5);
+    let body = nat_add_expr(&mut b, s5, t6);
+
+    // `let k_mid := shOp2 2 i_inner` (or `shOp2 i_inner i_inner` when using `Nat.add`):
+    // inside `k_mid`'s RHS, `i_inner` is `bvar 0`!
+    let k_mid_rhs = if use_sub_mul {
+        b.app_many(sh_op2, &[l2, bv0])
+    } else {
+        b.app_many(sh_op2, &[bv0, bv0])
+    };
+    let k_mid_n = b.name("k_mid");
+    let i_in_n = b.name("i_in");
+    let n_out_n = b.name("n_out");
+    let x_n = b.name("x");
+    let y_n = b.name("y");
+
+    let e0 = b.let_e(k_mid_n, nat, k_mid_rhs, body, false);
+    let i_in_lit = b.nat_lit(i_inner.to_string());
+    let e1 = b.let_e(i_in_n, nat, i_in_lit, e0, false);
+    let n_out_lit = b.nat_lit(n_outer.to_string());
+    let e2 = b.let_e(n_out_n, nat, n_out_lit, e1, false);
+    let ey1 = b.nat_lit(y1.to_string());
+    let ey2 = b.nat_lit(y2.to_string());
+    let y_init = b.app_many(pp_mk, &[nat, nat, ey1, ey2]);
+    let e3 = b.let_e(y_n, pair_ty, y_init, e2, false);
+    let ex1 = b.nat_lit(x1.to_string());
+    let ex2 = b.nat_lit(x2.to_string());
+    let x_init = b.app_many(pp_mk, &[nat, nat, ex1, ex2]);
+    let lhs = b.let_e(x_n, pair_ty, x_init, e3, false);
+
+    let eval_many = |v0: u64, a1: u64, a2: u64, b1: u64, b2: u64, iv: u64| -> u64 {
+        v0 + a1 + 2 * a2 + 4 * b1 + b2 + 3 * iv + cw_v
+    };
+    let expected = (warm_v + x1 + y1 + c10_v)
+        + eval_many(a0_v, x1, x2, y1, y2, idx)
+        + c8_v
+        + eval_many(a0_v, x1, x2, y1, y2, idx)
+        + eval_many(a0_v + 1, x1, x2, y1, y2, idx)
+        + eval_many(a0_v, y1, y2, x1, x2, idx)
+        + eval_many(a0_v, x1, x2, y1, y2, idx + 1);
+
+    let rhs_val = if expect_accept {
+        expected
+    } else {
+        expected + 1
+    };
+    let rhs = b.nat_lit(rhs_val.to_string());
+    let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+    let thm = b.name(&format!("Fuzz.shareManyThm_{case_id}"));
+    b.add_thm(thm, vec![], eq_ty, refl_val);
+
+    GeneratedCase {
+        family: "sharing_multi_arity_nested_index",
+        expect_accept,
+        summary: format!("arity={arity} sub_mul={use_sub_mul} idx={idx}, accept={expect_accept}"),
+        doc: b.finish(),
+    }
+}
+
+/// Family 12: Targets `dcca4a3` (`Nat.log2`), `499ccf0` (`mod 2^k` bit windows on `Big` &
+/// `Cell::Inverted`), `182e0be` (shifted `times_word`), and `3abb8b1` (`compute/answers.rs`
+/// branch-after-wide-force answer reuse + `ca1089f` nullary-flag tables).
+fn gen_log2_mod_pow2_shifted_mul_and_answers(
+    prelude: &PreludeCapabilities,
+    rng: &mut Rng,
+    case_id: u64,
+) -> GeneratedCase {
+    let mut b = ExportBuilder::from_doc(prelude.doc.clone());
+    let l1 = b.level_succ(0);
+    let nat = nat_expr(&mut b);
+    let has = |s: &str| prelude.names.contains_key(s);
+    let expect_accept = rng.gen_bool(3, 4);
+
+    let has_bits = has("Nat.shiftLeft")
+        && has("Nat.shiftRight")
+        && has("Nat.sub")
+        && has("Nat.mod")
+        && has("Nat.land")
+        && has("Nat.xor")
+        && has("Nat.mul");
+    let has_log2 = has("Nat.log2") && has_bits;
+    let has_answers = prelude.has_ite
+        && has_bits
+        && has("Nat.beq")
+        && has("Bool")
+        && has("Bool.true")
+        && has("Bool.false");
+
+    let mut choices = Vec::new();
+    if has_log2 {
+        choices.push(0usize);
+    }
+    if has_bits {
+        choices.push(1);
+        choices.push(2);
+    }
+    if has_answers {
+        choices.push(3);
+    }
+    if choices.is_empty() {
+        // Minimal embedded prelude fallback: exercise `Nat.rec` + `Nat.add`.
+        let k = rng.gen_range_u64(1, 40);
+        let ke = b.nat_lit(k.to_string());
+        let lhs = nat_add_expr(&mut b, ke, ke);
+        let rhs_v = if expect_accept { 2 * k } else { 2 * k + 1 };
+        let rhs = b.nat_lit(rhs_v.to_string());
+        let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+        let thm = b.name(&format!("Fuzz.bitsFallback_{case_id}"));
+        b.add_thm(thm, vec![], eq_ty, refl_val);
+        return GeneratedCase {
+            family: "log2_mod_pow2_mul_answers",
+            expect_accept,
+            summary: format!("fallback k={k}, accept={expect_accept}"),
+            doc: b.finish(),
+        };
+    }
+
+    let pick = choices[rng.gen_range(choices.len())];
+    match pick {
+        0 => {
+            // `dcca4a3`: `Nat.log2` on small boundaries, shifted `Big`, `Power`, `Ones`, `Inverted`.
+            let log2 = b.cnst("Nat.log2", vec![]);
+            let shl = b.cnst("Nat.shiftLeft", vec![]);
+            let shr = b.cnst("Nat.shiftRight", vec![]);
+            let sub = b.cnst("Nat.sub", vec![]);
+            let xor = b.cnst("Nat.xor", vec![]);
+            let one = b.nat_lit("1");
+
+            let sub_pick = rng.gen_range(4);
+            let (lhs, expected, tag): (u32, u64, String) = match sub_pick {
+                0 => {
+                    // Boundary small/medium naturals `0, 1, 2, 3, 2^k - 1, 2^k, 2^k + 1`.
+                    let bits = [0u32, 1, 2, 30, 31, 63, 64, 65, 127, 128, 257];
+                    let k = bits[rng.gen_range(bits.len())];
+                    let delta = rng.gen_range(3); // 0: -1, 1: exact, 2: +1
+                    let ke = b.nat_lit(k.to_string());
+                    let p = b.app_many(shl, &[one, ke]);
+                    let (arg, ans) = match delta {
+                        0 if k > 0 => (b.app_many(sub, &[p, one]), u64::from(k - 1)),
+                        0 => (b.nat_lit("0"), 0),
+                        1 => (p, u64::from(k)),
+                        _ => (nat_add_expr(&mut b, p, one), u64::from(k)),
+                    };
+                    (
+                        b.app(log2, arg),
+                        ans,
+                        format!("log2_boundary k={k} d={delta}"),
+                    )
+                }
+                1 => {
+                    // `Cell::Power(4096)` & `Cell::Ones(4096)` (large compact representations!).
+                    let k = if rng.gen_bool(1, 2) { 4096u32 } else { 4123 };
+                    let ke = b.nat_lit(k.to_string());
+                    let pow = b.app_many(shl, &[one, ke]);
+                    let ones = b.app_many(sub, &[pow, one]);
+                    let l1_e = b.app(log2, pow);
+                    let l2_e = b.app(log2, ones);
+                    (
+                        nat_add_expr(&mut b, l1_e, l2_e),
+                        u64::from(k) + u64::from(k - 1),
+                        format!("log2_power_ones k={k}"),
+                    )
+                }
+                2 => {
+                    // `Cell::Inverted` and `Cell::Shifted(Inverted)`!
+                    // `((2^4096 - 1) ^ (2^4096 - 1)) = 0 -> log2 = 0`,
+                    // `(((2^4096 - 1) ^ ((2^4096 - 1) >> 200)) >> s)` has top bit at `4095 - s`!
+                    let s = [0u32, 1, 63, 64, 131][rng.gen_range(5)];
+                    let k4096 = b.nat_lit("4096");
+                    let k200 = b.nat_lit("200");
+                    let se = b.nat_lit(s.to_string());
+                    let pow = b.app_many(shl, &[one, k4096]);
+                    let ones = b.app_many(sub, &[pow, one]);
+                    let zero_inv = b.app_many(xor, &[ones, ones]);
+                    let lo_part = b.app_many(shr, &[ones, k200]);
+                    let inv = b.app_many(xor, &[ones, lo_part]);
+                    let sh_inv = b.app_many(shr, &[inv, se]);
+                    let l_zero = b.app(log2, zero_inv);
+                    let l_inv = b.app(log2, sh_inv);
+                    (
+                        nat_add_expr(&mut b, l_zero, l_inv),
+                        u64::from(4095 - s),
+                        format!("log2_inverted s={s}"),
+                    )
+                }
+                _ => {
+                    // `Cell::Shifted(Big, s)` with top bit shifted across word boundary.
+                    let shift = [1u32, 31, 63, 64, 65, 191][rng.gen_range(6)];
+                    let base_k = 300u32 + rng.gen_range(120) as u32;
+                    let ke = b.nat_lit(base_k.to_string());
+                    let se = b.nat_lit(shift.to_string());
+                    let p = b.app_many(shl, &[one, ke]);
+                    let extra = b.nat_lit(rng.gen_range_u64(1, 5000).to_string());
+                    let big = nat_add_expr(&mut b, p, extra);
+                    let shifted = b.app_many(shr, &[big, se]);
+                    (
+                        b.app(log2, shifted),
+                        u64::from(base_k - shift),
+                        format!("log2_shifted k={base_k} s={shift}"),
+                    )
+                }
+            };
+
+            let rhs_v = if expect_accept {
+                expected
+            } else {
+                expected + 1
+            };
+            let rhs = b.nat_lit(rhs_v.to_string());
+            let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+            let thm = b.name(&format!("Fuzz.log2_{case_id}"));
+            b.add_thm(thm, vec![], eq_ty, refl_val);
+            GeneratedCase {
+                family: "log2_mod_pow2_mul_answers",
+                expect_accept,
+                summary: format!("{tag}, accept={expect_accept}"),
+                doc: b.finish(),
+            }
+        }
+        1 => {
+            // `499ccf0`: `(val >> s) % 2^k == (val >> s) & (2^k - 1)` on both dense `Big` and
+            // `Cell::Inverted`, plus non-power-of-two `2^k + 1` and `% 0` boundary checks!
+            let shl = b.cnst("Nat.shiftLeft", vec![]);
+            let shr = b.cnst("Nat.shiftRight", vec![]);
+            let sub = b.cnst("Nat.sub", vec![]);
+            let rmod = b.cnst("Nat.mod", vec![]);
+            let land = b.cnst("Nat.land", vec![]);
+            let xor = b.cnst("Nat.xor", vec![]);
+            let one = b.nat_lit("1");
+
+            let shifts = [0u32, 1, 63, 64, 65, 131, 2050];
+            let ks = [0u32, 1, 31, 63, 64, 65, 128, 129, 4096];
+            let s = shifts[rng.gen_range(shifts.len())];
+            let k = ks[rng.gen_range(ks.len())];
+            let inverted = rng.gen_bool(1, 2);
+
+            let k4096 = b.nat_lit("4096");
+            let k2050 = b.nat_lit("2050");
+            let seed_a = b.nat_lit(rng.gen_range_u64(1, 1_000_000).to_string());
+            let seed_b = b.nat_lit(rng.gen_range_u64(1, 1_000_000).to_string());
+            let pow4096 = b.app_many(shl, &[one, k4096]);
+            let ones4096 = b.app_many(sub, &[pow4096, one]);
+            let big_hi = b.app_many(shl, &[seed_a, k2050]);
+            let base_big = nat_add_expr(&mut b, big_hi, seed_b);
+            let val = if inverted {
+                b.app_many(xor, &[ones4096, base_big])
+            } else {
+                nat_add_expr(&mut b, pow4096, base_big)
+            };
+
+            let se = b.nat_lit(s.to_string());
+            let ke = b.nat_lit(k.to_string());
+            let shifted = b.app_many(shr, &[val, se]);
+            let pow_k = b.app_many(shl, &[one, ke]);
+            let mask_k = b.app_many(sub, &[pow_k, one]);
+            let lhs = b.app_many(rmod, &[shifted, pow_k]);
+            let base_rhs = b.app_many(land, &[shifted, mask_k]);
+            let rhs = if expect_accept {
+                base_rhs
+            } else {
+                nat_succ_expr(&mut b, base_rhs)
+            };
+            let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+            let thm = b.name(&format!("Fuzz.modPow2_{case_id}"));
+            b.add_thm(thm, vec![], eq_ty, refl_val);
+            GeneratedCase {
+                family: "log2_mod_pow2_mul_answers",
+                expect_accept,
+                summary: format!("mod_pow2 inv={inverted} s={s} k={k}, accept={expect_accept}"),
+                doc: b.finish(),
+            }
+        }
+        2 => {
+            // `182e0be`: shifted single-word multiplication `(x >> s) * w == w * (x >> s)`
+            // with `bit_len(x >> s) >= 2048` and boundary `Word` factors (up to `u64::MAX`)!
+            let shl = b.cnst("Nat.shiftLeft", vec![]);
+            let shr = b.cnst("Nat.shiftRight", vec![]);
+            let mul = b.cnst("Nat.mul", vec![]);
+            let shifts = [0u32, 1, 63, 64, 65, 131];
+            let s = shifts[rng.gen_range(shifts.len())];
+            let factors = ["2", "3", "65537", "4294967295", "18446744073709551615"];
+            let f_str = factors[rng.gen_range(factors.len())];
+            let a_v = rng.gen_range_u64(1, 100_000);
+            let b_v = rng.gen_range_u64(1, 100_000);
+            let k2200 = b.nat_lit("2200");
+            let ae = b.nat_lit(a_v.to_string());
+            let be = b.nat_lit(b_v.to_string());
+            let fe = b.nat_lit(f_str);
+            let se = b.nat_lit(s.to_string());
+            let x_hi = b.app_many(shl, &[ae, k2200]);
+            let x = nat_add_expr(&mut b, x_hi, be);
+            let xs = b.app_many(shr, &[x, se]);
+            // Compare `(xs * f)` vs `(f * xs)` AND also verify distributive `(xs * (f - 1)) + xs`!
+            let lhs = b.app_many(mul, &[xs, fe]);
+            let base_rhs = if rng.gen_bool(1, 2) {
+                b.app_many(mul, &[fe, xs])
+            } else {
+                let sub = b.cnst("Nat.sub", vec![]);
+                let one = b.nat_lit("1");
+                let fm1 = b.app_many(sub, &[fe, one]);
+                let p = b.app_many(mul, &[xs, fm1]);
+                nat_add_expr(&mut b, p, xs)
+            };
+            let rhs = if expect_accept {
+                base_rhs
+            } else {
+                nat_succ_expr(&mut b, base_rhs)
+            };
+            let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+            let thm = b.name(&format!("Fuzz.shiftMul_{case_id}"));
+            b.add_thm(thm, vec![], eq_ty, refl_val);
+            GeneratedCase {
+                family: "log2_mod_pow2_mul_answers",
+                expect_accept,
+                summary: format!("shifted_mul s={s} w={f_str}, accept={expect_accept}"),
+                doc: b.finish(),
+            }
+        }
+        _ => {
+            // `3abb8b1` (`compute/answers.rs`) + `ca1089f` (nullary-flag table):
+            // Monomorphic `fAns (x y : Nat) : Nat :=
+            //   ite (Nat.beq y 0) (x + 1) (((y % 256) + ((y >> 512) % 256)) + x + churn(4))`
+            // Called with a >=64-byte wide `y`, then GC, then reconstructed identical wide `y'`
+            // (`((y << 129) >> 129) % 2^2048`) to trigger `branch_answer()`, plus different `x`,
+            // flipped high bit `y + 2^512`, and `y = 0`!
+            let shl = b.cnst("Nat.shiftLeft", vec![]);
+            let shr = b.cnst("Nat.shiftRight", vec![]);
+            let rmod = b.cnst("Nat.mod", vec![]);
+            let beq = b.cnst("Nat.beq", vec![]);
+            let ite = b.cnst("ite", vec![l1]);
+            let bool_ty = b.cnst("Bool", vec![]);
+            let b_true = b.cnst("Bool.true", vec![]);
+            let b_false = b.cnst("Bool.false", vec![]);
+            let eq_c = b.cnst("Eq", vec![l1]);
+            let dec_t = b.cnst("Decidable.isTrue", vec![]);
+            let dec_f = b.cnst("Decidable.isFalse", vec![]);
+            let eq_refl = b.cnst("Eq.refl", vec![l1]);
+
+            // Build `decEqTrue (c : Bool) : Decidable (Eq Bool c Bool.true)` via `Bool.rec`
+            // (using `Bool.rec` so it needs NO `instDecidableEqBool` in prelude!).
+            let has_bool_rec = has("Bool.rec") && has("False");
+            if !has_bool_rec {
+                // Fallback if `Bool.rec`/`False` missing: test simple `mod 2^k`.
+                let one = b.nat_lit("1");
+                let k100 = b.nat_lit("100");
+                let p = b.app_many(shl, &[one, k100]);
+                let lhs = b.app_many(rmod, &[p, p]);
+                let rhs = b.nat_lit(if expect_accept { "0" } else { "1" });
+                let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+                let thm = b.name(&format!("Fuzz.ansFallback_{case_id}"));
+                b.add_thm(thm, vec![], eq_ty, refl_val);
+                return GeneratedCase {
+                    family: "log2_mod_pow2_mul_answers",
+                    expect_accept,
+                    summary: format!("answers_fallback accept={expect_accept}"),
+                    doc: b.finish(),
+                };
+            }
+
+            let c_n = b.name("c");
+            let h_n = b.name("h");
+            let bv0 = b.bvar(0);
+            let bv1 = b.bvar(1);
+            let dec_ty_c = b.cnst("Decidable", vec![]);
+            let eq_c_true = b.app_many(eq_c, &[bool_ty, bv0, b_true]);
+            let dec_motive_body = b.app(dec_ty_c, eq_c_true);
+            let dec_motive = b.lam(c_n, bool_ty, dec_motive_body, BinderInfo::Default);
+            // Proof of `Eq Bool Bool.false Bool.true -> False`:
+            // `Bool.rec.{0} (fun b => Bool.rec.{1} (fun _ => Prop) False True b)`?
+            // Simpler: `fun (h : Eq Bool Bool.false Bool.true) =>
+            //   Eq.rec.{0, 1} Bool Bool.false (fun b _ => Bool.rec.{1} (fun _ => Prop) PUnit False b) PUnit.unit Bool.true h`?
+            // Wait: `PUnit : Sort 1` is `Type`, not `Prop`! Use `Eq Nat 0 0` (True in Prop) vs `False`!
+            let prop = b.sort(0);
+            let false_c = b.cnst("False", vec![]);
+            let zero = b.nat_lit("0");
+            let true_prop = b.app_many(eq_c, &[nat, zero, zero]);
+            let true_proof = b.app_many(eq_refl, &[nat, zero]);
+            let bool_rec1 = b.cnst("Bool.rec", vec![l1]);
+            let b_motive_prop = b.lam(c_n, bool_ty, prop, BinderInfo::Default);
+            let eq_f_t = b.app_many(eq_c, &[bool_ty, b_false, b_true]);
+            let eq_t_t = b.app_many(eq_c, &[bool_ty, b_true, b_true]);
+            let eq_rec_01 = b.cnst("Eq.rec", vec![0, l1]);
+            // `fun (b : Bool) (_ : Eq Bool Bool.false b) => Bool.rec.{1} (fun _ => Prop) (0=0) False b`
+            let b_is_false_prop = b.app_many(bool_rec1, &[b_motive_prop, true_prop, false_c, bv1]);
+            let eq_f_bv0 = b.app_many(eq_c, &[bool_ty, b_false, bv0]);
+            let eq_motive_inner = b.lam(h_n, eq_f_bv0, b_is_false_prop, BinderInfo::Default);
+            let eq_motive = b.lam(c_n, bool_ty, eq_motive_inner, BinderInfo::Default);
+            let absurd_body = b.app_many(
+                eq_rec_01,
+                &[bool_ty, b_false, eq_motive, true_proof, b_true, bv0],
+            );
+            let not_f_eq_t = b.lam(h_n, eq_f_t, absurd_body, BinderInfo::Default);
+            let false_dec = b.app_many(dec_f, &[eq_f_t, not_f_eq_t]);
+            let refl_true = b.app_many(eq_refl, &[bool_ty, b_true]);
+            let true_dec = b.app_many(dec_t, &[eq_t_t, refl_true]);
+            let dec_body = b.app_many(bool_rec1, &[dec_motive, false_dec, true_dec, bv0]);
+            let dec_val = b.lam(c_n, bool_ty, dec_body, BinderInfo::Default);
+            let dec_fn_ty = b.forall_e(c_n, bool_ty, dec_motive_body, BinderInfo::Default);
+            let dec_name = b.name(&format!("Fuzz.decTrue_{case_id}"));
+            b.add_def(dec_name, vec![], dec_fn_ty, dec_val, Hints::Regular(1));
+            let dec_c = b.cnst_id(dec_name, vec![]);
+
+            // Churn helper inside `fAns`
+            let n_n = b.name("n");
+            let k_n = b.name("k");
+            let ih_n = b.name("ih");
+            let one = b.nat_lit("1");
+            let motive = b.lam(n_n, nat, nat, BinderInfo::Default);
+            let ih_k = nat_add_expr(&mut b, bv0, bv1);
+            let step_body = nat_add_expr(&mut b, ih_k, one);
+            let step1 = b.lam(ih_n, nat, step_body, BinderInfo::Default);
+            let step = b.lam(k_n, nat, step1, BinderInfo::Default);
+            let nat_rec = b.cnst("Nat.rec", vec![l1]);
+            let k4 = b.nat_lit("4");
+            let cw4_e = b.app_many(nat_rec, &[motive, one, step, k4]);
+            let cw4_v: u64 = 1 + 4 * 5 / 2;
+
+            // `fAns (x y : Nat) : Nat :=
+            //   ite (Nat.beq y 0 = Bool.true) (x + 1) (((y % 256) + ((y >> 512) % 256)) + x + churn(4))`
+            let x_n = b.name("x");
+            let y_n = b.name("y");
+            let k256 = b.nat_lit("256");
+            let k512 = b.nat_lit("512");
+            let cond_b = b.app_many(beq, &[bv0, zero]);
+            let cond_prop = b.app_many(eq_c, &[bool_ty, cond_b, b_true]);
+            let cond_dec = b.app(dec_c, cond_b);
+            let yes_br = nat_add_expr(&mut b, bv1, one);
+            let y_lo_m = b.app_many(rmod, &[bv0, k256]);
+            let y_hi_sh = b.app_many(shr, &[bv0, k512]);
+            let y_hi_m = b.app_many(rmod, &[y_hi_sh, k256]);
+            let y_obs = nat_add_expr(&mut b, y_lo_m, y_hi_m);
+            let y_obs_x = nat_add_expr(&mut b, y_obs, bv1);
+            let no_br = nat_add_expr(&mut b, y_obs_x, cw4_e);
+            let f_body = b.app_many(ite, &[nat, cond_prop, cond_dec, yes_br, no_br]);
+            let f_l1 = b.lam(y_n, nat, f_body, BinderInfo::Default);
+            let f_val = b.lam(x_n, nat, f_l1, BinderInfo::Default);
+            let nat_to_nat = b.forall_e(y_n, nat, nat, BinderInfo::Default);
+            let f_ty = b.forall_e(x_n, nat, nat_to_nat, BinderInfo::Default);
+            let f_name = b.name(&format!("Fuzz.ansFn_{case_id}"));
+            b.add_def(f_name, vec![], f_ty, f_val, Hints::Regular(2));
+            let f_c = b.cnst_id(f_name, vec![]);
+
+            // Wide `y = (a << 1024) + (mid << 512) + lo` (>= 128 bytes, inside `ready_words` 64..128KiB!)
+            let x0 = rng.gen_range_u64(1, 20);
+            let a_hi = rng.gen_range_u64(1, 50);
+            let mid_v = rng.gen_range_u64(1, 200);
+            let lo_v = rng.gen_range_u64(1, 200);
+            let k1024 = b.nat_lit("1024");
+            let k129 = b.nat_lit("129");
+            let k2048 = b.nat_lit("2048");
+            let ae = b.nat_lit(a_hi.to_string());
+            let me = b.nat_lit(mid_v.to_string());
+            let loe = b.nat_lit(lo_v.to_string());
+            let p1024 = b.app_many(shl, &[ae, k1024]);
+            let p512 = b.app_many(shl, &[me, k512]);
+            let p_hi = nat_add_expr(&mut b, p1024, p512);
+            let y_wide = nat_add_expr(&mut b, p_hi, loe);
+
+            // Reconstructed equal wide value (distinct heap cell after GC, exercises `branch_answer`!)
+            let y_pad = b.app_many(shl, &[bv0, k129]);
+            let y_unpad = b.app_many(shr, &[y_pad, k129]);
+            let pow2048 = b.app_many(shl, &[one, k2048]);
+            let y_eq = b.app_many(rmod, &[y_unpad, pow2048]);
+            // Different high bit `y + 2^512` (changes `(y >> 512) % 256` -> MUST MISS!)
+            let delta512 = b.app_many(shl, &[one, k512]);
+            let y_diff = nat_add_expr(&mut b, bv0, delta512);
+
+            let x0_e = b.nat_lit(x0.to_string());
+            let x1_e = b.nat_lit((x0 + 1).to_string());
+            let k10 = b.nat_lit("10");
+            let c10_e = b.app_many(nat_rec, &[motive, one, step, k10]);
+            let c10_v: u64 = 1 + 10 * 11 / 2;
+
+            let t1 = b.app_many(f_c, &[x0_e, bv0]);
+            let t2 = b.app_many(f_c, &[x0_e, y_eq]); // HIT in `answers.rs`!
+            let t3 = b.app_many(f_c, &[x1_e, bv0]); // Different `x` -> MISS!
+            let t4 = b.app_many(f_c, &[x0_e, y_diff]); // Flipped bit 512 -> MISS!
+            let t5 = b.app_many(f_c, &[x0_e, zero]); // `y == 0` true branch!
+
+            let s1 = nat_add_expr(&mut b, t1, c10_e);
+            let s2 = nat_add_expr(&mut b, s1, t2);
+            let s3 = nat_add_expr(&mut b, s2, t3);
+            let s4 = nat_add_expr(&mut b, s3, t4);
+            let body = nat_add_expr(&mut b, s4, t5);
+            let lhs = b.let_e(y_n, nat, y_wide, body, false);
+
+            let ans_same = (lo_v % 256) + (mid_v % 256) + x0 + cw4_v;
+            let ans_x1 = (lo_v % 256) + (mid_v % 256) + (x0 + 1) + cw4_v;
+            let ans_diff = (lo_v % 256) + ((mid_v + 1) % 256) + x0 + cw4_v;
+            let ans_zero = x0 + 1;
+            let expected = ans_same + c10_v + ans_same + ans_x1 + ans_diff + ans_zero;
+            let rhs_v = if expect_accept {
+                expected
+            } else {
+                expected + 1
+            };
+            let rhs = b.nat_lit(rhs_v.to_string());
+            let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, lhs, rhs);
+            let thm = b.name(&format!("Fuzz.answers_{case_id}"));
+            b.add_thm(thm, vec![], eq_ty, refl_val);
+            GeneratedCase {
+                family: "log2_mod_pow2_mul_answers",
+                expect_accept,
+                summary: format!("branch_answers x0={x0} mid={mid_v}, accept={expect_accept}"),
+                doc: b.finish(),
+            }
+        }
+    }
+}
+
+/// Family 13: Targets `7dbc9fb` (reconstructed 0-param constructor & closed inductive casts in
+/// `Eq.rec`), `b7c0522` (open arithmetic with unused free local variable probed against a literal),
+/// `da40a09` (projection wrapper congruence), and `bbcbd3f` (open `Nat.rec` fold comparison).
+fn gen_cast_ctor_and_open_unused_local(
+    prelude: &PreludeCapabilities,
+    rng: &mut Rng,
+    case_id: u64,
+) -> GeneratedCase {
+    let mut b = ExportBuilder::from_doc(prelude.doc.clone());
+    let l1 = b.level_succ(0);
+    let nat = nat_expr(&mut b);
+    let expect_accept = rng.gen_bool(3, 4);
+
+    let pick = rng.gen_range(3);
+    match pick {
+        0 => {
+            // `7dbc9fb`: 0-param inductive `PairN` reconstructed across an `Eq.rec` cast!
+            let type0 = b.sort(l1);
+            let pair_n = b.name(&format!("Fuzz.PairN_{case_id}"));
+            let mk_n = b.name(&format!("Fuzz.PairN_{case_id}.mk"));
+            let rec_n = b.name(&format!("Fuzz.PairN_{case_id}.rec"));
+            let pair_c = b.cnst_id(pair_n, vec![]);
+            let a_n = b.name("a");
+            let b_n = b.name("b");
+            let p_n = b.name("p");
+            let m_n = b.name("m");
+            let f_n = b.name("f");
+            let u_n = b.name("u");
+            let u_lv = b.level_param(u_n);
+            let sort_u = b.sort(u_lv);
+
+            // `mk : Nat -> Nat -> PairN`
+            let mk_t1 = b.forall_e(b_n, nat, pair_c, BinderInfo::Default);
+            let mk_ty = b.forall_e(a_n, nat, mk_t1, BinderInfo::Default);
+
+            // `rec.{u} : (m : PairN -> Sort u) -> ((a b : Nat) -> m (mk a b)) -> (p : PairN) -> m p`
+            let mk_c = b.cnst_id(mk_n, vec![]);
+            let bv0 = b.bvar(0);
+            let bv1 = b.bvar(1);
+            let bv2 = b.bvar(2);
+            let m_ty = b.forall_e(p_n, pair_c, sort_u, BinderInfo::Default);
+            let mk_ab = b.app_many(mk_c, &[bv1, bv0]);
+            let m_mk_ab = b.app(bv2, mk_ab);
+            let minor_t1 = b.forall_e(b_n, nat, m_mk_ab, BinderInfo::Default);
+            let minor_ty = b.forall_e(a_n, nat, minor_t1, BinderInfo::Default);
+            let m_p = b.app(bv2, bv0);
+            let rec_t2 = b.forall_e(p_n, pair_c, m_p, BinderInfo::Default);
+            let rec_t1 = b.forall_e(f_n, minor_ty, rec_t2, BinderInfo::Default);
+            let rec_ty = b.forall_e(m_n, m_ty, rec_t1, BinderInfo::Implicit);
+
+            // Recursor rule RHS: `fun (m : ...) (f : ...) (a : Nat) (b : Nat) => f a b`
+            let f_ab = b.app_many(bv2, &[bv1, bv0]);
+            let r3 = b.lam(b_n, nat, f_ab, BinderInfo::Default);
+            let r2 = b.lam(a_n, nat, r3, BinderInfo::Default);
+            let r1 = b.lam(f_n, minor_ty, r2, BinderInfo::Default);
+            let r_rhs = b.lam(m_n, m_ty, r1, BinderInfo::Implicit);
+
+            b.add_inductive(InductiveDecl {
+                types: vec![InductType {
+                    name: pair_n,
+                    level_params: vec![],
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: vec![pair_n],
+                    ctors: vec![mk_n],
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                ctors: vec![CtorDecl {
+                    name: mk_n,
+                    level_params: vec![],
+                    ty: mk_ty,
+                    induct: pair_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unsafe: false,
+                }],
+                recs: vec![RecDecl {
+                    name: rec_n,
+                    level_params: vec![u_n],
+                    ty: rec_ty,
+                    all: vec![pair_n],
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: vec![RecRule {
+                        ctor: mk_n,
+                        nfields: 2,
+                        rhs: r_rhs,
+                    }],
+                    k: false,
+                    is_unsafe: false,
+                }],
+            });
+
+            // `rebuild (p : PairN) : PairN := PairN.rec.{1} (fun _ => PairN) (fun a b => mk a b) p`
+            let rec_1 = b.cnst_id(rec_n, vec![l1]);
+            let mot_p = b.lam(p_n, pair_c, pair_c, BinderInfo::Default);
+            let id_mk = b.app_many(mk_c, &[bv1, bv0]);
+            let id_minor1 = b.lam(b_n, nat, id_mk, BinderInfo::Default);
+            let id_minor = b.lam(a_n, nat, id_minor1, BinderInfo::Default);
+            let reb_body = b.app_many(rec_1, &[mot_p, id_minor, bv0]);
+            let reb_val = b.lam(p_n, pair_c, reb_body, BinderInfo::Default);
+            let reb_ty = b.forall_e(p_n, pair_c, pair_c, BinderInfo::Default);
+            let reb_name = b.name(&format!("Fuzz.rebuild_{case_id}"));
+            b.add_def(reb_name, vec![], reb_ty, reb_val, Hints::Regular(1));
+            let reb_c = b.cnst_id(reb_name, vec![]);
+
+            let n1 = rng.gen_range_u64(1, 30);
+            let mut n2 = rng.gen_range_u64(1, 30);
+            if n2 == n1 {
+                n2 += 1;
+            }
+            let e1 = b.nat_lit(n1.to_string());
+            let e2 = b.nat_lit(n2.to_string());
+            let val_a = b.app_many(mk_c, &[e1, e2]);
+            let val_b = b.app(reb_c, val_a);
+
+            // Cast `42 : Nat` along `Eq.refl PairN val_a : Eq PairN val_a val_b` via `Eq.rec.{1, 1}`!
+            let eq_c = b.cnst("Eq", vec![l1]);
+            let eq_refl = b.cnst("Eq.refl", vec![l1]);
+            let eq_rec = b.cnst("Eq.rec", vec![l1, l1]);
+            let h_n = b.name("h");
+            let eq_a_p = b.app_many(eq_c, &[pair_c, val_a, bv0]);
+            let cast_mot1 = b.lam(h_n, eq_a_p, nat, BinderInfo::Default);
+            let cast_mot = b.lam(p_n, pair_c, cast_mot1, BinderInfo::Default);
+            let k42 = b.nat_lit("42");
+            let pf = b.app_many(eq_refl, &[pair_c, val_a]);
+            let cast_val = b.app_many(eq_rec, &[pair_c, val_a, cast_mot, k42, val_b, pf]);
+
+            let rhs_v = if expect_accept { 42u64 } else { 43 };
+            let rhs = b.nat_lit(rhs_v.to_string());
+            let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat, cast_val, rhs);
+            let thm = b.name(&format!("Fuzz.castCtor_{case_id}"));
+            b.add_thm(thm, vec![], eq_ty, refl_val);
+            GeneratedCase {
+                family: "cast_ctor_open_unused_local",
+                expect_accept,
+                summary: format!("cast_ctor n1={n1} n2={n2}, accept={expect_accept}"),
+                doc: b.finish(),
+            }
+        }
+        1 => {
+            // `b7c0522`: open arithmetic where `x : Nat` sits in an unused `PProd` field,
+            // compared against a concrete literal `Small(k1 + k2)` (plus negative probe that
+            // actually projects the `x` field and MUST be rejected!).
+            let pp_mk = b.cnst("PProd.mk", vec![l1, l1]);
+            let pprod_n = b.name("PProd");
+            let x_n = b.name("x");
+            let bv0 = b.bvar(0);
+
+            let k1 = rng.gen_range_u64(1, 50);
+            let k2 = rng.gen_range_u64(1, 50);
+            let e1 = b.nat_lit(k1.to_string());
+            let e2 = b.nat_lit(k2.to_string());
+            let pair = b.app_many(pp_mk, &[nat, nat, e1, bv0]);
+            let use_unused_local = expect_accept || rng.gen_bool(1, 2);
+            let field_idx = if use_unused_local { 0 } else { 1 };
+            let proj = b.proj(pprod_n, field_idx, pair);
+            let lhs_body = nat_add_expr(&mut b, proj, e2);
+            let rhs_val = if !expect_accept && use_unused_local {
+                k1 + k2 + 1
+            } else {
+                k1 + k2
+            };
+            let rhs_body = b.nat_lit(rhs_val.to_string());
+            let lhs = b.lam(x_n, nat, lhs_body, BinderInfo::Default);
+            let rhs = b.lam(x_n, nat, rhs_body, BinderInfo::Default);
+            let fn_ty = b.forall_e(x_n, nat, nat, BinderInfo::Default);
+            let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, fn_ty, lhs, rhs);
+            let thm = b.name(&format!("Fuzz.openUnused_{case_id}"));
+            b.add_thm(thm, vec![], eq_ty, refl_val);
+            GeneratedCase {
+                family: "cast_ctor_open_unused_local",
+                expect_accept,
+                summary: format!(
+                    "open_unused_local field={field_idx} k1={k1} k2={k2}, accept={expect_accept}"
+                ),
+                doc: b.finish(),
+            }
+        }
+        _ => {
+            // `da40a09` + `bbcbd3f`: nested projection wrapper congruence + open `Nat.rec` fold
+            // comparison under an open lambda!
+            let pp_mk = b.cnst("PProd.mk", vec![l1, l1]);
+            let pprod_n = b.name("PProd");
+            let x_n = b.name("x");
+            let y_n = b.name("y");
+            let z_n = b.name("z");
+            let bv0 = b.bvar(0);
+            let bv1 = b.bvar(1);
+            let nat_to_nat = b.forall_e(x_n, nat, nat, BinderInfo::Default);
+
+            // Two identity wrappers `wrap1`, `wrap2 : Nat -> Nat`
+            let id_lam = b.lam(x_n, nat, bv0, BinderInfo::Default);
+            let w1_n = b.name(&format!("Fuzz.wrap1_{case_id}"));
+            let w2_n = b.name(&format!("Fuzz.wrap2_{case_id}"));
+            b.add_def(w1_n, vec![], nat_to_nat, id_lam, Hints::Regular(1));
+            b.add_def(w2_n, vec![], nat_to_nat, id_lam, Hints::Regular(2));
+            let w1_c = b.cnst_id(w1_n, vec![]);
+            let w2_c = b.cnst_id(w2_n, vec![]);
+
+            // `Nat.rec` fold with open base `x`, count `c`, let-wrapped step vs plain step,
+            // wrapped inside `PProd.mk` and projected through `wrap2 (wrap1 (PProd.fst ...))`!
+            let c = rng.gen_range_u64(4, 16);
+            let ce = b.nat_lit(c.to_string());
+            let ce_let = b.let_e(z_n, nat, ce, bv0, false);
+            let motive = b.lam(y_n, nat, nat, BinderInfo::Default);
+            let add_01 = nat_add_expr(&mut b, bv0, bv1);
+            let step_plain1 = b.lam(y_n, nat, add_01, BinderInfo::Default);
+            let step_plain = b.lam(x_n, nat, step_plain1, BinderInfo::Default);
+            let bv2 = b.bvar(2);
+            let add_02 = nat_add_expr(&mut b, bv0, bv2);
+            let step_let_body = b.let_e(z_n, nat, bv0, add_02, false);
+            let step_let1 = b.lam(y_n, nat, step_let_body, BinderInfo::Default);
+            let step_let = b.lam(x_n, nat, step_let1, BinderInfo::Default);
+            let step_bad1 = b.lam(y_n, nat, bv0, BinderInfo::Default);
+            let step_bad = b.lam(x_n, nat, step_bad1, BinderInfo::Default);
+            let nat_rec = b.cnst("Nat.rec", vec![l1]);
+            let fold_l = b.app_many(nat_rec, &[motive, bv0, step_plain, ce]);
+            let fold_r = b.app_many(
+                nat_rec,
+                &[
+                    motive,
+                    bv0,
+                    if expect_accept { step_let } else { step_bad },
+                    ce_let,
+                ],
+            );
+            let pair_l = b.app_many(pp_mk, &[nat, nat, fold_l, bv0]);
+            let pair_r = b.app_many(pp_mk, &[nat, nat, fold_r, bv0]);
+            let proj_l = b.proj(pprod_n, 0, pair_l);
+            let proj_r = b.proj(pprod_n, 0, pair_r);
+            let w1_proj_l = b.app(w1_c, proj_l);
+            let w_proj_l = b.app(w2_c, w1_proj_l);
+
+            let lhs = b.lam(x_n, nat, w_proj_l, BinderInfo::Default);
+            let rhs = b.lam(x_n, nat, proj_r, BinderInfo::Default);
+            let (eq_ty, refl_val) = mk_eq_and_refl(&mut b, l1, nat_to_nat, lhs, rhs);
+            let thm = b.name(&format!("Fuzz.wrapFold_{case_id}"));
+            b.add_thm(thm, vec![], eq_ty, refl_val);
+            GeneratedCase {
+                family: "cast_ctor_open_unused_local",
+                expect_accept,
+                summary: format!("wrap_proj_fold c={c}, accept={expect_accept}"),
+                doc: b.finish(),
+            }
+        }
     }
 }

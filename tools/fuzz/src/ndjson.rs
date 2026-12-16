@@ -1990,6 +1990,10 @@ impl ExportBuilder {
         });
     }
 
+    pub fn add_inductive(&mut self, ind: InductiveDecl) {
+        self.doc.decls.push(DeclRec::Inductive(ind));
+    }
+
     pub fn finish(self) -> ExportDoc {
         self.doc
     }
