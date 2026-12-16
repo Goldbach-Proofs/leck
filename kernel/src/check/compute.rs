@@ -26,10 +26,18 @@ type Call = (Name, T, T);
 // numbers, hashes and addresses are not stable across declarations.
 #[derive(Default)]
 pub(super) struct Naturals {
+    pub(super) pool: bigint::Shared,
     active: AtomicBool,
-    store: Mutex<(usize, Map<Call, Arc<BigUint>>)>,
+    store: Mutex<(bigint::Pinned, Map<Call, Arc<BigUint>>)>,
 }
 impl Naturals {
+    pub(super) fn with_pool(pool: bigint::Shared) -> Self {
+        Self {
+            store: Mutex::new((bigint::Pinned::new(pool.clone()), Map::default())),
+            pool,
+            ..Self::default()
+        }
+    }
     fn get(&self, key: Call) -> Option<Arc<BigUint>> {
         if key.2 & KIND != RAW || !self.active.load(Ordering::Relaxed) {
             return None;
@@ -44,10 +52,11 @@ impl Naturals {
             return;
         };
         let len = n.bit_len().div_ceil(8);
-        if store.0 + len > 128 << 20 || store.1.contains_key(&key) {
+        let total = store.0.bytes + len;
+        if total > 128 << 20 || store.1.contains_key(&key) {
             return;
         }
-        store.0 += len;
+        store.0.set(total);
         store.1.insert(key, Arc::new(n.clone()));
         self.active.store(true, Ordering::Relaxed);
     }
@@ -214,6 +223,7 @@ pub(super) struct Machine<'a> {
     naturals: &'a Naturals,
     fetch: Option<&'a crate::literal::Fetch<'a>>,
     big_bytes: usize,
+    charged: std::cell::RefCell<bigint::Pinned>,
     expanded: std::cell::Cell<usize>,
     byte_target: usize,
     threshold: usize,
@@ -272,6 +282,7 @@ impl<'a> Machine<'a> {
             naturals,
             fetch,
             big_bytes: 0,
+            charged: std::cell::RefCell::new(bigint::Pinned::new(naturals.pool.clone())),
             expanded: std::cell::Cell::new(0),
             byte_target: 80 << 20,
             threshold: 1 << 20,
@@ -368,6 +379,9 @@ impl<'a> Machine<'a> {
         }
         let id = self.wide.len() as u32;
         self.big_bytes += x.bytes();
+        self.charged
+            .get_mut()
+            .set(self.big_bytes + self.expanded.get());
         self.wide.push(Some(x));
         Some(self.alloc(Cell::Big(id)))
     }
@@ -421,7 +435,14 @@ impl<'a> Machine<'a> {
                     .expect("evaluated literal"),
             )
         } else {
-            self.wide[i as usize].as_ref()?.view(&self.expanded)
+            let old = self.expanded.get();
+            let view = self.wide[i as usize].as_ref()?.view(&self.expanded);
+            if old != self.expanded.get() {
+                self.charged
+                    .borrow_mut()
+                    .set(self.big_bytes + self.expanded.get());
+            }
+            view
         };
         Some((n, shift))
     }
@@ -1199,7 +1220,7 @@ impl<'a> Machine<'a> {
         if dom.tag() != CONST || dom.a() != self.prim.nat {
             return None;
         }
-        let scratch = Naturals::default();
+        let scratch = Naturals::with_pool(self.naturals.pool.clone());
         let mut trial = Machine::empty(self.p, self.prim, self.limit, &scratch, self.fetch);
         trial.short_probe = true;
         trial.cells.extend([Cell::Empty, Cell::Empty]);

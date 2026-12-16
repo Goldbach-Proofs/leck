@@ -55,7 +55,7 @@ impl Check<'_> {
                 n == m && i == j && self.compare_syntax(seen, x, y)?
             }
             (Str(m), Str(n)) => self.p.strings[m as usize] == self.p.strings[n as usize],
-            (Big(m), Big(n)) => self.big(m) == self.big(n),
+            (Big(m), Big(n)) => *self.big(m) == *self.big(n),
             _ => false,
         };
         self.depth -= 1;
@@ -356,7 +356,7 @@ impl Check<'_> {
                     return self.eq_binders(d, s, e, t);
                 }
                 (Small(i), Small(j)) => return Ok(i == j),
-                (Big(i), Big(j)) => return Ok(self.big(i) == self.big(j)),
+                (Big(i), Big(j)) => return Ok(*self.big(i) == *self.big(j)),
                 (Str(i), Str(j)) => {
                     return Ok(self.p.strings[i as usize] == self.p.strings[j as usize]);
                 }

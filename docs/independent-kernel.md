@@ -223,6 +223,51 @@ groups before committing.
 
 ## Large natural numbers
 
+### Budget for computed naturals
+
+When several declarations evaluate large arithmetic expressions at once,
+their intermediate values can outlive the operations that used them. Give
+the Rust kernel a shared budget in MiB to trade some recomputation for
+lower peak memory.
+
+```sh
+LECK_KERNEL=independent LECK_KERNEL_BIGINT_MIB=8192 \
+  leck verify +Main -j4 -t4 --fresh
+
+LECK_KERNEL_BIGINT_MIB=8192 LECK_KERNEL_STATS=1 \
+  leck-kernel -j 4 Main.ndjson
+```
+
+The 8 GiB in these examples applies once per Rust process, including all
+concurrent modules and declaration workers. Each separate invocation gets
+its own budget. A long-lived host reads the setting on its first nonempty
+Rust replay. Leave it unset or use `0` to disable eviction. The setting
+does not change verification keys or the requested thread count.
+
+The kernel tracks the digit buffers of computed naturals, including live
+scalar evaluator values. Under pressure it samples large results and weighs
+their size, recent use and the work needed to recover missing operands.
+For example, after a shift of an expensive product, the checker can drop
+the shifted value and keep the product. A later read repeats the same
+arithmetic on the original operands. Each missing node in a shared
+dependency graph is computed once per recovery.
+
+This is a **soft target**. Values under active use, small values and results
+without a reconstruction recipe count toward the target and can exceed it.
+Allow additional memory for imported literals, expression tables, metadata,
+allocator overhead, arithmetic scratch space and Lean processes. Use a
+container or operating system limit to bound total memory.
+
+With `LECK_KERNEL_STATS=1`, the `BIGINT` lines on stderr report process-wide
+counters. `live` and `peak` are accounted bytes after eviction. `misses`
+counts reads that triggered recovery, and `rebuilt` counts operations
+repeated for those reads. `rebuild_ns` sums elapsed arithmetic time across
+threads, so it can exceed wall time. If repeated work dominates, try a
+larger budget or fewer concurrent declarations. Compare runs with the same
+verified imports and measure total peak memory separately.
+
+### Imported literals
+
 When both sides support it, the worker sends large natural numbers from
 verified imports on demand. An imported numeral of at least 32 KiB gets
 a ticket scoped to that replay. Threads share a single response for each

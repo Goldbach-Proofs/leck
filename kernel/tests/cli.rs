@@ -129,3 +129,26 @@ fn missing_file_is_incomplete_and_empty_file_is_invalid() {
     assert!(stderr(&out).starts_with("invalid: empty input"));
     let _ = fs::remove_file(empty);
 }
+
+#[test]
+fn bigint_budget_is_optional_and_configuration_errors_are_not_rejections() {
+    let path = temp_file("budget", VALID);
+    for (value, expected) in [
+        ("0", 0),
+        ("8", 0),
+        ("-1", 2),
+        ("2GiB", 2),
+        ("18446744073709551615", 2),
+    ] {
+        let out = Command::new(BIN)
+            .env("LECK_KERNEL_BIGINT_MIB", value)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), expected, "{}", stderr(&out));
+        if expected != 0 {
+            assert!(stderr(&out).contains("LECK_KERNEL_BIGINT_MIB"))
+        }
+    }
+    let _ = fs::remove_file(path);
+}

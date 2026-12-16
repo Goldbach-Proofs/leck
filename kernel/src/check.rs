@@ -27,6 +27,7 @@ mod equality;
 mod index;
 use index::{Index, ValueCache};
 mod arithmetic;
+mod bigint;
 mod capture;
 mod compute;
 mod inductive;
@@ -93,7 +94,7 @@ struct Heap {
     eids: Index,
     eval: ValueCache,
     replaced: Map<(V, V, V), V>,
-    big: Vec<BigUint>,
+    big: bigint::Numbers,
     big_bytes: usize,
     equal: Map<(V, V), bool>,
     checked_binders: Map<V, V>,
@@ -131,7 +132,9 @@ impl Heap {
         // Reuse ordinary tables, but give back the large buffers after
         // an unusually large declaration. No cached judgments survive.
         if self.val.len() > 700_000 || self.env.len() > 1_400_000 {
+            let shared = self.big.fixed.pool.clone();
             *self = Self::new();
+            self.big.fixed.pool = shared;
             return;
         }
         self.env.clear();
@@ -235,8 +238,9 @@ impl Program {
             // Leave enough ranges per worker to redistribute uneven loads.
             ((count - first) / (workers * 32)).clamp(256, 8192)
         };
-        let naturals = compute::Naturals::default();
-        thread::scope(|scope| {
+        let shared = bigint::configured()?;
+        let naturals = compute::Naturals::with_pool(shared.clone());
+        let result = thread::scope(|scope| {
             let mut joins = Vec::new();
             let prim = primitive::Primitives::new(self);
             let trace = std::env::var_os("LECK_KERNEL_TRACE").is_some();
@@ -271,6 +275,7 @@ impl Program {
                             budget: u64::MAX,
                             trace,
                         };
+                        check.h.big.fixed.pool = naturals.pool.clone();
                         loop {
                             let lo = next.fetch_add(chunk, Ordering::Relaxed);
                             if lo >= count {
@@ -363,23 +368,18 @@ impl Program {
                 return Err(Error::internal("incomplete declaration coverage"));
             }
             Ok(spans)
-        })
+        });
+        drop(naturals);
+        if std::env::var_os("LECK_KERNEL_STATS").is_some()
+            && let Some(pool) = shared
+        {
+            pool.lock().unwrap().report();
+        }
+        result
     }
 }
 
 impl Check<'_> {
-    // Big-index bit 31 selects a read-only numeral in the source arena.
-    // Computed numerals live in this worker and cannot cross a heap clear.
-    #[inline]
-    fn big(&self, i: u32) -> &BigUint {
-        if i & ABS != 0 {
-            self.p.big[(i & !ABS) as usize]
-                .ready()
-                .expect("evaluated literal")
-        } else {
-            &self.h.big[i as usize]
-        }
-    }
     #[inline]
     fn node(&self, v: V) -> Val {
         self.h.val[v as usize]

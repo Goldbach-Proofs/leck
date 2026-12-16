@@ -21,6 +21,87 @@ pub(super) enum Op {
 }
 use Op::*;
 
+// The original evaluation and a cache miss must use identical Lean
+// semantics, including division by zero and truncated subtraction.
+#[derive(Clone, Copy)]
+pub(super) enum Calculation {
+    Binary(Op),
+    MaskedShift(u32),
+}
+pub(super) fn eval_nat(calc: Calculation, x: &BigUint, y: &BigUint) -> R<BigUint> {
+    let op = match calc {
+        Calculation::Binary(op) => op,
+        Calculation::MaskedShift(s) => {
+            let ws = compute::band::<false>(y.as_words(), x.as_words(), s);
+            return Ok(BigUint::from_words(&ws));
+        }
+    };
+    Ok(match op {
+        Add => x + y,
+        Sub => {
+            if x > y {
+                x - y
+            } else {
+                BigUint::zero()
+            }
+        }
+        Mul => arithmetic::multiply(x, y),
+        Div => {
+            if y.is_zero() {
+                BigUint::zero()
+            } else {
+                x / y
+            }
+        }
+        Mod => {
+            if y.is_zero() {
+                x.clone()
+            } else {
+                x % y
+            }
+        }
+        Pow => {
+            // The count must fit even when the base is 0 or 1.
+            let exp = y
+                .to_u32()
+                .and_then(|k| arithmetic::power_count(x.bit_len(), k))
+                .ok_or_else(|| Error::invalid("Nat.pow limit"))?;
+            if x.is_zero() {
+                BigUint::from(u8::from(exp == 0))
+            } else if x.bit_len() == 1 {
+                x.clone()
+            } else {
+                arithmetic::power(x, exp)
+            }
+        }
+        Gcd => {
+            let (mut x, mut y) = (x.clone(), y.clone());
+            while !y.is_zero() {
+                let r = &x % &y;
+                x = y;
+                y = r
+            }
+            x
+        }
+        And => x & y,
+        Or => x | y,
+        Xor => x ^ y,
+        Shl if x.is_zero() => x.clone(),
+        Shl => {
+            let bits = y
+                .to_u64()
+                .and_then(|k| arithmetic::shift_count(x.bit_len(), k))
+                .ok_or_else(|| Error::invalid("Nat.shiftLeft limit"))?;
+            x << (bits as usize)
+        }
+        Shr => match y.to_usize() {
+            Some(k) if (k as u64) < (x.bit_len() as u64) => x >> k,
+            _ => BigUint::zero(),
+        },
+        Beq | Ble => unreachable!("boolean result"),
+    })
+}
+
 #[derive(Clone)]
 pub(super) struct Primitives {
     pub(super) nat: Name,
@@ -139,15 +220,16 @@ impl Check<'_> {
         Ok(())
     }
     pub(super) fn intern_big(&mut self, n: BigUint) -> R<V> {
+        self.store_nat(n, None)
+    }
+    fn store_nat(&mut self, n: BigUint, recipe: Option<(bigint::Recipe, u64)>) -> R<V> {
         if (n.bit_len() as u64) > arithmetic::MAX_BITS {
             invalid!("numeral size limit");
         }
         if let Some(k) = n.to_u64() {
             return Ok(self.v(Small(k)));
         }
-        let idx = self.h.big.len() as u32;
-        self.h.big_bytes += n.bit_len().div_ceil(8);
-        self.h.big.push(n);
+        let idx = self.keep_big(n, recipe);
         Ok(self.v(Big(idx)))
     }
     fn number(&mut self, x: V) -> R<Option<V>> {
@@ -170,12 +252,9 @@ impl Check<'_> {
             _ => None,
         })
     }
+    #[cfg(test)]
     fn as_big(&self, n: V) -> BigUint {
-        match self.node(n) {
-            Small(x) => x.into(),
-            Big(i) => self.big(i).clone(),
-            _ => unreachable!(),
-        }
+        self.digits(n).clone()
     }
     pub(super) fn boolean(&mut self, b: bool) -> R<V> {
         let n = if b { self.prim.yes } else { self.prim.no };
@@ -183,79 +262,31 @@ impl Check<'_> {
         require!(matches!(d.kind, Kind::Ctor(_)), "expected Bool constructor");
         Ok(self.v(Const(n, 0)))
     }
-    fn big_op(&mut self, op: Op, a: V, b: V) -> R<V> {
-        let x = self.as_big(a);
-        let y = self.as_big(b);
-        let n = match op {
-            Add => x + y,
-            Sub => {
-                if x > y {
-                    x - y
-                } else {
-                    BigUint::zero()
-                }
-            }
-            Mul => arithmetic::multiply(&x, &y),
-            Div => {
-                if y.is_zero() {
-                    BigUint::zero()
-                } else {
-                    x / y
-                }
-            }
-            Mod => {
-                if y.is_zero() {
-                    x
-                } else {
-                    x % y
-                }
-            }
-            Pow => {
-                // The count must fit even when the base is 0 or 1.
-                let exp = y
-                    .to_u32()
-                    .and_then(|k| arithmetic::power_count(x.bit_len(), k))
-                    .ok_or_else(|| Error::invalid("Nat.pow limit"))?;
-                if x.is_zero() {
-                    BigUint::from(u8::from(exp == 0))
-                } else if x.bit_len() == 1 {
-                    x
-                } else {
-                    arithmetic::power(&x, exp)
-                }
-            }
-            Gcd => {
-                let (mut x, mut y) = (x, y);
-                while !y.is_zero() {
-                    let r = &x % &y;
-                    x = y;
-                    y = r
-                }
-                x
-            }
-            And => x & y,
-            Or => x | y,
-            Xor => x ^ y,
-            Shl if x.is_zero() => x,
-            Shl => {
-                let bits = y
-                    .to_u64()
-                    .and_then(|k| arithmetic::shift_count(x.bit_len(), k))
-                    .ok_or_else(|| Error::invalid("Nat.shiftLeft limit"))?;
-                x << (bits as usize)
-            }
-            Shr => match y.to_usize() {
-                Some(k) if (k as u64) < (x.bit_len() as u64) => x >> k,
-                _ => BigUint::zero(),
-            },
-            Beq => return self.boolean(x == y),
-            Ble => return self.boolean(x <= y),
-        };
-        self.intern_big(n)
+    fn big_op(&mut self, calc: Calculation, a: V, b: V) -> R<V> {
+        let x = self.digits(a);
+        let y = self.digits(b);
+        match calc {
+            Calculation::Binary(Beq) => return self.boolean(*x == *y),
+            Calculation::Binary(Ble) => return self.boolean(*x <= *y),
+            _ => {}
+        }
+        let timed = self.h.big.fixed.pool.is_some()
+            && (x.bit_len().max(y.bit_len()) >= bigint::MIN_BYTES * 4
+                || matches!(calc, Calculation::Binary(Shl | Pow)));
+        let start = timed.then(std::time::Instant::now);
+        let n = eval_nat(calc, &x, &y)?;
+        let recipe = start.map(|start| {
+            (
+                bigint::Recipe { calc, args: [a, b] },
+                start.elapsed().as_nanos() as u64,
+            )
+        });
+        drop((x, y));
+        self.store_nat(n, recipe)
     }
     pub(super) fn binary(&mut self, op: Op, a: V, b: V) -> R<V> {
         let (Small(x), Small(y)) = (self.node(a), self.node(b)) else {
-            return self.big_op(op, a, b);
+            return self.big_op(Calculation::Binary(op), a, b);
         };
         let r = match op {
             Add => x.checked_add(y),
@@ -289,7 +320,7 @@ impl Check<'_> {
         if let Some(z) = r {
             Ok(self.v(Small(z)))
         } else {
-            self.big_op(op, a, b)
+            self.big_op(Calculation::Binary(op), a, b)
         }
     }
     pub(super) fn numeric(&self, v: V) -> bool {
@@ -314,7 +345,7 @@ impl Check<'_> {
         let Some(x) = self.number(self.slice(a)[0])? else {
             return Ok(None);
         };
-        let Big(i) = self.node(x) else {
+        let Big(_) = self.node(x) else {
             return Ok(None);
         };
         let Some(shift) = self.number(self.slice(a)[1])? else {
@@ -329,11 +360,10 @@ impl Check<'_> {
         let Some(mask) = self.number(b)? else {
             return Ok(None);
         };
-        let Big(j) = self.node(mask) else {
+        let Big(_) = self.node(mask) else {
             return Ok(None);
         };
-        let ws = compute::band::<false>(self.big(j).as_words(), self.big(i).as_words(), s);
-        self.intern_big(BigUint::from_words(&ws)).map(Some)
+        self.big_op(Calculation::MaskedShift(s), x, mask).map(Some)
     }
 
     pub(super) fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
@@ -351,7 +381,8 @@ impl Check<'_> {
                 {
                     return Ok(Some(self.v(Small(k + 1))));
                 }
-                Ok(Some(self.intern_big(self.as_big(y) + 1u32)?))
+                let one = self.v(Small(1));
+                self.binary(Add, y, one).map(Some)
             }
             (Const(n, 0), 2) => {
                 let a = self.slice(v)[0];
@@ -388,7 +419,10 @@ impl Check<'_> {
         let pred = match self.node(v) {
             Small(0) => return Ok(self.v(Const(self.prim.zero, 0))),
             Small(k) => self.v(Small(k - 1)),
-            Big(i) => self.intern_big(self.big(i) - 1u32)?,
+            Big(_) => {
+                let one = self.v(Small(1));
+                self.binary(Sub, v, one)?
+            }
             Str(i) => {
                 let ch = self.builtin("Char", 0)?;
                 let of_nat = self.builtin("Char.ofNat", 0)?;
@@ -717,5 +751,19 @@ mod tests {
         let second_val = c.slice(second_char)[0];
         let want_seedling = c.v(Small('🌱' as u64));
         assert_eq!(second_val, want_seedling);
+    }
+
+    #[test]
+    fn masked_shift_rebuilds_without_an_intermediate_shift() {
+        let p = bool_and_nat_program();
+        let ns = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &ns);
+        c.h.big.fixed.pool = Some(bigint::Pool::new(1));
+        let n = (BigUint::ONE << 200000usize) + (BigUint::ONE << 1025usize);
+        let mask = (BigUint::ONE << 190000usize) - 1u32;
+        let a = c.intern_big(n.clone()).unwrap();
+        let m = c.intern_big(mask.clone()).unwrap();
+        let y = c.big_op(Calculation::MaskedShift(12000), a, m).unwrap();
+        assert_eq!(c.as_big(y), (n >> 12000usize) & mask);
     }
 }

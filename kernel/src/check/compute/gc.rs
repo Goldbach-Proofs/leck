@@ -250,6 +250,7 @@ impl Machine<'_> {
         self.packed = packed;
         self.wide = big;
         self.big_bytes = bytes;
+        self.charged.get_mut().set(bytes);
         self.expanded.set(0);
         let headroom = if self.cells.len() > 1 << 20 { 192 } else { 80 };
         self.byte_target = bytes + bytes.clamp(headroom << 20, 384 << 20);
