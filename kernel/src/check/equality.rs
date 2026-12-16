@@ -297,6 +297,28 @@ impl Check<'_> {
         }
         Ok(true)
     }
+    // Look through wrappers for the same field before forcing a record.
+    // If the search misses, keep the original application: unfolding its
+    // head can destroy a congruence or turn arithmetic into recursion.
+    // Finding the field only changes reduction order, never the verdict.
+    fn matching_projection(&mut self, field: V, original: V) -> R<Option<V>> {
+        let Proj(name, index, _) = self.node(field) else {
+            return Ok(None);
+        };
+        let mut v = original;
+        // A cached delta need not increment steps. Limit even a chain of
+        // cache hits to what remains of this probe, then fall back.
+        for _ in self.steps..self.budget {
+            if self.delta_height(v).is_none() || self.numeric(v) {
+                break;
+            }
+            v = self.delta(v)?;
+            if let Proj(n, i, _) = self.node(v) {
+                return Ok((n == name && i == index).then_some(v));
+            }
+        }
+        Ok(None)
+    }
     fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
         if self.steps >= 3072
             && self.budget == u64::MAX
@@ -449,16 +471,13 @@ impl Check<'_> {
             {
                 return Ok(true);
             }
-            // In a bounded probe, first see if the other definition
-            // exposes the same projection. Reducing the projection itself
-            // can force an entire recursive computation.
             if self.budget != u64::MAX {
-                if matches!(self.node(a), Proj(..)) && self.delta_height(b).is_some() {
-                    b = self.delta(b)?;
+                if let Some(v) = self.matching_projection(a, b)? {
+                    b = v;
                     continue;
                 }
-                if matches!(self.node(b), Proj(..)) && self.delta_height(a).is_some() {
-                    a = self.delta(a)?;
+                if let Some(v) = self.matching_projection(b, a)? {
+                    a = v;
                     continue;
                 }
             }
@@ -752,11 +771,78 @@ mod tests {
         // becomes (x, wrap x). The two paths have already met.
         let outer = c.v(Const(outer, 0));
         let long = c.app(outer, wrapped);
+        assert_eq!(c.matching_projection(field, long).unwrap(), Some(field));
+        // Both unfoldings are now cached. With only one step left, leave
+        // the original expression for ordinary comparison.
+        c.budget = c.steps + 1;
+        assert_eq!(c.matching_projection(field, long).unwrap(), None);
+        c.budget = u64::MAX;
         assert_eq!(c.speculate(wrapped, long, false).unwrap(), Some(true));
         assert_eq!(c.h.memo[record as usize].wh, 0);
 
         let other = c.v(Proj(pair, 1, record));
+        assert_eq!(c.matching_projection(other, long).unwrap(), None);
         assert!(!c.eq(wrapped, other).unwrap());
+        let swapped = c.apps(mk, &[nat, nat, two, one]);
+        let different = c.v(Proj(pair, 0, swapped));
+        assert!(!c.eq(long, different).unwrap());
+    }
+
+    #[test]
+    fn a_projection_does_not_force_structural_arithmetic_during_congruence() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        for reverse in [false, true] {
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = p.decls.len() as u32;
+            let nat = c.v(Const(c.prim.nat, 0));
+            let pair = p.names.lookup("PProd").unwrap();
+            let levels = c.h.levels.lists.intern(&[1, 1]);
+            let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), levels));
+            let one = c.v(Small(1));
+            let n = c.v(Small(131_072));
+            let expected = c.v(Small(131_073));
+            let record = c.apps(mk, &[nat, nat, expected, n]);
+            let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+            let sum = c.apps(add, &[one, n]);
+            for i in 0..2 {
+                let field = c.v(Proj(pair, i, record));
+                let (a, b) = if reverse { (sum, field) } else { (field, sum) };
+                assert_eq!(c.speculate(a, b, false).unwrap(), Some(i == 0));
+                assert!(c.steps < 512, "expanded the sum in {} steps", c.steps);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_projection_shortcut_keeps_user_functions_folded() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let mut p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        // Copy the recursive definition without its arithmetic primitive.
+        let slow = p.by_name.len() as u32;
+        p.by_name.push(p.decls.len() as u32);
+        p.decls.push(Decl {
+            name: slow,
+            ..p.get(p.names.lookup("Nat.add").unwrap()).unwrap()
+        });
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let pair = p.names.lookup("PProd").unwrap();
+        let levels = c.h.levels.lists.intern(&[1, 1]);
+        let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), levels));
+        let f = c.v(Const(slow, 0));
+        let x = c.local(nat);
+        let y = c.v(Let(nat, x, x));
+        let n = c.v(Small(8192));
+        let left = c.apps(f, &[x, n]);
+        let right = c.apps(f, &[y, n]);
+        let record = c.apps(mk, &[nat, nat, left, x]);
+        let field = c.v(Proj(pair, 0, record));
+        assert_eq!(c.speculate(field, right, false).unwrap(), Some(true));
+        assert_eq!(c.h.memo[left as usize].delta, 0);
     }
 
     #[test]
