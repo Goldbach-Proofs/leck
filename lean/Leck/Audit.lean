@@ -27,6 +27,18 @@ private def includeAxioms (xs ys : Array Name) : Array Name := Id.run do
     unless result.contains y do result := result.push y
   return result
 
+-- Lean's foldConsts already visits each constant once per expression.
+-- Only names shared by the type and body need deduplication. Axiom
+-- summaries, unlike edges of the dependency graph, are sorted below.
+private def auditDependencies (c : ConstantInfo) : Array Name :=
+  match c.value? (allowOpaque := true) with
+  | none => c.getUsedConstantsAsSet.toArray
+  | some body =>
+    let names := c.type.getUsedConstants
+    let inType := Std.HashSet.ofArray names
+    body.foldConsts names fun n deps =>
+      if inType.contains n then deps else deps.push n
+
 private partial def visit (env : Kernel.Environment) (name : Name) :
     StateT AuditState (Except String) Visit := do
   let s ← get
@@ -43,7 +55,7 @@ private partial def visit (env : Kernel.Environment) (name : Name) :
     visited := s.visited + 1 }
   let mut low := index
   let mut axs := if c matches .axiomInfo _ then #[name] else #[]
-  for dep in c.getUsedConstantsAsSet do
+  for dep in auditDependencies c do
     match ← visit env dep with
     | .active pos => low := min low pos
     | .done ds => axs := includeAxioms axs ds

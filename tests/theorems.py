@@ -333,6 +333,19 @@ def suite(tmp):
     assert viewed["audit"]["shared"] > 0, viewed
     assert query("inspect", "+Diamond.One", "One.unfinished")["axioms"] == ["sorryAx"]
     assert query("inspect", "+Diamond.Mutual", "Mutual.usesTree")["axioms"] == ["Token"]
+    # One identifier appears in the type and body. The type also references
+    # a proposition ignored by reduction; the opaque body uses a separate axiom.
+    (src / "Audit.lean").write_text(
+        "axiom Audit.T : Type\naxiom Audit.seed : Audit.T\n"
+        "axiom Audit.flag : Prop\naxiom Audit.unused : Audit.T\n"
+        "noncomputable opaque Audit.hidden : Audit.T := Audit.seed\n"
+        "def Audit.rel (_ : Prop) (x : Audit.T) := x = x\n"
+        "theorem Audit.overlap : Audit.rel Audit.flag Audit.hidden := Eq.refl Audit.hidden\n")
+    cold = query("inspect", "+Diamond.Audit", "Audit.overlap")
+    warm = query("inspect", "+Diamond.Audit", "Audit.overlap", "--no-build")
+    assert sorted(cold["axioms"]) == ["Audit.T", "Audit.flag", "Audit.seed"], cold
+    assert warm["axioms"] == cold["axioms"] and not warm["audit"]["visited"], warm
+
     probe = tmp / "Axioms.lean"
     probe.write_text("import Diamond.One\n#print axioms One.assumed\n#print axioms One.unfinished\n")
     oracle = command(["lake","env","lean",probe], project)
