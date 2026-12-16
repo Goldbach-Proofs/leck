@@ -3,7 +3,7 @@ use crate::model::{Baseline, Timings};
 use crate::process::{LEAN_COMMIT, worker_path};
 use crate::store::{hash, valid_digest};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Write};
 
 const FORMAT: &str = "leck.import-snapshot.v1";
 
@@ -53,7 +53,11 @@ fn place_verified(source: &Path, directory: &Path, digest: &str, private: bool) 
         // Only the verifier owns a private pin. Dropping it leaves the published inode intact.
         // Inputs owned by another installed archive always get independent storage.
         let file = if private && fs::hard_link(source, &destination).is_ok() {
-            File::open(&destination)?
+            // Windows requires a writable handle for sync_all, even for a hard link.
+            File::options()
+                .read(true)
+                .write(cfg!(windows))
+                .open(&destination)?
         } else {
             let file = File::create_new(&destination)?;
             ensure!(
@@ -70,9 +74,9 @@ fn place_verified(source: &Path, directory: &Path, digest: &str, private: bool) 
     })
 }
 
-#[cfg(all(test, unix))]
 #[test]
-fn an_owned_publication_shares_the_staged_inode_only() -> Result<()> {
+fn publication_preserves_bytes_and_shares_only_owned_inputs() -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let d = tempfile::tempdir()?;
     let src = d.path().join("verified");
@@ -82,6 +86,8 @@ fn an_owned_publication_shares_the_staged_inode_only() -> Result<()> {
         let out = d.path().join(name);
         fs::create_dir(&out)?;
         place_verified(&src, &out, &key, owned)?;
+        assert_eq!(fs::read(out.join(&key))?, b"verified");
+        #[cfg(unix)]
         assert_eq!(
             src.metadata()?.ino() == out.join(&key).metadata()?.ino(),
             owned
@@ -176,8 +182,11 @@ impl PinnedImports {
         let bytes = serde_json::to_vec(&manifest)?;
         let key = hash(&bytes);
         let path = stage.path().join("manifest.json");
-        fs::write(&path, bytes)?;
-        File::open(&path)?.sync_all()?;
+        {
+            let mut file = File::create_new(&path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
         let dest = parent.join(&key);
         if let Err(e) = fs::rename(stage.path(), &dest) {
             if !dest.is_dir() {
