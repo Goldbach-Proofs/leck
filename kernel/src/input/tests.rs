@@ -44,6 +44,60 @@ fn application_references_must_exist_even_after_a_gap() {
 }
 
 #[test]
+fn crlf_keeps_compact_records_on_the_fast_paths() {
+    const APP_LINE: &str = r#"{"app":{"arg":0,"fn":0},"ie":1}"#;
+    for ending in ["\n", "\r\n"] {
+        let mut reader = Reader::new();
+        reader.line(META.as_bytes()).unwrap();
+        reader.line(br#"{"ie":0,"sort":0}"#).unwrap();
+        let stream = format!("{APP_LINE}{ending}next");
+        let consumed = reader.application(stream.as_bytes()).unwrap();
+        assert_eq!(&stream[consumed..], "next");
+        assert_eq!(reader.p.expr(1), Expr::new(APP, 0, 0));
+    }
+
+    // The line splitter consumes LF. Compare fallback counts for the same
+    // names, expressions and declarations, including split applications.
+    let fallbacks = |source: &str| {
+        let mut reader = Reader::new();
+        for line in source.split_terminator('\n') {
+            reader.line(line.as_bytes()).unwrap();
+        }
+        reader.slow_lines
+    };
+    let lf = include_str!("fixtures/pair-eta.ndjson");
+    assert_eq!(fallbacks(&lf.replace('\n', "\r\n")), fallbacks(lf));
+}
+
+#[test]
+fn crlf_across_reads_preserves_validation() {
+    let lf = include_str!("fixtures/pair-eta.ndjson").trim_end();
+    let app = r#"{"app":{"arg":9,"fn":8},"ie":10}"#;
+    // Only this application uses CRLF. End the first read at CR and
+    // leave the final theorem without a newline.
+    let mixed = lf.replace(&format!("{app}\n"), &format!("{app}\r\n"));
+    let (a, b) = mixed.as_bytes().split_at(mixed.find('\r').unwrap() + 1);
+    let p = Program::decode(a.chain(b), mixed.len() as u64).unwrap();
+    let reference = example(lf.as_bytes());
+    assert_eq!(p.exprs, reference.exprs);
+    assert_eq!(p.uses, reference.uses);
+    accepts(&p);
+
+    for bad in [
+        format!("{app}\rx"),
+        format!("{app}\r{app}"),
+        app.replace("\"fn\":8", "\"fn\":10"),
+        app.replace("\"ie\":10", "\"ie\":10,\"ie\":10"),
+    ] {
+        let input = lf.replace(app, &bad);
+        let error = |s: &str| Program::decode(s.as_bytes(), 0).err().unwrap();
+        let err = error(&input);
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+        assert_eq!(error(&input.replace('\n', "\r\n")), err);
+    }
+}
+
+#[test]
 fn decimal_fast_path() {
     let mut state = 1u32;
     for n in (0..10000)
