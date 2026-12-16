@@ -15,6 +15,7 @@ mod bits;
 mod digits;
 mod gc;
 mod indexed;
+mod sharing;
 pub(super) use digits::band;
 use digits::{View, Wide};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
@@ -108,8 +109,13 @@ enum Cell {
 enum Control {
     Atom(T),
     Code(E, T),
+    // Consume a definition's leading binders, even across a batch boundary.
+    Enter(E, T),
 }
-use Control::{Atom, Code};
+use Control::{Atom, Code, Enter};
+
+// Bound the distance between collection checks in a batch.
+const RUN: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 enum Need {
@@ -217,7 +223,7 @@ pub(super) struct Machine<'a> {
     update: T,
     fuel: u64,
     gc_count: u32,
-    mask_cache: Map<E, u32>,
+    free: capture::Slots,
     closed: Map<E, T>,
     calls: Map<(Name, T, T), T>,
     answers: Option<Box<answers::Answers>>,
@@ -225,14 +231,7 @@ pub(super) struct Machine<'a> {
     worth_sharing: Map<Name, ()>,
     observing: bool,
     last: Control,
-    // Weak, local to this generation. Cleared before any cell number
-    // can be recycled. A key is the source expression and *all* slots it
-    // reads, in de Bruijn order. It cannot contain open universes.
-    weak: Map<[T; 4], T>,
-    // Same lifetime as weak. A closure ID includes its entire environment.
-    // Keep a separate allowance so a scan cannot displace suspended terms.
-    applications: Map<(T, T), T>,
-    indexed: indexed::Calls,
+    sharing: sharing::Sharing,
     // Keep a bounded set of single-slot thunks through collection. Both
     // the captured slot and its result are GC roots with movable IDs.
     // Larger heaps revert to generation-local sharing.
@@ -288,11 +287,9 @@ impl<'a> Machine<'a> {
             worth_sharing: Map::default(),
             observing: false,
             closed: Map::default(),
-            mask_cache: Map::default(),
+            free: capture::Slots::default(),
             last: Atom(0),
-            weak: Map::default(),
-            applications: Map::default(),
-            indexed: indexed::Calls::default(),
+            sharing: sharing::Sharing::default(),
             captured: Map::default(),
             symbol: 0,
             lengths: Map::default(),
@@ -838,44 +835,10 @@ impl<'a> Machine<'a> {
             CONST => Some(SYM | term.a()),
             _ if self.p.uses[e as usize] == 0 => Some(self.shared(e)),
             _ if self.p.uses[e as usize] & BVAR_MASK == 0 => Some(self.alloc(Cell::Thunk(e, 0))),
-            APP if self.p.uses[e as usize] & (OPEN_LEVELS | HIGH) == 0
-                && self.p.uses[e as usize].count_ones() <= 3 =>
-            {
-                let mut key = [e, 0, 0, 0];
-                let mut mask = self.p.uses[e as usize];
-                let mut k = 1;
-                while mask != 0 {
-                    let v = self.slot(env, mask.trailing_zeros())?;
-                    if !self.same_atom(v, v) {
-                        return Some(self.alloc(Cell::Thunk(e, env)));
-                    }
-                    key[k] = v;
-                    k += 1;
-                    mask &= mask - 1
-                }
-                if k == 2 {
-                    let value = self.deref(key[1]);
-                    if value != key[1] && self.nullary(value) {
-                        key[1] = value;
-                    }
-                    if let Some(&t) = self.captured.get(&(e, key[1])) {
-                        return Some(t);
-                    }
-                    if self.captured.len() < 512 && self.keep_capture(key[1]) {
-                        let t = self.alloc(Cell::Thunk(e, env));
-                        self.captured.insert((e, key[1]), t);
-                        return Some(t);
-                    }
-                }
-                if let Some(&t) = self.weak.get(&key) {
-                    return Some(t);
-                }
-                let t = self.alloc(Cell::Thunk(e, env));
-                if self.weak.len() < 65536 {
-                    self.weak.insert(key, t);
-                }
-                Some(t)
-            }
+            APP if self.p.uses[e as usize] & OPEN_LEVELS == 0 => Some(
+                self.share_body::<false>(e, env)
+                    .unwrap_or_else(|| self.alloc(Cell::Thunk(e, env))),
+            ),
             _ => Some(self.alloc(Cell::Thunk(e, env))),
         }
     }
@@ -903,29 +866,6 @@ impl<'a> Machine<'a> {
         }
         self.cells[t as usize] = Cell::Busy;
         self.update = t;
-    }
-    // A recursor may return a function which is shared, then applied at
-    // the same index down both branches of a recursion. Share the ordinary
-    // thunk update, never a partial result or an evaluation still in flight.
-    fn application(&mut self, closure: T) -> Option<T> {
-        let index = self.deref(self.args[self.base]);
-        if index & KIND != NUM {
-            return None;
-        }
-        let key = (closure, index);
-        if let Some(&id) = self.applications.get(&key) {
-            return match self.cells[id as usize] {
-                Cell::Alias(result) => Some(result),
-                _ => None,
-            };
-        }
-        if self.applications.len() < 8192 {
-            if self.update == 0 {
-                self.update = self.alloc(Cell::Busy);
-            }
-            self.applications.insert(key, self.update);
-        }
-        None
     }
     fn option(&mut self, value: Option<T>) -> Option<T> {
         let ctor = if value.is_some() {
@@ -1299,6 +1239,41 @@ impl<'a> Machine<'a> {
     fn run(&mut self, start: T, path: &mut Args, probe: bool) -> Option<Scalar> {
         self.drive::<false>(start, path, probe)
     }
+    // A stored closure and a lambda reached in code consume the same
+    // spine. Check for a shared body once, after binding a whole batch.
+    #[inline]
+    fn bind_lambdas(
+        &mut self,
+        mut body: E,
+        mut scope: T,
+        batch: bool,
+        share: bool,
+    ) -> Option<Control> {
+        if self.args.len() == self.base {
+            return None;
+        }
+        for i in 0..RUN {
+            let arg = self.args.bind(&mut self.cells, body, scope)?;
+            scope = if self.p.uses[body as usize] & BVAR_MASK == 0 {
+                0
+            } else {
+                self.alloc(Cell::Slot(arg, scope))
+            };
+            if !batch || i + 1 == RUN || self.args.len() == self.base {
+                break;
+            }
+            let inner = self.p.expr(body);
+            if inner.tag() != LAM {
+                break;
+            }
+            body = inner.b();
+        }
+        Some(if share {
+            self.enter(body, scope)
+        } else {
+            Code(body, scope)
+        })
+    }
     fn drive<const SYMBOLIC: bool>(
         &mut self,
         start: T,
@@ -1308,7 +1283,6 @@ impl<'a> Machine<'a> {
         // A short run of application or lambda nodes needs no intermediate
         // continuation. Bound the distance between GC checks. Probes still
         // count every dispatch against their own small search budgets.
-        const RUN: usize = 8;
         let batch = !SYMBOLIC && !self.short_probe && !probe;
         let mut next = Atom(start);
         'run: loop {
@@ -1331,7 +1305,7 @@ impl<'a> Machine<'a> {
                 self.collect(&mut next)?;
             }
             let mut value = match next {
-                Code(e, env) => {
+                Code(e, env) | Enter(e, env) => {
                     let x = self.p.expr(e);
                     let (a, b) = (x.a(), x.b());
                     next = match x.tag() {
@@ -1385,32 +1359,7 @@ impl<'a> Machine<'a> {
                             }
                             Code(f, env)
                         }
-                        LAM => {
-                            if self.args.len() == self.base {
-                                return None;
-                            }
-                            let mut body = b;
-                            let mut scope = env;
-                            let mut count = 0;
-                            loop {
-                                let arg = self.args.bind(&mut self.cells, body, scope)?;
-                                scope = if self.p.uses[body as usize] & BVAR_MASK == 0 {
-                                    0
-                                } else {
-                                    self.alloc(Cell::Slot(arg, scope))
-                                };
-                                count += 1;
-                                if !batch || count == RUN || self.args.len() == self.base {
-                                    break;
-                                }
-                                let inner = self.p.expr(body);
-                                if inner.tag() != LAM {
-                                    break;
-                                }
-                                body = inner.b();
-                            }
-                            Code(body, scope)
-                        }
+                        LAM => self.bind_lambdas(b, env, batch, matches!(next, Enter(..)))?,
                         LET => {
                             let v = self.suspend(self.p.lets[a as usize].1, env)?;
                             Code(b, self.alloc(Cell::Slot(v, env)))
@@ -1518,25 +1467,21 @@ impl<'a> Machine<'a> {
                     } else {
                         match d.kind {
                             Kind::Def { rhs, .. } => {
-                                if !SYMBOLIC && !self.short_probe && arity == 3 && d.params == 0 {
-                                    if let Some(field) = self.selector(n, self.args[self.base]) {
-                                        let record = self.deref(self.args[self.base + 1]);
-                                        self.args.truncate(self.base);
-                                        next = if let Some(v) = self.project(record, field) {
-                                            Atom(v)
-                                        } else {
-                                            self.need(Need::Project(field));
-                                            Atom(record)
-                                        };
-                                        continue;
-                                    }
-                                    if self.indexed.survivors != 0
-                                        && let Some(v) = self.indexed_call(n)
-                                    {
-                                        self.args.truncate(self.base);
-                                        next = Atom(v);
-                                        continue;
-                                    }
+                                if !SYMBOLIC
+                                    && !self.short_probe
+                                    && arity == 3
+                                    && d.params == 0
+                                    && let Some(field) = self.selector(n, self.args[self.base])
+                                {
+                                    let record = self.deref(self.args[self.base + 1]);
+                                    self.args.truncate(self.base);
+                                    next = if let Some(v) = self.project(record, field) {
+                                        Atom(v)
+                                    } else {
+                                        self.need(Need::Project(field));
+                                        Atom(record)
+                                    };
+                                    continue;
                                 }
                                 if !SYMBOLIC
                                     && !self.short_probe
@@ -1562,6 +1507,8 @@ impl<'a> Machine<'a> {
                                 }
                                 next = if arity == 0 && self.p.uses[rhs as usize] == 0 {
                                     Atom(self.shared(rhs))
+                                } else if batch && d.params == 0 && self.p.expr(rhs).tag() == LAM {
+                                    Enter(rhs, 0)
                                 } else {
                                     Code(rhs, 0)
                                 };
@@ -1689,19 +1636,7 @@ impl<'a> Machine<'a> {
                         continue;
                     }
                     Cell::Lam(e, env) => {
-                        if self.args.len() == self.base {
-                            return None;
-                        }
-                        if batch
-                            && self.args.len() == self.base + 1
-                            && let Some(result) = self.application(t)
-                        {
-                            self.args.pop();
-                            next = Atom(result);
-                            continue;
-                        }
-                        let x = self.args.bind(&mut self.cells, e, env)?;
-                        next = Code(e, self.alloc(Cell::Slot(x, env)));
+                        next = self.bind_lambdas(e, env, batch, batch)?;
                         continue;
                     }
                     Cell::Alias(v) => {
@@ -1958,7 +1893,7 @@ impl Check<'_> {
         if self.trace && value.is_none() {
             let detail = match vm.last {
                 Atom(t) if t & KIND == 0 => format!("{:?}", vm.cells.get(t as usize)),
-                Code(e, _) => format!("tag {}", self.p.expr(e).tag()),
+                Code(e, _) | Enter(e, _) => format!("tag {}", self.p.expr(e).tag()),
                 _ => String::new(),
             };
             eprintln!(
@@ -2058,7 +1993,7 @@ mod tests {
 
     // Mock only the dispatch table. These tests isolate machine operations
     // from the independent prelude identity checks above.
-    fn two_symbols() -> Program {
+    pub(super) fn two_symbols() -> Program {
         let mut p = Program::default();
         p.by_name.extend([NONE, 0, 1]);
         for name in [1, 2] {
@@ -2219,20 +2154,23 @@ mod tests {
 
     #[test]
     fn a_table_selected_by_a_constructor_is_built_once_per_flag() {
-        // Mock f flag = 2^32768. Both flags deliberately produce the same
-        // number: distinguish a recomputation from a hit by counting steps.
+        // f flag := let _ := flag; 2^32768. The body mentions the flag,
+        // but its lazy binding must not force the argument.
         let mut p = two_symbols();
         p.decls[0].kind = Kind::Def { rhs: 0, height: 1 };
-        p.decls[1].kind = Kind::Def { rhs: 5, height: 1 };
+        p.decls[1].kind = Kind::Def { rhs: 7, height: 1 };
         p.exprs.extend([
             Expr::new(CONST, 1, 0),
             Expr::new(NAT, 0, 2),
             Expr::new(NAT, 0, 32768),
             Expr::new(APP, 0, 1),
             Expr::new(APP, 3, 2),
-            Expr::new(LAM, 0, 4),
+            Expr::new(BVAR, 0, 0),
+            Expr::new(LET, 0, 4),
+            Expr::new(LAM, 0, 6),
         ]);
-        p.uses.extend([0; 6]);
+        p.lets.push((0, 5));
+        p.uses.extend([0, 0, 0, 0, 0, 1, 1, 0]);
         for idx in 0..2 {
             p.by_name.push(idx + 2);
             p.decls.push(Decl {
@@ -2388,17 +2326,14 @@ mod tests {
         assert_eq!(call(&mut m, g, NUM | 4, 12), cost);
         assert_eq!(call(&mut m, f, NUM | 5, 8), cost);
         let pending = m.alloc(Cell::Thunk(2, 0));
-        m.args.push(pending);
-        assert_eq!(m.application(f), None);
+        let env = m.alloc(Cell::Slot(NUM | 3, 0));
+        let scope = m.alloc(Cell::Slot(pending, env));
+        assert!(matches!(m.enter(4, scope), Code(..)));
         assert!(matches!(m.cells[pending as usize], Cell::Thunk(..)));
-        m.args.pop();
-        m.args.push(NUM | 9);
-        assert_eq!(m.application(f), None);
-        assert_eq!(m.application(f), None);
-        m.args.pop();
+        assert!(matches!(m.cells[m.update as usize], Cell::Busy));
+        assert!(matches!(m.enter(4, scope), Code(..)));
         m.update = 0;
         m.collect(&mut Atom(NUM)).unwrap();
-        assert!(m.applications.is_empty());
         assert_eq!(m.cells.len(), 1);
         let recycled = closure(&mut m, 12);
         assert_eq!(recycled, f);

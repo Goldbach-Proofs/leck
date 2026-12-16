@@ -31,42 +31,21 @@ pub(super) fn forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
 }
 
 impl Machine<'_> {
-    // The stored use mask is conservative for distant binders. Refine
-    // it when possible, otherwise retain the whole environment.
-    fn mask(&mut self, e: E, depth: u8) -> u32 {
-        if self.p.uses[e as usize] & HIGH == 0 {
-            return (self.p.uses[e as usize] & BVAR_MASK) as u32;
+    // Reuse the same sparse analysis as closure sharing. When a slot
+    // cannot fit in the collector's word, retain the environment tail.
+    fn mask(&mut self, e: E) -> u32 {
+        let uses = self.p.uses[e as usize];
+        if uses & HIGH == 0 {
+            return u32::from(uses & BVAR_MASK);
         }
-        if depth == 0 {
-            return u32::MAX;
-        }
-        if let Some(&m) = self.mask_cache.get(&e) {
-            return m;
-        }
-        let x = self.p.expr(e);
-        let (a, b) = (x.a(), x.b());
-        let bound = |m: u32| if m == u32::MAX { m } else { m >> 1 };
-        let r = match x.tag() {
-            BVAR => {
-                if b < 31 {
-                    1 << b
-                } else {
-                    u32::MAX
-                }
+        let mut mask = 0;
+        for i in self.free.indices(self.p, e) {
+            if i >= 31 {
+                return u32::MAX;
             }
-            APP => self.mask(a, depth - 1) | self.mask(b, depth - 1),
-            PROJ => self.mask(b, depth - 1),
-            LAM | PI => self.mask(a, depth - 1) | bound(self.mask(b, depth - 1)),
-            LET => {
-                let (ty, arg) = self.p.lets[a as usize];
-                self.mask(ty, depth - 1)
-                    | self.mask(arg, depth - 1)
-                    | bound(self.mask(b, depth - 1))
-            }
-            _ => 0,
-        };
-        self.mask_cache.insert(e, r);
-        r
+            mask |= 1 << i;
+        }
+        mask
     }
     // One pass accumulates the union of demands. Each visiting closure
     // may fill in previously unused slots of the same tail. Only an
@@ -135,8 +114,6 @@ impl Machine<'_> {
             }
         }
         self.projections.clear();
-        self.weak.clear();
-        self.applications.clear();
         self.lengths.clear();
         self.intern.clear();
         let mut live = Vec::with_capacity(self.threshold / 2);
@@ -148,7 +125,7 @@ impl Machine<'_> {
         live.push(Cell::Empty);
         match control {
             Atom(t) => forward(old, &mut live, t),
-            Code(e, t) => *t = Self::copy_env(old, &mut live, *t, self.mask(*e, 128))?,
+            Code(e, t) | Enter(e, t) => *t = Self::copy_env(old, &mut live, *t, self.mask(*e))?,
         }
         for t in &mut self.args.values {
             forward(old, &mut live, t)
@@ -192,15 +169,15 @@ impl Machine<'_> {
         }
         self.calls = calls;
         let mut i = 1;
-        let mut traced_index = false;
+        let mut traced_keys = false;
         loop {
             if i == live.len() {
-                if traced_index {
+                if traced_keys {
                     break;
                 }
                 // Decide which keys survived before tracing any cached value.
-                self.indexed.trace(old, &mut live, bytes);
-                traced_index = true;
+                self.sharing.trace(old, &mut live, bytes);
+                traced_keys = true;
                 continue;
             }
             let mut node = live[i];
@@ -215,9 +192,9 @@ impl Machine<'_> {
                     link(old, &mut live, x);
                     link(old, &mut live, y);
                 }
-                Cell::Thunk(e, x) => *x = Self::copy_env(old, &mut live, *x, self.mask(*e, 128))?,
+                Cell::Thunk(e, x) => *x = Self::copy_env(old, &mut live, *x, self.mask(*e))?,
                 Cell::Lam(e, x) => {
-                    let m = self.mask(*e, 128);
+                    let m = self.mask(*e);
                     *x =
                         Self::copy_env(old, &mut live, *x, if m == u32::MAX { m } else { m >> 1 })?;
                 }
@@ -267,7 +244,7 @@ impl Machine<'_> {
         // computation is allowed to complete. Bound the extra allocation
         // between copies of large heaps, rather than dropping the result.
         let used = live.len() + packed.len().div_ceil(4);
-        self.indexed.survivors = live.len();
+        self.sharing.end_collection(live.len());
         self.threshold = (used + used.min(8 << 20)).max(1 << 20);
         self.cells = live;
         self.packed = packed;

@@ -89,12 +89,31 @@ diagram illustrates what happens during longer reductions.
    During long computations the evaluator follows live values from pending
    operations and reclaims unreachable intermediate terms.
 
-For a repeated call such as `f x y i`, the scalar evaluator can keep the
-result across collections while both inputs remain live. For example,
-`f x y 5` and `f x y (k - j)` can share a result when `k` and `j` already
-hold the natural numbers 9 and 4. The evaluator checks the operation and
-the identities of both inputs. It never forces an argument to find a match.
-Discarding a cached result just means computing it again on demand.
+The scalar evaluator can share a fully applied definition with another
+evaluation of the same body. The key contains the body expression and the
+values of every free variable it references, in binding order. For example,
+in `def f (x y z : Nat) := x - y`, changing `z` leaves the key unchanged.
+Exchanging `x` and `y` can change the result and requires a separate entry.
+The same rule applies to suspended applications and stored closures. It
+works across binder batches and uses a sparse set for distant variables.
+A constructor that just wraps existing slots can use the fields directly
+without another lookup. An application with pending arguments cannot
+publish the caller's answer under the partially applied function.
+
+Inputs can be small values or identities in the current evaluation. The
+evaluator never forces an argument to construct a key. When a live table
+is indexed by a known primitive operation, `f x y 5` and `f x y (k - j)`
+can share a result if `k` and `j` already hold 9 and 4. Most entries expire
+at collection. Up to 256 entries can survive if all referenced heap inputs
+remain live independently of the cached results. The two generations share
+a 1 MiB budget for key data per evaluator. This excludes map overhead and
+the values themselves. A miss or a full table leaves the original
+computation to run normally.
+
+Tail calls can share one pending result. A branch that exposes an exact
+large integer can still reuse an answer after the guard runs. The evaluator
+publishes only completed results. These changes are local to replay and
+do not change the on-disk artifact format.
 
 Deeply nested proofs can use the same expression in many local contexts.
 For example, `fun x => x + a` captures `a`. Changing an unrelated hypothesis

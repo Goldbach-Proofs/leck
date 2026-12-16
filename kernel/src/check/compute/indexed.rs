@@ -1,36 +1,5 @@
-//! Sharing for calls of the form `f x y i`. The two inputs are identities
-//! in this evaluation, the index is a value. Neither an expression hash
-//! nor the address of a cell can substitute for the full key.
+//! Read small natural indices from already available operands.
 use super::*;
-
-#[derive(Default)]
-pub(super) struct Calls {
-    pub(super) survivors: usize,
-    entries: Map<(Name, T, T, T), T>,
-}
-
-impl Calls {
-    pub(super) fn trace(&mut self, old: &mut [Cell], live: &mut Vec<Cell>, bytes: usize) {
-        if self.entries.is_empty() {
-            return;
-        }
-        // Use the live set, not all temporaries allocated since the last GC.
-        // Drop the table under pressure, just like other optional sharing.
-        let mut kept = Map::default();
-        if live.len() <= 1 << 19 && bytes <= 1 << 20 {
-            for ((f, x, y, i), result) in self.entries.drain() {
-                if let (Cell::Moved(a), Cell::Moved(b)) = (old[x as usize], old[y as usize]) {
-                    kept.insert((f, a, b, i), result);
-                }
-            }
-            // A cached value must never make another key eligible.
-            for result in kept.values_mut() {
-                gc::forward(old, live, result);
-            }
-        }
-        self.entries = kept;
-    }
-}
 
 impl Machine<'_> {
     // Do not force an index to get a cache hit. A suspended primitive can
@@ -72,32 +41,6 @@ impl Machine<'_> {
         };
         let i = Self::small_nat(op, read(left.b())?, read(app.b())?)?;
         (i <= u64::from(ID)).then_some(i as T)
-    }
-
-    // Called only for a monomorphic definition at exactly this arity.
-    // Reuse ordinary thunk updates. An in-flight computation is a miss.
-    pub(super) fn indexed_call(&mut self, f: Name) -> Option<T> {
-        let end = self.args.len();
-        let x = self.deref(self.args[end - 1]);
-        let y = self.deref(self.args[end - 2]);
-        let old = |t: T| t != 0 && (t as usize) < self.indexed.survivors;
-        if !old(x) || !old(y) {
-            return None;
-        }
-        let key = (f, x, y, self.ready_index(self.args[end - 3])?);
-        if let Some(&t) = self.indexed.entries.get(&key) {
-            return match self.cells[t as usize] {
-                Cell::Alias(value) => Some(value),
-                _ => None,
-            };
-        }
-        if self.indexed.entries.len() < 256 {
-            if self.update == 0 {
-                self.update = self.alloc(Cell::Busy);
-            }
-            self.indexed.entries.insert(key, self.update);
-        }
-        None
     }
 }
 
@@ -167,24 +110,5 @@ mod tests {
         assert!(matches!(m.cells[k as usize], Cell::Thunk(..)));
         m.cells[i as usize] = Cell::Slot(0, 0);
         assert_eq!(m.ready_index(index), None);
-    }
-
-    #[test]
-    fn cached_results_cannot_keep_other_keys_alive() {
-        let naturals = Naturals::default();
-        let p = Program::default();
-        let c = Check::for_test(&p, &naturals);
-        let mut m = Machine::new(&c);
-        let a = m.alloc(Cell::Wide(7));
-        let b = m.alloc(Cell::Wide(8));
-        let result = m.alloc(Cell::Alias(b));
-        let other = m.alloc(Cell::Alias(NUM | 9));
-        m.indexed.entries.insert((1, a, a, 0), result);
-        m.indexed.entries.insert((1, a, b, 0), other);
-        m.collect(&mut Atom(a)).unwrap();
-        assert_eq!(m.indexed.entries.len(), 1);
-        m.collect(&mut Atom(NUM)).unwrap();
-        assert!(m.indexed.entries.is_empty());
-        assert_eq!(m.cells.len(), 1);
     }
 }

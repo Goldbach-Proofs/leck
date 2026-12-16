@@ -42,15 +42,39 @@ impl Word {
 }
 
 #[derive(Default)]
-pub(super) struct Captures {
+pub(super) struct Slots {
     masks: Map<E, Mask>,
+}
+
+#[derive(Default)]
+pub(super) struct Captures {
+    free: Slots,
     slots: Vec<V>,
 }
 
 impl Captures {
     pub(super) fn clear(&mut self) {
-        self.masks.clear();
+        self.free.masks.clear();
         self.slots.clear();
+    }
+}
+
+impl Slots {
+    // The index of each occupied slot, in de Bruijn order. Do not treat
+    // HIGH as a slot number: it stands for *all* more distant variables.
+    pub(super) fn indices(&mut self, p: &Program, e: E) -> impl Iterator<Item = usize> + '_ {
+        let uses = p.uses[e as usize];
+        let (low, rest): (_, &[Word]) = if uses & HIGH == 0 {
+            (Some(Word::low(uses)), &[])
+        } else {
+            if !self.masks.contains_key(&e) {
+                self.resolve(p, e);
+            }
+            (None, &self.masks[&e])
+        };
+        low.into_iter()
+            .chain(rest.iter().copied())
+            .flat_map(Word::slots)
     }
 
     // Children are already decoded, but expression IDs need not be dense or
@@ -131,15 +155,6 @@ impl Check<'_> {
             return Ok(Scope(e, root));
         }
         let captures = &mut self.h.captures;
-        let short = [Word::low(needs)];
-        let words: &[Word] = if needs & HIGH == 0 {
-            &short
-        } else {
-            if !captures.masks.contains_key(&e) {
-                captures.resolve(self.p, e);
-            }
-            &captures.masks[&e]
-        };
         let xs = &mut captures.slots;
         xs.clear();
         let mut scope = root;
@@ -147,7 +162,7 @@ impl Check<'_> {
         let mut last = 0;
         // Slot zero belongs to the binder being built. Slot i > 0
         // corresponds to position i - 1 in the surrounding environment.
-        for i in words.iter().copied().flat_map(Word::slots) {
+        for i in captures.free.indices(self.p, e) {
             while xs.len() < i {
                 let row = self.h.env[old as usize];
                 require!(row.slot != 0, "escaping bound variable");
@@ -324,7 +339,7 @@ mod tests {
         let mut c = Check::for_test(&p, &naturals);
         let env = c.push(0, 1);
         assert!(c.capture(0, env).is_err());
-        assert_eq!(c.h.captures.masks[&0].len(), 1);
+        assert_eq!(c.h.captures.free.masks[&0].len(), 1);
         assert!(c.h.captures.slots.len() <= 1);
     }
 }

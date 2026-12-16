@@ -16,6 +16,17 @@ slower than general reduction. Share the closure before applying the index.
 Test two different indices, force a collection between steps, and check
 that a pending update cannot keep an unused table alive.
 
+When a definition is fully applied, prefer sharing its body under the
+bindings it actually reads. Vary the binder order and count, change unused
+arguments, then vary each live input as a negative control. Include a case
+with no repeated work. Keep the check off the ordinary lambda-step path
+unless measurements justify that cost.
+
+Check how early reuse interacts with later observations. Tail calls can
+publish to the same result slot. A second pending update can hide an
+existing lookup after a guard has exposed a large integer. Exercise both
+lookups together and verify that an unrelated continuation still runs.
+
 ## Compare with the fast path disabled
 
 - Keep a way to bypass the optimization in tests or a diagnostic build.
