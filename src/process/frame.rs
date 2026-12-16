@@ -146,10 +146,10 @@ mod tests {
             data.extend(length.to_le_bytes());
             data.extend(vec![19; bytes]);
             let mut input = data.as_slice();
-            let mut output = Vec::new();
+            let mut output = BufWriter::new(Vec::new());
             let mut dest = [0; 8];
             let result = read_literal(&mut input, &mut output, 2, &mut dest);
-            assert_eq!(output, b"{\"literal\":2}\n");
+            assert_eq!(output.get_ref().as_slice(), b"{\"literal\":2}\n");
             assert_eq!(result.is_ok(), valid);
             if valid {
                 assert_eq!(dest, [19; 8]);
@@ -165,14 +165,15 @@ mod tests {
             for cancel in [false, true] {
                 let mut input = vec![1, 0, 0, 0, 0]; // one-byte end record
                 input.extend(if cancel { u32::MAX } else { 0 }.to_le_bytes());
-                let mut output = Vec::new();
+                let mut output = BufWriter::new(Vec::new());
                 let status = replay(&mut &input[..], &mut output, &start(v), 1).unwrap();
+                assert!(output.buffer().is_empty());
                 if cancel {
                     assert!(matches!(status, Receipt::Cancelled));
-                    assert!(output.is_empty());
+                    assert!(output.get_ref().is_empty());
                 } else {
                     assert!(matches!(status,Receipt::Accepted(spans) if spans.is_empty()));
-                    assert_eq!(output, b"{\"replayVerified\":true}\n");
+                    assert_eq!(output.get_ref().as_slice(), b"{\"replayVerified\":true}\n");
                 }
             }
         }

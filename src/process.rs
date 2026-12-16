@@ -5,7 +5,7 @@ use crate::prepare::Node;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -231,11 +231,19 @@ pub(crate) struct Dependency {
     pub parts: Vec<PathBuf>,
 }
 
+fn write_request(input: &mut BufWriter<impl Write>, request: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *input, request)?;
+    input.write_all(b"\n")?;
+    // The worker waits for the whole line before it can send a reply or a replay frame.
+    input.flush()?;
+    Ok(())
+}
+
 pub(crate) struct Worker {
     kernel: Kernel,
     threads: usize,
     child: Child,
-    input: ChildStdin,
+    input: BufWriter<ChildStdin>,
     reader: BufReader<ChildStdout>,
     pub retained_external: Option<Vec<String>>,
     pub pinned_imports: bool,
@@ -300,7 +308,7 @@ impl Worker {
             kernel,
             threads,
             child,
-            input,
+            input: BufWriter::new(input),
             reader,
             retained_external: None,
             pinned_imports: false,
@@ -338,9 +346,7 @@ impl Worker {
     }
 
     pub(crate) fn request(&mut self, request: &impl Serialize) -> Result<Reply> {
-        serde_json::to_writer(&mut self.input, request)?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()?;
+        write_request(&mut self.input, request)?;
         let mut replay_count = 0;
         let mut accepted = 0;
         let mut last_spans = Vec::new();
@@ -473,5 +479,55 @@ impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[derive(Default)]
+    struct Pipe {
+        bytes: Vec<u8>,
+        writes: usize,
+        closed: bool,
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.closed {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.writes += 1;
+            self.bytes.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_requests_are_batched_and_delivered_one_line_at_a_time() -> Result<()> {
+        let mut input = BufWriter::with_capacity(128, Pipe::default());
+        write_request(&mut input, &json!({"name": "A\nB"}))?;
+        assert_eq!(input.get_ref().bytes, b"{\"name\":\"A\\nB\"}\n");
+        assert_eq!(input.get_ref().writes, 1);
+
+        let large = json!({"deps": vec![123; 1024]});
+        write_request(&mut input, &large)?;
+        let expected = format!("{{\"name\":\"A\\nB\"}}\n{large}\n");
+        assert_eq!(input.get_ref().bytes, expected.as_bytes());
+        // Thousands of tiny JSON fragments should take only a few dozen pipe writes.
+        assert!(input.get_ref().writes < 128);
+
+        input.get_mut().closed = true;
+        let err = write_request(&mut input, &json!({})).unwrap_err();
+        assert_eq!(
+            err.downcast::<io::Error>()?.kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        Ok(())
     }
 }
