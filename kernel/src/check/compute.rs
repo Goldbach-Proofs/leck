@@ -1021,12 +1021,31 @@ impl<'a> Machine<'a> {
         }
         if let (Some((n, a)), Some((m, b))) = (self.fields(x), self.fields(y))
             && n == m
-            && matches!(self.p.get(n).map(|d| d.kind), Some(Kind::Quot(1)))
+            && let Some(d) = self.p.get(n)
         {
-            return match (self.element(a, 0), self.element(b, 0)) {
-                (Some(x), Some(y)) => self.same_atom(x, y),
-                _ => false,
-            };
+            match d.kind {
+                Kind::Quot(1) => {
+                    return match (self.element(a, 0), self.element(b, 0)) {
+                        (Some(x), Some(y)) => self.same_atom(x, y),
+                        _ => false,
+                    };
+                }
+                // Pattern matches can reconstruct a constructor around the
+                // very same fields. Congruence suffices, with no need to
+                // force the subtrees. Require every argument: no discarded
+                // universe levels, implicit parameters or erased fields.
+                Kind::Ctor(i) if d.params == 0 => {
+                    let ctor = &self.p.ctors[i as usize];
+                    if ctor.params == 0 && a.len == ctor.fields && b.len == ctor.fields {
+                        return a
+                            .slice(&self.packed)
+                            .iter()
+                            .zip(b.slice(&self.packed))
+                            .all(|(&l, &r)| self.same_atom(l, r));
+                    }
+                }
+                _ => {}
+            }
         }
         if let (Some(a), Some(b)) = (self.operand(x), self.operand(y)) {
             return a == b;
@@ -1548,6 +1567,16 @@ impl<'a> Machine<'a> {
                                 };
                                 continue;
                             }
+                            // A cast can compare the types themselves. A
+                            // closed inductive constant, e.g. Nat, has no
+                            // arguments or universe levels to recover.
+                            Kind::Ind(_)
+                                if d.params == 0
+                                    && arity == 0
+                                    && self.p.expr(d.ty).tag() == SORT =>
+                            {
+                                t
+                            }
                             // A monomorphic type family in a cast, e.g. Fin n.
                             // Keep the argument until K can compare both endpoints.
                             Kind::Ind(_) if d.params == 0 && arity == 1 => {
@@ -2054,6 +2083,78 @@ mod tests {
             fields: 1,
         });
         p
+    }
+
+    #[test]
+    fn casts_compare_closed_inductive_types_without_erasing_levels() {
+        // Start at Eq.rec's first endpoint. The minor may be selected
+        // only if conversion establishes equality of the two endpoints.
+        for (levels, right, equal) in [(0, 1, true), (0, 2, false), (1, 1, false)] {
+            let mut p = two_symbols();
+            p.exprs.push(Expr::new(SORT, 0, 1));
+            for (i, d) in p.decls.iter_mut().enumerate() {
+                d.kind = Kind::Ind(i as u32);
+                d.params = levels;
+            }
+            let naturals = Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = 2;
+            let mut m = Machine::new(&c);
+            let left = SYM | 1;
+            m.args.extend([0, SYM | right, NUM | 42, 0, left, 0]);
+            m.need(Need::KLeft);
+            assert!(m.run(left, &mut Args::new(), false) == equal.then_some(Scalar::Number(42)));
+        }
+    }
+
+    #[test]
+    fn reconstructed_endpoints_require_every_field_even_after_collection() {
+        let mut p = symbols_with_wrapper();
+        p.ctors[0].fields = 3;
+        p.exprs.push(Expr::new(NAT, 0, 42));
+        p.uses.push(0);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = 2;
+        let mut m = Machine::new(&c);
+        let x = m.alloc(Cell::Thunk(0, 0));
+        let y = m.alloc(Cell::Thunk(0, 0));
+        let a = m.data(2, &[x, y, NUM | 7]);
+        let b = m.data(2, &[x, y, NUM | 7]);
+        let swapped = m.data(2, &[y, x, NUM | 7]);
+        let changed = m.data(2, &[x, y, NUM | 8]);
+        let partial = m.data(2, &[x, y]);
+        let erased = m.data(2, &[x, 0, NUM | 7]);
+        let also_erased = m.data(2, &[x, 0, NUM | 7]);
+        m.args
+            .extend([a, b, swapped, changed, partial, erased, also_erased]);
+        for collect in [false, true] {
+            if collect {
+                m.collect(&mut Atom(NUM)).unwrap();
+            }
+            let a = m.args[0];
+            assert_ne!(a, m.args[1]);
+            assert!(m.same_endpoint(a, m.args[1]));
+            for &other in &m.args[2..] {
+                assert!(!m.same_endpoint(a, other));
+            }
+            assert!(!m.same_endpoint(m.args[5], m.args[6]));
+        }
+    }
+
+    #[test]
+    fn constructor_arguments_lost_by_the_machine_cannot_prove_a_cast() {
+        for (levels, params) in [(0, 1), (1, 0)] {
+            let mut p = symbols_with_wrapper();
+            p.decls[1].params = levels;
+            p.ctors[0].params = params;
+            let naturals = Naturals::default();
+            let c = Check::for_test(&p, &naturals);
+            let mut m = Machine::new(&c);
+            let a = m.data(2, &[NUM | 4]);
+            let b = m.data(2, &[NUM | 4]);
+            assert!(!m.same_endpoint(a, b));
+        }
     }
 
     #[test]
