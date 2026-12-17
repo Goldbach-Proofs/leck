@@ -595,6 +595,16 @@ fn warm_suffix_reuses_only_an_exact_pinned_prefix() -> Result<()> {
         &["Lib.Mixed"],
         &["Lib.Mixed", "Lib.Next", "Lib.After", "Lib.Mid", "Lib.Base"],
     )?;
+    // A cold suffix must not hide a mismatched prefix behind the private
+    // snapshot, even when the submitted digest still matches the pin.
+    let mut wrong_prefix = mixed.clone();
+    if let Inputs::PreparedModules(p) = &mut wrong_prefix.inputs {
+        assert_eq!(p.modules[4].name, "Lib.Base");
+        p.modules[4].path = p.modules[3].path.clone();
+    }
+    assert!(
+        matches!(session.verify_with_imports(&pin, &wrong_prefix), Err(r) if r.outcome == Outcome::Incomplete)
+    );
     let mut cold = session.verify_with_imports(&pin, &mixed).unwrap();
     assert_eq!(cold.pinned_imports(), 0);
     let original = cold.theorem("Lib.mixed").check(&goal);
@@ -669,6 +679,15 @@ fn warm_suffix_reuses_only_an_exact_pinned_prefix() -> Result<()> {
     let repaired = session.verify_with_imports(&pin, &mixed).unwrap();
     assert_eq!(repaired.pinned_imports(), 0);
     assert_eq!(repaired.report().modules[2].replay_count, 1);
+    drop(repaired);
+    // A late miss must discard the earlier hit and use ordinary dispatch.
+    drop(session); // Release the worker's certificate mapping on Windows.
+    damage(3)?;
+    let mut session = Session::open(&roots)?;
+    let repaired = session.verify_with_imports(&pin, &mixed).unwrap();
+    assert_eq!(repaired.pinned_imports(), 0);
+    assert_eq!(repaired.report().modules[2].replay_count, 0);
+    assert_eq!(repaired.report().modules[3].replay_count, 1);
     drop(repaired);
     let mut bad_suffix = mixed.clone();
     if let Inputs::PreparedModules(p) = &mut bad_suffix.inputs {

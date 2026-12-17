@@ -270,20 +270,21 @@ impl PinnedImports {
                 &nodes,
                 &indices,
             )?;
+            indices.insert(node.name.clone(), nodes.len());
+            nodes.push(node);
+        }
+        for node in &nodes[pinned..] {
             let direct = node
                 .direct
                 .iter()
                 .map(|&i| nodes[i].key.clone())
                 .collect::<Vec<_>>();
             let Ok(Some(record)) = store.lookup(&node.key, &node.name, &direct) else {
-                // A missing or damaged record needs ordinary replay and repair.
-                return Ok(None);
+                break;
             };
-            indices.insert(node.name.clone(), nodes.len());
             let mut report = module_report(&node.name, State::Reused, None);
             report.key = Some(node.key.clone());
             done.push((report, Some(record)));
-            nodes.push(node);
         }
         let header = stack.pop().context("missing target header")?;
         let target = compose_node(
@@ -301,6 +302,19 @@ impl PinnedImports {
                 "binding shadows trusted module {external}"
             );
         }
+        let (done, pinned) = if done.len() == nodes.len() {
+            (Some(done), pinned)
+        } else {
+            // We already know the ordered graph. For ordinary dispatch, take
+            // fresh copies of the prefix too: the caller's files must still
+            // match the digests from which we derived these edges and keys.
+            for (i, node) in nodes[..pinned].iter_mut().enumerate() {
+                let dir = scratch.path().join(format!("prefix-{i}"));
+                fs::create_dir(&dir)?;
+                node.parts = snapshot_target(declared[node.name.as_str()], &dir)?;
+            }
+            (None, 0)
+        };
         nodes.push(target);
         Ok(Some(PinnedTarget {
             plan: Plan {
@@ -367,7 +381,7 @@ struct Header<'a> {
 
 pub(crate) struct PinnedTarget {
     pub plan: Plan,
-    pub done: Vec<Completed>,
+    pub done: Option<Vec<Completed>>,
     pub pinned: usize,
 }
 

@@ -808,7 +808,7 @@ impl Session {
             None
         };
         let (plan, prior, pinned_imports) = if let Some(target) = fast {
-            (target.plan, Some(target.done), target.pinned)
+            (target.plan, target.done, target.pinned)
         } else {
             let plan = Plan::resolve_in(req, Some(&self.sysroot), None, self.kernel)?;
             self.check_context(req, &plan)?;
