@@ -89,6 +89,12 @@ diagram illustrates what happens during longer reductions.
    During long computations the evaluator follows live values from pending
    operations and reclaims unreachable intermediate terms.
 
+The checker validates every `let` binding, even when its body ignores the
+bound variable. It can then compare expressions that refer to the binding
+without computing its value. For example, `x + 1` reduces to `Nat.succ x`
+even if `x` names a very large power. Comparing `x + 1` with a numeral
+can require the value of `x`, so the usual arithmetic limits still apply.
+
 The scalar evaluator can share a fully applied definition with another
 evaluation of the same body. The key contains the body expression and the
 values of every free variable it references, in binding order. For example,

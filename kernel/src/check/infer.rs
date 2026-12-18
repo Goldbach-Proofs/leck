@@ -58,7 +58,7 @@ impl Check<'_> {
         }
         self.start()?;
         let t = match self.node(v) {
-            Local(_, ty) => ty,
+            Local(_, ty) | LetDef(ty, _) => ty,
             Sort(l) => {
                 let up = self.h.levels.succ(l);
                 self.v(Sort(up))
@@ -79,7 +79,10 @@ impl Check<'_> {
                 let ty = self.known_type(b)?;
                 self.abstract_pi(x, ty)
             }
-            Let(_, _, b) => self.known_type(b)?,
+            Let(def, s) => {
+                let b = self.inst(s, self.let_def(def).1)?;
+                self.known_type(b)?
+            }
             Proj(n, i, x) => self.project_type(n, i, x, true)?,
             Small(_) | Big(_) => self.v(Const(self.prim.nat, 0)),
             Str(_) => self.v(Const(self.prim.string, 0)),
@@ -150,9 +153,8 @@ impl Check<'_> {
                     self.h.checked_binders.insert(v, t);
                     return Ok(());
                 }
-                Let(d, x, b) => {
-                    self.sort(d)?;
-                    self.check(x, d)?;
+                Let(def, s) => {
+                    let b = self.checked_let_body(def, s)?;
                     self.start()?;
                     self.check(b, t)?;
                     self.depth -= 1;
@@ -172,6 +174,15 @@ impl Check<'_> {
             )
         }
         Ok(())
+    }
+    // Check the right-hand side outside its own scope, including unused
+    // lets. Retain the binding inside the body so that conversion can stop
+    // at a shared local instead of normalizing a closed computation.
+    fn checked_let_body(&mut self, def: V, s: Scope) -> R<V> {
+        let (ty, value) = self.let_def(def);
+        self.sort(ty)?;
+        self.check(value, ty)?;
+        self.inst(s, def)
     }
     pub(super) fn pi(&mut self, t: V) -> R<(V, Scope)> {
         // A visible binder is already in weak-head normal form.
@@ -246,7 +257,7 @@ impl Check<'_> {
         }
         self.start()?;
         let ty = match self.node(v) {
-            Local(_, ty) => ty,
+            Local(_, ty) | LetDef(ty, _) => ty,
             Sort(l) => {
                 let up = self.h.levels.succ(l);
                 self.v(Sort(up))
@@ -268,10 +279,12 @@ impl Check<'_> {
                 let ty = self.infer(body)?;
                 self.abstract_pi(x, ty)
             }
-            Let(t, x, b) => {
-                self.sort(t)?;
-                self.check(x, t)?;
-                self.infer(b)?
+            Let(def, s) => {
+                let b = self.checked_let_body(def, s)?;
+                let ty = self.infer(b)?;
+                // The inferred type may mention the local (including in
+                // captured scopes). Discharge it before leaving the binder.
+                self.replace(ty, def, self.let_def(def).1)?
             }
             Proj(n, i, x) => self.project_type(n, i, x, false)?,
             Small(_) | Big(_) => {

@@ -55,7 +55,11 @@ enum Val {
     App(V, u32, u32),
     Pi(V, Scope),
     Lam(V, Scope),
-    Let(V, V, V),
+    // A let stores its definition and a suspended body. During checking
+    // the definition itself is a transparent local. Reduction substitutes
+    // its value instead, just as it does for a lambda argument.
+    Let(V, Scope),
+    LetDef(V, V), // declared type, value
     Proj(Name, u32, V),
     Small(u64),
     Big(u32),
@@ -397,7 +401,11 @@ impl Check<'_> {
             App(..) => unreachable!(),
             Proj(_, _, x) => self.top(x),
             Pi(d, s) | Lam(d, s) => merge(self.top(d), self.scope_top(s)),
-            Let(d, x, b) => merge(merge(self.top(d), self.top(x)), self.top(b)),
+            Let(def, s) => {
+                let (d, x) = self.let_def(def);
+                merge(merge(self.top(d), self.top(x)), self.scope_top(s))
+            }
+            LetDef(d, x) => merge(locals::DEFINED, merge(self.top(d), self.top(x))),
             _ => 0,
         };
         self.h.memo.push(Memo {
@@ -461,6 +469,12 @@ impl Check<'_> {
     fn local(&mut self, t: V) -> V {
         self.h.unique = self.h.unique.checked_add(1).expect("local ID");
         self.v(Local(ABS | self.h.unique, t))
+    }
+    fn let_def(&self, def: V) -> (V, V) {
+        let LetDef(ty, value) = self.node(def) else {
+            unreachable!("let binder without a definition")
+        };
+        (ty, value)
     }
     #[inline]
     fn top(&self, v: V) -> u32 {
@@ -787,8 +801,7 @@ impl Check<'_> {
                 let (ty, x) = self.p.lets[a as usize];
                 let ty = self.eval(ty, env)?;
                 let v = self.eval(x, env)?;
-                let env2 = self.push(env, v);
-                Let(ty, v, self.eval(b, env2)?)
+                Let(self.v(LetDef(ty, v)), self.capture(b, env)?)
             }
             NAT if a == 0 => Small(b as u64),
             NAT => {
@@ -821,10 +834,10 @@ impl Check<'_> {
         if v < local || arg == local {
             return Ok(v);
         }
-        if let Local(i, _) = self.node(local)
-            && absent(self.top(v), i)
-        {
-            return Ok(v);
+        match self.node(local) {
+            Local(i, _) if absent(self.top(v), i) => return Ok(v),
+            LetDef(..) if !locals::has_definition(self.top(v)) => return Ok(v),
+            _ => {}
         }
         if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
             return Ok(r);
@@ -851,11 +864,17 @@ impl Check<'_> {
                 self.replace(d, local, arg)?,
                 self.replace_scope(s, local, arg)?,
             ),
-            Let(d, x, b) => Let(
-                self.replace(d, local, arg)?,
-                self.replace(x, local, arg)?,
-                self.replace(b, local, arg)?,
-            ),
+            LetDef(d, x) => LetDef(self.replace(d, local, arg)?, self.replace(x, local, arg)?),
+            Let(def, s) => {
+                // This is a binder, not a reference. An inner let can
+                // have the very same interned definition as the outer one.
+                let def = if def == local {
+                    def
+                } else {
+                    self.replace(def, local, arg)?
+                };
+                Let(def, self.replace_scope(s, local, arg)?)
+            }
             t => t,
         };
         self.depth -= 1;
@@ -890,8 +909,8 @@ impl Check<'_> {
                     todo.extend_from_slice(self.slice(t))
                 }
                 Proj(_, _, a) => todo.push(a),
-                Let(d, x, b) => todo.extend([d, x, b]),
-                Lam(d, s) | Pi(d, s) => {
+                LetDef(d, x) => todo.extend([d, x]),
+                Lam(d, s) | Pi(d, s) | Let(d, s) => {
                     todo.push(d);
                     if s.0 & ABS != 0 {
                         if s.0 & !ABS != y {
@@ -966,7 +985,7 @@ impl Check<'_> {
                 i,
                 self.describe(x, depth - 1)
             ),
-            Let(_, _, b) => self.describe(b, depth - 1),
+            LetDef(_, _) => format!("let#{v}"),
             t => format!("{t:?}"),
         }
     }
@@ -1012,6 +1031,43 @@ mod tests {
                 env = next;
             }
         }
+    }
+
+    #[test]
+    fn inferred_let_types_discharge_the_local_under_binders() {
+        // let A : Type := Prop; fun x : A => x
+        let mut p = Program::default();
+        p.exprs.extend([
+            Expr::new(BVAR, 0, 0),
+            Expr::new(LAM, 0, 0),
+            Expr::new(BVAR, 0, 1),
+        ]);
+        p.uses.extend([1, 1, 2]);
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let prop = c.v(Sort(0));
+        let ty = c.v(Sort(1));
+        let def = c.v(LetDef(ty, prop));
+        let term = c.v(Let(def, Scope(1, 0)));
+        let known = c.known_type(term).unwrap();
+        let inferred = c.infer(term).unwrap();
+        let x = c.local(prop);
+        for t in [known, inferred] {
+            let (domain, body) = c.pi(t).unwrap();
+            assert_eq!(domain, prop);
+            assert_eq!(c.inst(body, x).unwrap(), prop);
+        }
+
+        // An identical inner definition can share the descriptor. Only
+        // the captured occurrence of A belongs to the outer binder.
+        let env = c.push(0, def);
+        let inner = c.v(Let(def, Scope(2, env)));
+        let replaced = c.replace(inner, def, prop).unwrap();
+        let Let(binder, scope) = c.node(replaced) else {
+            unreachable!()
+        };
+        assert_eq!(binder, def);
+        assert_eq!(c.inst(scope, def).unwrap(), prop);
     }
 
     #[test]

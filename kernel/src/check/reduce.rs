@@ -46,7 +46,11 @@ impl Check<'_> {
         }
         self.start()?;
         let v = match self.node(t) {
-            Let(_, _, b) => self.core(b)?,
+            LetDef(_, x) => self.core(x)?,
+            Let(def, s) => {
+                let b = self.inst(s, self.let_def(def).1)?;
+                self.core(b)?
+            }
             Proj(_, i, x) => {
                 let a = self.whnf(x)?;
                 let a = self.expand_literal(a)?;
@@ -97,7 +101,7 @@ impl Check<'_> {
                     _ => Ok(t),
                 }
             }
-            Lam(..) | Let(..) | Proj(..) => {
+            Lam(..) | Let(..) | LetDef(..) | Proj(..) => {
                 let xs = self.args(t);
                 let mut f = head;
                 for (i, &x) in xs.iter().enumerate() {

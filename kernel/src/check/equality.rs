@@ -30,14 +30,21 @@ impl Check<'_> {
                 }
                 ok
             }
-            (Lam(d, s), Lam(e, t)) | (Pi(d, s), Pi(e, t)) => {
+            (LetDef(d, x), LetDef(e, y)) => {
+                self.compare_syntax(seen, d, e)? && self.compare_syntax(seen, x, y)?
+            }
+            (Lam(d, s), Lam(e, t)) | (Pi(d, s), Pi(e, t)) | (Let(d, s), Let(e, t)) => {
                 if !self.compare_syntax(seen, d, e)? {
                     false
                 } else {
+                    // Opening both let bodies with a variable distinguishes
+                    // a bound occurrence from a copy of its value.
                     let x = if s.0 & ABS != 0 {
                         s.0 & !ABS
                     } else if t.0 & ABS != 0 {
                         t.0 & !ABS
+                    } else if let Let(..) = self.node(a) {
+                        self.local(self.let_def(d).0)
                     } else {
                         self.local(d)
                     };
@@ -45,11 +52,6 @@ impl Check<'_> {
                     let r = self.inst(t, x)?;
                     self.compare_syntax(seen, l, r)?
                 }
-            }
-            (Let(d, x, t), Let(e, y, u)) => {
-                self.compare_syntax(seen, d, e)?
-                    && self.compare_syntax(seen, x, y)?
-                    && self.compare_syntax(seen, t, u)?
             }
             (Proj(n, i, x), Proj(m, j, y)) => {
                 n == m && i == j && self.compare_syntax(seen, x, y)?
@@ -62,7 +64,7 @@ impl Check<'_> {
         if ok
             && matches!(
                 self.node(a),
-                App(..) | Pi(..) | Lam(..) | Let(..) | Proj(..)
+                App(..) | Pi(..) | Lam(..) | Let(..) | LetDef(..) | Proj(..)
             )
         {
             seen.insert((a, b));
@@ -376,7 +378,10 @@ impl Check<'_> {
                 // handle it once.
                 (App(..), App(..))
                     if self.head(a) == self.head(b)
-                        && !matches!(self.node(self.head(a)), Lam(..) | Let(..) | Local(..))
+                        && !matches!(
+                            self.node(self.head(a)),
+                            Lam(..) | Let(..) | LetDef(..) | Local(..)
+                        )
                         && self.speculate(a, b, true)? == Some(true) =>
                 {
                     return Ok(true);
@@ -419,7 +424,7 @@ impl Check<'_> {
                 // gets stuck if the value actually depends on the local.
                 let candidate = |t, other| {
                     matches!(self.node(t), App(..) | Let(..) | Proj(..))
-                        && (self.top(t) == 0
+                        && (locals::closed(self.top(t))
                             || (self.numeric(t) && matches!(self.node(other), Small(_))))
                 };
                 let side = if self.scalar(a) && candidate(b, a) {
@@ -523,13 +528,14 @@ impl Check<'_> {
                 a = self.delta(a)?;
                 continue;
             }
-            // As in Lean's lazy delta loop, only try literal evaluation when
-            // both terms are closed. To compare succ x with x + 1 it suffices
-            // to unfold addition once. Forcing x can expand a large recursor
-            // whose result still depends on a local variable.
-            let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
+            // Keep local definitions symbolic while comparing two expressions.
+            // For example, succ x and x + 1 can meet without computing x.
+            // A concrete scalar on either side can demand the actual value.
+            let free = merge(self.top(a), self.top(b));
+            let evaluate =
+                free == 0 || (locals::closed(free) && (self.scalar(a) || self.scalar(b)));
             if na
-                && closed
+                && evaluate
                 && let Some(v) = self.reduce_nat(a)?
                 && v != a
             {
@@ -537,7 +543,7 @@ impl Check<'_> {
                 continue;
             }
             if nb
-                && closed
+                && evaluate
                 && let Some(v) = self.reduce_nat(b)?
                 && v != b
             {
@@ -673,6 +679,42 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wrap(c: &mut Check<'_>, ty: V, value: V) -> V {
+        let def = c.v(LetDef(ty, value));
+        let x = c.local(ty);
+        c.v(Let(def, Scope(ABS | x, x)))
+    }
+
+    #[test]
+    fn conversion_only_demands_a_let_value_when_needed() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let succ = c.v(Const(c.prim.succ, 0));
+        let one = c.v(Small(1));
+        let two = c.v(Small(2));
+        let four = c.v(Small(4));
+        let value = c.apps(add, &[one, two]);
+        let x = c.v(LetDef(nat, value));
+        let left = c.app(succ, x);
+        let right = c.apps(add, &[x, one]);
+        assert!(c.eq(left, right).unwrap());
+        assert_eq!(c.h.memo[value as usize].wh, 0);
+
+        // The scalar machine and ordinary reduction must agree. A different
+        // local with the same type must not inherit the previous result.
+        assert_eq!(c.compute(right).unwrap(), Some(four));
+        assert_eq!(c.reduce_nat(right).unwrap(), Some(four));
+        assert!(c.eq(left, four).unwrap());
+        let y = c.v(LetDef(nat, two));
+        let other = c.app(succ, y);
+        assert!(!c.eq(left, other).unwrap());
+    }
 
     #[test]
     fn nested_addition_can_meet_without_forcing_the_common_prefix() {
@@ -835,7 +877,7 @@ mod tests {
         let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), levels));
         let f = c.v(Const(slow, 0));
         let x = c.local(nat);
-        let y = c.v(Let(nat, x, x));
+        let y = wrap(&mut c, nat, x);
         let n = c.v(Small(8192));
         let left = c.apps(f, &[x, n]);
         let right = c.apps(f, &[y, n]);
@@ -886,7 +928,7 @@ mod tests {
         let x = c.local(nat);
         let ty = c.abstract_pi(x, nat);
         let zero = c.v(Small(0));
-        let body = c.v(Let(nat, x, x));
+        let body = wrap(&mut c, nat, x);
         let f = c.abstract_lam(x, x);
         let g = c.abstract_lam(x, body);
         let h = c.abstract_lam(x, zero);
@@ -916,7 +958,7 @@ mod tests {
         let cases = c.v(Const(p.names.lookup("Nat.casesOn").unwrap(), levels));
         // Comparing the successor branches as arbitrary functions would
         // force the let. Neither branch is reachable at zero.
-        let unused = c.v(Let(nat, one, one));
+        let unused = wrap(&mut c, nat, one);
         let f = c.abstract_lam(x, unused);
         let g = c.abstract_lam(x, zero);
         let a = c.apps(cases, &[motive, zero, zero, f]);
@@ -944,9 +986,9 @@ mod tests {
         let motive = c.abstract_lam(x, nat);
         let zero = c.v(Small(0));
         let count = c.v(Small(8));
-        let wrapped = c.v(Let(nat, count, count));
+        let wrapped = wrap(&mut c, nat, count);
         let identity = c.lams(&[x, y], y);
-        let body = c.v(Let(nat, y, y));
+        let body = wrap(&mut c, nat, y);
         let also_identity = c.lams(&[x, y], body);
         let levels = c.h.levels.lists.intern(&[1]);
         let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
@@ -1033,7 +1075,7 @@ mod tests {
             let fn_ty = c.abstract_pi(arg, prop);
             let f = c.local(fn_ty);
             let mut x = a;
-            let mut y = c.v(Let(prop, a, a));
+            let mut y = wrap(&mut c, prop, a);
             let mut z = b;
             for _ in 0..4096 {
                 x = c.app(f, x);
@@ -1089,9 +1131,16 @@ mod tests {
 
         let prop = c.v(Sort(0));
         let ty = c.v(Sort(1));
-        let let1 = c.v(Let(ty, prop, prop));
-        let let2 = c.v(Let(ty, prop, ty));
+        let let1 = wrap(&mut c, ty, prop);
+        let def = c.v(LetDef(ty, prop));
+        let binder = c.local(ty);
+        let let2 = c.v(Let(def, Scope(ABS | binder, ty)));
+        let copy = c.v(Let(def, Scope(ABS | binder, prop)));
+        let renamed = wrap(&mut c, ty, prop);
         assert!(c.same_syntax(let1, let1).unwrap());
+        assert!(c.same_syntax(let1, renamed).unwrap());
+        assert!(!c.same_syntax(let1, copy).unwrap());
+        assert!(c.eq(let1, copy).unwrap());
         assert!(!c.same_syntax(let1, let2).unwrap());
 
         let proj1 = c.v(Proj(1, 0, b1));

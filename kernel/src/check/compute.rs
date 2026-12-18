@@ -688,8 +688,8 @@ impl<'a> Machine<'a> {
                 let v = self.input(c, x, cache, envs, depth + 1)?;
                 self.alloc(Cell::Proj(i, v))
             }
-            Let(_, _, x) => self.input(c, x, cache, envs, depth + 1)?,
-            Lam(_, s) if s.0 & ABS == 0 => {
+            LetDef(_, x) => self.input(c, x, cache, envs, depth + 1)?,
+            Lam(_, s) | Let(_, s) if s.0 & ABS == 0 => {
                 let mut pending = Args::new();
                 let mut env = s.1;
                 while c.h.env[env as usize].slot != 0 && !envs.contains_key(&env) {
@@ -705,7 +705,17 @@ impl<'a> Machine<'a> {
                     top = self.alloc(Cell::Slot(x, top));
                     envs.insert(e, top);
                 }
-                self.alloc(Cell::Lam(s.0, top))
+                if let Let(def, _) = c.node(v) {
+                    let arg = if self.p.uses[s.0 as usize] & 1 == 0 {
+                        0
+                    } else {
+                        self.input(c, def, cache, envs, depth + 1)?
+                    };
+                    let env = self.alloc(Cell::Slot(arg, top));
+                    self.suspend(s.0, env)?
+                } else {
+                    self.alloc(Cell::Lam(s.0, top))
+                }
             }
             _ => 0,
         };
@@ -1907,7 +1917,7 @@ impl Check<'_> {
         }
         let mut vm = Machine::new(self);
         vm.speculative = self.budget != u64::MAX;
-        vm.short_probe = self.top(v) != 0;
+        vm.short_probe = !locals::closed(self.top(v));
         let value = vm
             .input(self, v, &mut Map::default(), &mut Map::default(), 0)
             .and_then(|root| vm.run(root, &mut Args::new(), false));

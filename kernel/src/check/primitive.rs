@@ -690,6 +690,18 @@ mod tests {
         let stuck_pow = c.apps(pow, &[sym, two]);
         assert_eq!(c.reduce_nat(stuck_pow).unwrap(), None);
 
+        // Demanding a power through a local still checks both the allocation
+        // estimate and the exponent range, just like a literal exponent.
+        let nat = c.v(Const(c.prim.nat, 0));
+        for exponent in [(1 << 24) + 1, u64::from(u32::MAX) + 1] {
+            let value = c.v(Small(exponent));
+            let local = c.v(LetDef(nat, value));
+            let term = c.apps(pow, &[two, local]);
+            assert!(c.compute(term).unwrap().is_none());
+            let err = c.reduce_nat(term).unwrap_err();
+            assert!(err.to_string().contains("Nat.pow limit"), "{err}");
+        }
+
         // validate_nat rejects a non-inductive Nat.
         let err = c.validate_nat().unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::Invalid);

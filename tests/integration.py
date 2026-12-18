@@ -80,6 +80,41 @@ def large_numeral_imports(tmp):
     assert set(states(run(project, store, "+Diamond.UseHuge", env=env)).values()) == {"reused"}
 
 
+def local_definitions(tmp):
+    """Replay the same compiled lets in both kernels with separate empty stores."""
+    project = tmp / "local-definitions"
+    shutil.copytree(FIXTURE, project)
+    module = "Diamond.LocalDefs"
+    (project / "Diamond/LocalDefs.lean").write_text(
+        """-- Only the successor is needed. Forcing the power hits the allocation guard.
+theorem symbolic : ∃ v : Nat, 1 ≤ v := by
+  let a : Nat := 16777217
+  let v := (2 : Nat) ^ a + 1
+  exact ⟨v, Nat.succ_pos _⟩
+
+theorem demanded : let a : Nat := 10; 2 ^ a = 1024 := by rfl
+
+def dependent (n : Nat) :=
+  let size := n + 1
+  let first : Fin size := ⟨0, Nat.succ_pos n⟩
+  fun (_ : Nat) => first
+
+theorem captured (n : Nat) : (dependent n 42 : Fin (n + 1)).val = 0 := rfl
+
+theorem shadowed (n : Nat) :
+    (let f := Nat.succ; let x := f n; let x := f x; x) = n + 2 := rfl
+""",
+        encoding="utf-8",
+    )
+    for kernel in ("official", "independent"):
+        args = ["+" + module, "-j4", "-t4", "--fresh"]
+        if kernel == "independent":
+            args.append("--no-build")
+        report = run(project, tmp / kernel, *args, env=dict(os.environ, LECK_KERNEL=kernel))
+        assert states(report) == {module: "replayed"}, report
+        assert row(report, module)["replay_count"] == 1, report
+
+
 def main(tmp):
     project, store = tmp / "project", tmp / "store"
     shutil.copytree(FIXTURE, project)
@@ -325,6 +360,8 @@ def main(tmp):
     print("split import visibility and interrupted writer recovery passed", flush=True)
     large_numeral_imports(tmp)
     print("large imported numerals and replay reuse passed", flush=True)
+    local_definitions(tmp)
+    print("symbolic and demanded local definitions agree across kernels", flush=True)
 
 
 if __name__ == "__main__":

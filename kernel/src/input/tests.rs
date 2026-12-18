@@ -913,8 +913,7 @@ fn safety_scopes_let_dependencies_and_forged_primitives() {
     }
 
     // 3. Dependent let-binding chain (lean-0004): let y : Type := Prop; let x : y := P; x.
-    let dep_let = read(
-        r#"{"in":1,"str":{"pre":0,"str":"P"}}
+    let dep_let = r#"{"in":1,"str":{"pre":0,"str":"P"}}
 {"in":2,"str":{"pre":0,"str":"depLet"}}
 {"il":1,"succ":0}
 {"ie":0,"sort":0}
@@ -924,10 +923,13 @@ fn safety_scopes_let_dependencies_and_forged_primitives() {
 {"ie":4,"letE":{"body":3,"name":0,"nondep":false,"type":3,"value":2}}
 {"ie":5,"letE":{"body":4,"name":0,"nondep":false,"type":1,"value":0}}
 {"axiom":{"name":1,"type":0,"levelParams":[],"isUnsafe":false}}
-{"def":{"all":[2],"hints":"abbrev","levelParams":[],"name":2,"safety":"safe","type":0,"value":5}}"#,
-    )
-    .unwrap();
-    accepts(&dep_let);
+{"def":{"all":[2],"hints":"abbrev","levelParams":[],"name":2,"safety":"safe","type":0,"value":5}}"#;
+    accepts(&read(dep_let).unwrap());
+    // Even an unused binding must check. Here y reduces to Prop, and Prop has type Type.
+    let unused = dep_let.replace(r#""body":3"#, r#""body":2"#);
+    accepts(&read(&unused).unwrap());
+    let invalid = unused.replace(r#""value":2"#, r#""value":0"#);
+    rejects(&read(&invalid).unwrap(), "type mismatch");
 
     // 4. Theorem whose type is not a proposition must be rejected.
     let non_prop_thm = read(

@@ -188,7 +188,11 @@ impl Check<'_> {
                     todo.push(d);
                     todo.push(self.inst(s, x)?)
                 }
-                Let(t, x, v) => todo.extend([t, x, v]),
+                LetDef(t, x) => todo.extend([t, x]),
+                Let(def, s) => {
+                    let (t, x) = self.let_def(def);
+                    todo.extend([t, x, self.inst(s, x)?]);
+                }
                 Proj(n, _, x) => {
                     let id = self.p.by_name[n as usize];
                     require!(

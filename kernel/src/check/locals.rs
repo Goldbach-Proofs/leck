@@ -1,8 +1,9 @@
 //! A conservative set of free local identifiers, including identifiers in
 //! types and captured environments. The empty set is represented by zero.
 //!
-//! Small sets record occupied slots 0..31. Above this range a tagged maximum
-//! represents *all* slots up to that index. In particular a saturated binder
+//! Small sets record occupied slots 0..30 plus a bit for local definitions.
+//! Above this range a tagged maximum represents *all* slots up to that
+//! index and possibly a local definition. In particular a saturated binder
 //! prefix is deterministic: falling back to globally fresh tokens here
 //! prevents memoization under shared, deeply nested binders.
 //!
@@ -11,6 +12,21 @@
 //! make the summary more conservative and never identify two local values.
 
 use super::ABS;
+
+// A local definition should stay symbolic during conversion, but unlike
+// a free variable it has a value when we demand a scalar result.
+const SLOTS: u32 = 30;
+pub(super) const DEFINED: u32 = 1 << SLOTS;
+
+#[inline(always)]
+pub(super) fn closed(m: u32) -> bool {
+    m & !DEFINED == 0
+}
+
+#[inline(always)]
+pub(super) fn has_definition(m: u32) -> bool {
+    m & (DEFINED | ABS) != 0
+}
 
 #[inline(always)]
 pub(super) fn merge(a: u32, b: u32) -> u32 {
@@ -23,13 +39,13 @@ pub(super) fn mark(i: u32) -> u32 {
     if i & ABS != 0 {
         return 1 << (i & 15);
     }
-    if i < 31 { 1 << i } else { ABS + (i - 31) }
+    if i < SLOTS { 1 << i } else { ABS + (i - SLOTS) }
 }
 
 #[inline]
 pub(super) fn absent(m: u32, i: u32) -> bool {
     if m >= ABS {
-        return i < ABS && i > m - ABS + 31;
+        return i < ABS && i > m - ABS + SLOTS;
     }
     mark(i) & m == 0
 }
@@ -39,17 +55,33 @@ pub(super) fn absent(m: u32, i: u32) -> bool {
 /// identifiers in different contexts without capturing a free variable.
 #[inline]
 pub(super) fn fresh(used: u32, domain: u32) -> u32 {
-    if used >= ABS - 1 {
-        used - (ABS - 1) + 31
+    if used >= ABS {
+        used - ABS + SLOTS + 1
+    } else if (used | DEFINED) == ABS - 1 {
+        SLOTS
     } else {
         let off = domain & 31;
-        (off + (used | ABS).rotate_right(off).trailing_ones()) & 31
+        (off + (used | ABS | DEFINED).rotate_right(off).trailing_ones()) & 31
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definitions_neither_hide_free_variables_nor_consume_binder_ids() {
+        assert!(closed(DEFINED));
+        assert!(has_definition(DEFINED));
+        for i in [0, SLOTS - 1, SLOTS, SLOTS + 1, ABS | 3] {
+            let free = merge(mark(i), DEFINED);
+            assert!(has_definition(free));
+            assert!(!closed(free));
+            assert!(!absent(free, i));
+            assert_eq!(fresh(free, i), fresh(mark(i), i));
+        }
+    }
+
     #[test]
     fn deep_weakening_is_fresh_and_deterministic() {
         for hint in 0..32 {
@@ -57,7 +89,7 @@ mod tests {
             for i in 0..2048 {
                 let x = fresh(set, hint);
                 assert!(absent(set, x));
-                if i >= 31 {
+                if i >= SLOTS {
                     assert_eq!(i, x)
                 }
                 set = merge(set, mark(x));
