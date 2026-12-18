@@ -121,7 +121,8 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let r: Record = serde_json::from_reader(f).context("invalid verification record")?;
+        let r: Record =
+            serde_json::from_reader(BufReader::new(f)).context("invalid verification record")?;
         ensure!(
             r.format == 1
                 && r.key == key
@@ -248,8 +249,12 @@ pub(crate) fn write_record(path: &Path, record: &Record) -> Result<()> {
         bail!("output directory {} does not exist", dir.display());
     }
     let mut f = NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut f, record)?;
-    writeln!(f)?;
+    {
+        let mut out = io::BufWriter::new(&mut f);
+        serde_json::to_writer(&mut out, record)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
     f.as_file().sync_all()?;
     f.persist(path)?;
     sync_directory(dir)?;
@@ -282,6 +287,32 @@ mod tests {
         assert!(store.lookup(&key, "Different", &deps).is_err());
         assert!(store.lookup(&key, "Example", &[]).is_err());
         fs::write(store.object(&record.object), b"different but same!!")?;
+        assert!(store.lookup(&key, "Example", &deps).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_records_preserve_all_dependencies_and_reject_trailing_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path())?;
+        let key = hash(b"large manifest");
+        let deps: Vec<_> = (0u32..512).map(|i| hash(&i.to_le_bytes())).collect();
+        let file = store.temporary()?;
+        fs::write(&file, b"checked declarations")?;
+        let record = store.publish(file, "Example", &key, deps.clone())?;
+        let path = store.path(&key);
+        let mut expected = serde_json::to_vec(&record)?;
+        expected.push(b'\n');
+        assert_eq!(fs::read(&path)?, expected);
+        assert_eq!(
+            store.lookup(&key, "Example", &deps)?.unwrap().dependencies,
+            deps
+        );
+
+        OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(b"{}")?;
         assert!(store.lookup(&key, "Example", &deps).is_err());
         Ok(())
     }

@@ -32,9 +32,9 @@ impl PreparedModules {
     /// Read a controller-owned manifest. Resolve artifact paths relative to that file.
     pub fn read(path: &std::path::Path) -> anyhow::Result<Self> {
         use anyhow::Context;
-        let mut input: Self = serde_json::from_reader(
-            std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?,
-        )?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut input: Self = serde_json::from_reader(std::io::BufReader::new(file))?;
         let absolute = path.canonicalize()?;
         let directory = absolute
             .parent()

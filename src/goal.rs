@@ -371,7 +371,9 @@ fn scan_and_hash_deps(
     let mut fp_cache = if use_stat_cache {
         fingerprint_cache_path
             .and_then(|p| File::open(p).ok())
-            .and_then(|f| serde_json::from_reader::<_, StatFingerprintCache>(f).ok())
+            .and_then(|f| {
+                serde_json::from_reader::<_, StatFingerprintCache>(io::BufReader::new(f)).ok()
+            })
             .filter(|c| c.format == 1)
             .unwrap_or(StatFingerprintCache {
                 format: 1,
@@ -483,10 +485,12 @@ fn scan_and_hash_deps(
         && let Some(parent) = cache_path.parent()
     {
         let _ = fs::create_dir_all(parent);
-        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent)
-            && serde_json::to_writer(&mut tmp, &fp_cache).is_ok()
-        {
-            let _ = tmp.persist(cache_path);
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
+            let mut out = io::BufWriter::new(&mut tmp);
+            if serde_json::to_writer(&mut out, &fp_cache).is_ok() && out.flush().is_ok() {
+                drop(out);
+                let _ = tmp.persist(cache_path);
+            }
         }
     }
 
