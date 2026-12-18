@@ -107,38 +107,57 @@ def independent_expression_copies(tmp):
 
 
 def local_definitions(tmp):
-    """Replay the same compiled lets in both kernels with separate empty stores."""
+    """Replay the same open terms in both kernels with separate empty stores."""
     project = tmp / "local-definitions"
     shutil.copytree(FIXTURE, project)
     module = "Diamond.LocalDefs"
-    (project / "Diamond/LocalDefs.lean").write_text(
-        """-- Only the successor is needed. Forcing the power hits the allocation guard.
-theorem symbolic : ∃ v : Nat, 1 ≤ v := by
-  let a : Nat := 16777217
-  let v := (2 : Nat) ^ a + 1
-  exact ⟨v, Nat.succ_pos _⟩
-
-theorem demanded : let a : Nat := 10; 2 ^ a = 1024 := by rfl
-
-def dependent (n : Nat) :=
-  let size := n + 1
-  let first : Fin size := ⟨0, Nat.succ_pos n⟩
-  fun (_ : Nat) => first
-
-theorem captured (n : Nat) : (dependent n 42 : Fin (n + 1)).val = 0 := rfl
-
-theorem shadowed (n : Nat) :
-    (let f := Nat.succ; let x := f n; let x := f x; x) = n + 2 := rfl
-""",
-        encoding="utf-8",
-    )
-    for kernel in ("official", "independent"):
+    shutil.copyfile(ROOT / "tests/fixtures/LocalDefs.lean", project / "Diamond/LocalDefs.lean")
+    kernels = ("official", "independent")
+    accepted_keys = {}
+    for kernel in kernels:
         args = ["+" + module, "-j4", "-t4", "--fresh"]
         if kernel == "independent":
             args.append("--no-build")
         report = run(project, tmp / kernel, *args, env=dict(os.environ, LECK_KERNEL=kernel))
         assert states(report) == {module: "replayed"}, report
         assert row(report, module)["replay_count"] == 1, report
+        accepted_keys[kernel] = row(report, module)["key"]
+
+    # Exhaustion must leave the same compiled module eligible for a real retry.
+    store = tmp / "depth-retry"
+    env = dict(os.environ, LECK_KERNEL="independent", LECK_KERNEL_MAX_REC_DEPTH="1")
+    retry = ["+" + module, "--no-build", "-j4", "-t4"]
+    failed = run(project, store, *retry, status=2, env=env)
+    assert "LECK_KERNEL_MAX_REC_DEPTH" in row(failed, module)["reason"], failed
+    env["LECK_KERNEL_MAX_REC_DEPTH"] = "100000"
+    assert states(run(project, store, *retry, env=env)) == {module: "replayed"}
+    del env["LECK_KERNEL_MAX_REC_DEPTH"]
+    assert states(run(project, store, *retry, env=env)) == {module: "reused"}
+
+    # Exercise both kernels against identical negative inputs, including
+    # the store that already contains the valid module under the same name.
+    valid = binding(project, module)
+    cases = ["selectedField", "projectedCall", "liveIndex"]
+    command(["lean", "--run", ROOT / "tests/fixtures/ConversionFailures.lean",
+             valid["path"], tmp, *cases], project)
+    for case in cases:
+        bad = tmp / f"{case}.olean"
+        target = dict(valid, path=str(bad), sha256=[digest(bad)])
+        manifest = tmp / f"{case}.json"
+        manifest.write_text(json.dumps({"targets": [module], "modules": [target]}))
+        for kernel in kernels:
+            cache = tmp / kernel
+            rejected = run(project, cache, "--prepared", manifest, "-j4", "-t4",
+                           env=dict(os.environ, LECK_KERNEL=kernel), status=1)
+            result = row(rejected, module)
+            assert result["state"] == "rejected" and result["replay_count"] == 1, result
+            assert case in result["reason"], result
+            assert result["key"] != accepted_keys[kernel], result
+            assert not (cache / "records" / (result["key"] + ".leck")).exists()
+    for kernel in kernels:
+        warm = run(project, tmp / kernel, *retry, env=dict(os.environ, LECK_KERNEL=kernel))
+        assert states(warm) == {module: "reused"}, warm
+        assert row(warm, module)["key"] == accepted_keys[kernel], warm
 
 
 def main(tmp):
