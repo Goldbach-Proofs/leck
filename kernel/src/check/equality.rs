@@ -321,6 +321,44 @@ impl Check<'_> {
         }
         Ok(None)
     }
+    // A syntactic cue for reduction order only. Do not unfold types to find
+    // predicates or assume anything about a definition from its name.
+    fn predicate(&self, head: V) -> bool {
+        let Const(k, _) = self.node(head) else {
+            return false;
+        };
+        let Some(d) = self.p.get(k) else { return false };
+        if !matches!(d.kind, Kind::Def { .. }) {
+            return false;
+        }
+        let mut ty = self.p.expr(d.ty);
+        while ty.tag() == PI {
+            ty = self.p.expr(ty.b());
+        }
+        ty.tag() == SORT && matches!(self.p.levels[ty.b() as usize], Level::Zero)
+    }
+
+    // Unfold a wrapper before its open argument. A recursive call on a
+    // subtree often has the same head as the opposite side, but different
+    // arguments. Only change direction on a confirmed common application.
+    fn wraps(&mut self, term: V, other: V, earlier: impl Iterator<Item = V> + Clone) -> R<bool> {
+        for i in 0..self.slice(term).len() {
+            let arg = self.slice(term)[i];
+            if self.top(arg) == 0 || !matches!(self.node(arg), App(..)) {
+                continue;
+            }
+            for candidate in std::iter::once(other).chain(earlier.clone()) {
+                if arg == candidate
+                    || (self.head(arg) == self.head(candidate)
+                        && self.speculate(arg, candidate, true)? == Some(true))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
         if self.steps >= 3072
             && self.budget == u64::MAX
@@ -372,6 +410,21 @@ impl Check<'_> {
                 {
                     return self.eq_args(a, b);
                 }
+                // An open arithmetic expression or predicate can expand
+                // into a large recursor stuck on a variable. Compare its
+                // arguments before unfolding. Failure still needs reduction:
+                // these functions need not be injective.
+                (App(f, ..), App(g, ..))
+                    if f == g
+                        && self.budget == u64::MAX
+                        && self.top(a) != 0
+                        && self.top(b) != 0
+                        && ((self.numeric(a) && self.numeric(b)) || self.predicate(f)) =>
+                {
+                    if self.eq_args(a, b)? {
+                        return Ok(true);
+                    }
+                }
                 // A local function has no definition to unfold. Speculating
                 // here repeatedly restarts the same suffix of a long call
                 // chain. Let the ordinary proof and argument checks below
@@ -386,10 +439,21 @@ impl Check<'_> {
                 {
                     return Ok(true);
                 }
-                (Proj(n, i, x), Proj(m, j, y))
-                    if n == m && i == j && self.speculate(x, y, false)? == Some(true) =>
-                {
-                    return Ok(true);
+                (Proj(n, i, x), Proj(m, j, y)) if n == m && i == j => {
+                    // Compare common open record definitions before projecting.
+                    // For constructors, avoid traversing unrelated fields.
+                    let common = self.top(x) != 0
+                        && self.top(y) != 0
+                        && self.head(x) == self.head(y)
+                        && self.delta_height(x).is_some();
+                    let equal = if common {
+                        self.eq(x, y)?
+                    } else {
+                        self.speculate(x, y, false)? == Some(true)
+                    };
+                    if equal {
+                        return Ok(true);
+                    }
                 }
                 _ => {}
             }
@@ -554,6 +618,22 @@ impl Check<'_> {
                 return Ok(true);
             }
             if ha.is_some() || hb.is_some() {
+                if self.budget == u64::MAX
+                    && self.top(a) != 0
+                    && self.top(b) != 0
+                    && self.head(a) != self.head(b)
+                {
+                    let left = ha.is_some() && self.wraps(a, b, path.iter().map(|&(_, r)| r))?;
+                    let right = hb.is_some() && self.wraps(b, a, path.iter().map(|&(l, _)| l))?;
+                    if left != right {
+                        if left {
+                            a = self.delta(a)?;
+                        } else {
+                            b = self.delta(b)?;
+                        }
+                        continue;
+                    }
+                }
                 if ha >= hb {
                     a = self.delta(a)?
                 }
@@ -714,6 +794,62 @@ mod tests {
         let y = c.v(LetDef(nat, two));
         let other = c.app(succ, y);
         assert!(!c.eq(left, other).unwrap());
+    }
+
+    #[test]
+    fn wrappers_distinguish_a_common_call_from_recursion_on_a_subterm() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let succ = c.v(Const(c.prim.succ, 0));
+        let one = c.v(Small(1));
+        let small = c.apps(add, &[one, x]);
+        let parent = c.app(succ, x);
+        let large = c.apps(add, &[one, parent]);
+        let delayed = wrap(&mut c, nat, x);
+        let same = c.apps(add, &[one, delayed]);
+        let wrapped = c.app(succ, small);
+        assert!(!c.wraps(wrapped, large, std::iter::empty()).unwrap());
+        assert!(c.wraps(wrapped, same, std::iter::empty()).unwrap());
+        assert!(c.wraps(wrapped, large, std::iter::once(same)).unwrap());
+    }
+
+    #[test]
+    fn open_arithmetic_does_not_expand_a_large_common_operand() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let x = c.local(nat);
+        let y = c.local(nat);
+        let motive = c.abstract_lam(x, nat);
+        let step = c.lams(&[x, y], y);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        // Make the comparison outlast a speculative congruence probe.
+        let count = c.v(Small(8192));
+        let delayed = c.apps(rec, &[motive, x, step, count]);
+        let n = c.v(Small(131_072));
+        let left = c.apps(add, &[delayed, n]);
+        let right = c.apps(add, &[x, n]);
+        assert!(c.eq(left, right).unwrap());
+        assert!(c.steps < 100_000, "expanded the common addend");
+        let one = c.v(Small(1));
+        let two = c.v(Small(2));
+        let first = c.apps(add, &[x, one]);
+        let twice = c.apps(add, &[first, one]);
+        let direct = c.apps(add, &[x, two]);
+        let other = c.apps(add, &[y, two]);
+        assert!(c.eq(twice, direct).unwrap());
+        assert!(!c.eq(direct, other).unwrap());
     }
 
     #[test]
