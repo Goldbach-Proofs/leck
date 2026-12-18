@@ -242,17 +242,25 @@ impl Check<'_> {
             }
             return self.eq_args(a, b).map(Some);
         }
+        self.probe(|c| {
+            let result = if congr { c.eq_args(a, b) } else { c.eq(a, b) };
+            result.map(Some)
+        })
+    }
+
+    fn probe<T>(&mut self, compare: impl FnOnce(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
+        if self.budget != u64::MAX {
+            // Nested searches share the original attempt, including its
+            // stopping point. Only the outermost call restores the depth.
+            return compare(self);
+        }
         let depth = self.depth;
         self.budget = self.steps + 3072;
-        let r = if congr {
-            self.eq_args(a, b)
-        } else {
-            self.eq(a, b)
-        };
+        let r = compare(self);
         let expired = self.steps >= self.budget;
         self.budget = u64::MAX;
         self.depth = depth;
-        if expired { Ok(None) } else { r.map(Some) }
+        if expired { Ok(None) } else { r }
     }
     // Both applications have the same head. After conversion succeeds for
     // the prefix, the next arguments necessarily have convertible types. If
@@ -272,6 +280,79 @@ impl Check<'_> {
             return Ok(false);
         }
         self.prop(ty)
+    }
+    // Only for open applications of the same reducible head at the same
+    // universe levels. False means "try reduction", never "unequal".
+    fn try_open_call(&mut self, a: V, b: V, d: Decl) -> R<bool> {
+        let len = self.slice(a).len();
+        if len != self.slice(b).len() {
+            return Ok(false);
+        }
+        // Lean unfolds abbreviations before comparing their arguments.
+        let mut lam = match d.kind {
+            Kind::Def {
+                height: u32::MAX, ..
+            } => return Ok(false),
+            Kind::Def { rhs, .. } => self.p.expr(rhs),
+            _ => Expr::BAD,
+        };
+        let mut first_open = None;
+        for i in 0..len {
+            let x = self.slice(a)[i];
+            let y = self.slice(b)[i];
+            if x != y {
+                if lam.tag() == LAM && self.p.uses[lam.b() as usize] & 1 == 0 {
+                    // The body discards this argument. Let beta remove it.
+                    return Ok(false);
+                }
+                if self.top(x) != 0 || self.top(y) != 0 {
+                    first_open.get_or_insert(i);
+                }
+            }
+            if lam.tag() == LAM {
+                lam = self.p.expr(lam.b());
+            }
+        }
+        // Like Lean's lazy delta step, look for a disagreement from the right.
+        // Only compare arguments out of order at identical inferred types.
+        // Skip dependent pairs but keep looking for an independent scrutinee.
+        let mut dependent = false;
+        if let Some(first) = first_open.filter(|&i| i + 1 < len) {
+            let hint = self.probe(|c| {
+                for i in (first + 1..len).rev() {
+                    let x = c.slice(a)[i];
+                    let y = c.slice(b)[i];
+                    if x == y {
+                        continue;
+                    }
+                    if c.known_type(x)? != c.known_type(y)? {
+                        dependent = true;
+                        continue;
+                    }
+                    if !c.eq(x, y)? {
+                        return Ok(Some(false));
+                    }
+                }
+                Ok(Some(true))
+            });
+            match hint {
+                Ok(Some(false)) => return Ok(false),
+                // Expiring the look-ahead says nothing about equality. An
+                // expensive independent pair can still match in binder order.
+                Ok(_) => {}
+                Err(e) if e.kind() != crate::ErrorKind::Unsupported => return Err(e),
+                Err(_) => dependent = true,
+            }
+        }
+        // For a regular definition, finish ordered congruence regardless of
+        // its result type. Unfolding midway can force a shared open argument
+        // that neither side needs to inspect. Recursors still need the
+        // conservative major-premise check in speculate.
+        if !dependent && matches!(d.kind, Kind::Def { .. }) {
+            self.eq_args(a, b)
+        } else {
+            Ok(self.speculate(a, b, true)? == Some(true))
+        }
     }
     fn eq_args(&mut self, a: V, b: V) -> R<bool> {
         let f = self.head(a);
@@ -307,37 +388,25 @@ impl Check<'_> {
         let Proj(name, index, _) = self.node(field) else {
             return Ok(None);
         };
-        let mut v = original;
-        // A cached delta need not increment steps. Limit even a chain of
-        // cache hits to what remains of this probe, then fall back.
-        for _ in self.steps..self.budget {
-            if self.delta_height(v).is_none() || self.numeric(v) {
-                break;
+        if self.delta_height(original).is_none() || self.numeric(original) {
+            return Ok(None);
+        }
+        self.probe(|c| {
+            let mut v = original;
+            // A cached delta need not increment steps. Bound a chain of
+            // hits by the remainder of this same attempt.
+            for _ in c.steps..c.budget {
+                v = c.delta(v)?;
+                if let Proj(n, i, _) = c.node(v) {
+                    return Ok((n == name && i == index).then_some(v));
+                }
+                if c.delta_height(v).is_none() || c.numeric(v) {
+                    break;
+                }
             }
-            v = self.delta(v)?;
-            if let Proj(n, i, _) = self.node(v) {
-                return Ok((n == name && i == index).then_some(v));
-            }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
-    // A syntactic cue for reduction order only. Do not unfold types to find
-    // predicates or assume anything about a definition from its name.
-    fn predicate(&self, head: V) -> bool {
-        let Const(k, _) = self.node(head) else {
-            return false;
-        };
-        let Some(d) = self.p.get(k) else { return false };
-        if !matches!(d.kind, Kind::Def { .. }) {
-            return false;
-        }
-        let mut ty = self.p.expr(d.ty);
-        while ty.tag() == PI {
-            ty = self.p.expr(ty.b());
-        }
-        ty.tag() == SORT && matches!(self.p.levels[ty.b() as usize], Level::Zero)
-    }
-
     // Unfold a wrapper before its open argument. A recursive call on a
     // subtree often has the same head as the opposite side, but different
     // arguments. Only change direction on a confirmed common application.
@@ -410,18 +479,16 @@ impl Check<'_> {
                 {
                     return self.eq_args(a, b);
                 }
-                // An open arithmetic expression or predicate can expand
-                // into a large recursor stuck on a variable. Compare its
-                // arguments before unfolding. Failure still needs reduction:
-                // these functions need not be injective.
                 (App(f, ..), App(g, ..))
                     if f == g
                         && self.budget == u64::MAX
                         && self.top(a) != 0
                         && self.top(b) != 0
-                        && ((self.numeric(a) && self.numeric(b)) || self.predicate(f)) =>
+                        && let Const(k, _) = self.node(f)
+                        && let Some(d) = self.p.get(k)
+                        && matches!(d.kind, Kind::Def { .. } | Kind::Rec(_)) =>
                 {
-                    if self.eq_args(a, b)? {
+                    if self.try_open_call(a, b, d)? {
                         return Ok(true);
                     }
                 }
@@ -439,21 +506,33 @@ impl Check<'_> {
                 {
                     return Ok(true);
                 }
-                (Proj(n, i, x), Proj(m, j, y)) if n == m && i == j => {
-                    // Compare common open record definitions before projecting.
-                    // For constructors, avoid traversing unrelated fields.
-                    let common = self.top(x) != 0
-                        && self.top(y) != 0
-                        && self.head(x) == self.head(y)
-                        && self.delta_height(x).is_some();
-                    let equal = if common {
-                        self.eq(x, y)?
-                    } else {
-                        self.speculate(x, y, false)? == Some(true)
-                    };
-                    if equal {
-                        return Ok(true);
-                    }
+                // The requested field may itself be a function. Compare
+                // both the receivers and the remaining arguments.
+                (App(f, ..), App(g, ..))
+                    if f != g
+                        && let (Proj(n, i, _), Proj(m, j, _)) = (self.node(f), self.node(g))
+                        && n == m
+                        && i == j
+                        && self.speculate(a, b, true)? == Some(true) =>
+                {
+                    return Ok(true);
+                }
+                // A single beta step can erase the only difference. Stop
+                // at the common result before forcing its recursor.
+                (App(f, ..), App(g, ..))
+                    if f == g
+                        && matches!(self.node(f), Lam(..))
+                        && let Some(left) = self.core_step(a)?
+                        && Some(left) == self.core_step(b)? =>
+                {
+                    return Ok(true);
+                }
+                // Shared receivers suffice. Comparing entire records to
+                // completion can force fields the projection discards.
+                (Proj(n, i, x), Proj(m, j, y))
+                    if n == m && i == j && self.speculate(x, y, false)? == Some(true) =>
+                {
+                    return Ok(true);
                 }
                 _ => {}
             }
@@ -540,15 +619,13 @@ impl Check<'_> {
             {
                 return Ok(true);
             }
-            if self.budget != u64::MAX {
-                if let Some(v) = self.matching_projection(a, b)? {
-                    b = v;
-                    continue;
-                }
-                if let Some(v) = self.matching_projection(b, a)? {
-                    a = v;
-                    continue;
-                }
+            if let Some(v) = self.matching_projection(a, b)? {
+                b = v;
+                continue;
+            }
+            if let Some(v) = self.matching_projection(b, a)? {
+                a = v;
+                continue;
             }
             let left = self.core(a)?;
             let right = self.core(b)?;
@@ -618,11 +695,7 @@ impl Check<'_> {
                 return Ok(true);
             }
             if ha.is_some() || hb.is_some() {
-                if self.budget == u64::MAX
-                    && self.top(a) != 0
-                    && self.top(b) != 0
-                    && self.head(a) != self.head(b)
-                {
+                if self.top(a) != 0 && self.top(b) != 0 && self.head(a) != self.head(b) {
                     let left = ha.is_some() && self.wraps(a, b, path.iter().map(|&(_, r)| r))?;
                     let right = hb.is_some() && self.wraps(b, a, path.iter().map(|&(l, _)| l))?;
                     if left != right {
@@ -841,9 +914,16 @@ mod tests {
             let n = c.v(Small(131_072));
             let left = c.apps(add, &[delayed, n]);
             let right = c.apps(add, &[x, n]);
+            // A syntactic difference in the last argument is not enough
+            // to justify unfolding either outer call. Their addends agree.
+            let prev = c.v(Small(131_071));
+            let one = c.v(Small(1));
+            let equivalent = c.apps(add, &[prev, one]);
+            let disguised = c.apps(add, &[delayed, equivalent]);
+            assert!(c.eq(disguised, right).unwrap());
+            assert_eq!(c.h.memo[disguised as usize].delta, 0);
             assert!(c.eq(left, right).unwrap());
             assert!(c.steps < 100_000, "expanded the common addend");
-            let one = c.v(Small(1));
             let two = c.v(Small(2));
             let first = c.apps(add, &[x, one]);
             let twice = c.apps(add, &[first, one]);
@@ -852,6 +932,77 @@ mod tests {
             assert!(c.eq(twice, direct).unwrap());
             assert!(!c.eq(direct, other).unwrap());
         });
+    }
+
+    #[test]
+    fn conversion_can_meet_before_an_open_argument_in_either_direction() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        for reverse in [false, true] {
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = p.decls.len() as u32;
+            let nat = c.v(Const(c.prim.nat, 0));
+            let x = c.local(nat);
+            let y = c.local(nat);
+            let motive = c.abstract_lam(x, nat);
+            let step = c.lams(&[x, y], y);
+            let levels = c.h.levels.lists.intern(&[1]);
+            let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+            let count = c.v(Small(256));
+            let q = c.apps(rec, &[motive, x, step, count]);
+            let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+            let one = c.v(Small(1));
+            let n = c.v(Small(63));
+            let next = c.v(Small(64));
+            // (q + n) + 1 and q + (n+1) meet at succ (q + n).
+            // Comparing q + n to q first needlessly forces q.
+            let sum = c.apps(add, &[q, n]);
+            let a = c.apps(add, &[sum, one]);
+            let b = c.apps(add, &[q, next]);
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            assert!(c.eq(a, b).unwrap());
+            assert_eq!(c.h.memo[q as usize].wh, 0);
+            assert_eq!(c.h.memo[q as usize].core, 0);
+            assert!(
+                c.steps < 512,
+                "forced the common operand in {} steps",
+                c.steps
+            );
+        }
+    }
+
+    #[test]
+    fn an_independent_major_can_bypass_a_dependent_branch() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let ty = c.v(Sort(1));
+        let alpha = c.local(ty);
+        let alias = wrap(&mut c, ty, alpha);
+        let nat = c.v(Const(c.prim.nat, 0));
+        let i = c.local(nat);
+        let x = c.local(alpha);
+        let y = c.local(alpha);
+        let z = c.local(alpha);
+        let motive = c.abstract_lam(i, alpha);
+        let other = c.abstract_lam(i, alias);
+        let step = c.lams(&[i, x], z);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        let one = c.v(Small(1));
+        let two = c.v(Small(2));
+        let a = c.apps(rec, &[motive, x, step, one]);
+        let b = c.apps(rec, &[other, y, step, two]);
+        // The zero branches depend on the differing motives. Both
+        // scrutinees have type Nat regardless, and both steps return z.
+        assert!(c.eq(a, b).unwrap());
+        assert!(!c.h.equal.contains_key(&(x, y)));
+        let zero = c.v(Small(0));
+        let different = c.apps(rec, &[other, y, step, zero]);
+        assert!(!c.eq(a, different).unwrap());
     }
 
     #[test]
@@ -958,6 +1109,10 @@ mod tests {
         assert_eq!(c.matching_projection(field, long).unwrap(), None);
         c.budget = u64::MAX;
         assert_eq!(c.speculate(wrapped, long, false).unwrap(), Some(true));
+        // The ordinary comparison must also expose the projection before
+        // forcing its receiver, even outside a congruence probe.
+        let chained = c.app(outer, long);
+        assert!(c.eq(field, chained).unwrap());
         assert_eq!(c.h.memo[record as usize].wh, 0);
 
         let other = c.v(Proj(pair, 1, record));
@@ -966,6 +1121,137 @@ mod tests {
         let swapped = c.apps(mk, &[nat, nat, two, one]);
         let different = c.v(Proj(pair, 0, swapped));
         assert!(!c.eq(long, different).unwrap());
+    }
+
+    #[test]
+    fn a_projected_function_still_checks_its_arguments() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let function = c.abstract_pi(x, nat);
+        let pair = p.names.lookup("PProd").unwrap();
+        let us = c.h.levels.lists.intern(&[1, 1]);
+        let prod = c.v(Const(pair, us));
+        let ty = c.apps(prod, &[function, function]);
+        let record = c.local(ty);
+        let other = c.local(ty);
+        let wrapped = wrap(&mut c, ty, record);
+        let mut call = |base, field, arg| {
+            let f = c.v(Proj(pair, field, base));
+            let n = c.v(Small(arg));
+            c.app(f, n)
+        };
+        let a = call(record, 0, 1);
+        let b = call(wrapped, 0, 1);
+        let changed_arg = call(wrapped, 0, 2);
+        let changed_field = call(wrapped, 1, 1);
+        let changed_record = call(other, 0, 1);
+        assert!(c.eq(a, b).unwrap());
+        assert_eq!(c.h.memo[record as usize].wh, 0);
+        assert_eq!(c.h.memo[wrapped as usize].wh, 0);
+        for different in [changed_arg, changed_field, changed_record] {
+            assert!(!c.eq(a, different).unwrap());
+        }
+    }
+
+    #[test]
+    fn beta_can_erase_a_difference_before_forcing_the_common_body() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let y = c.local(nat);
+        let z = c.local(nat);
+        let motive = c.abstract_lam(x, nat);
+        let step = c.lams(&[x, y], y);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        let count = c.v(Small(512));
+        let body = c.apps(rec, &[motive, x, step, count]);
+        let ignore = c.abstract_lam(z, body);
+        let a = c.app(ignore, x);
+        let b = c.app(ignore, y);
+        assert!(c.eq(a, b).unwrap());
+        assert_eq!(c.h.memo[body as usize].core, 0);
+        let keep = c.lams(&[z, x], x);
+        let a = c.apps(keep, &[x, x]);
+        let b = c.apps(keep, &[y, y]);
+        assert!(!c.eq(a, b).unwrap());
+    }
+
+    #[test]
+    fn projection_of_a_shared_wrapper_only_needs_the_requested_field() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let mut p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        // Add keep : (A : Type) → A → A so both records have the same
+        // open, reducible head. The unselected fields take a long time to
+        // reduce and ultimately differ.
+        let keep = p.by_name.len() as u32;
+        let e = p.exprs.len() as E;
+        p.exprs.extend([
+            Expr::new(SORT, 0, 1),
+            Expr::new(BVAR, 0, 0),
+            Expr::new(BVAR, 0, 1),
+            Expr::new(PI, e + 1, e + 2),
+            Expr::new(PI, e, e + 3),
+            Expr::new(LAM, e + 1, e + 1),
+            Expr::new(LAM, e, e + 5),
+        ]);
+        p.uses.extend([0, 1, 2, 1, 0, 1, 0]);
+        p.by_name.push(p.decls.len() as u32);
+        p.decls.push(Decl {
+            name: keep,
+            params: 0,
+            ty: e + 4,
+            kind: Kind::Def {
+                rhs: e + 6,
+                height: 1,
+            },
+            group: 0,
+        });
+        let naturals = compute::Naturals::default();
+        for index in [0, 1] {
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = p.decls.len() as u32;
+            c.declaration(p.get(keep).unwrap()).unwrap();
+            let nat = c.v(Const(c.prim.nat, 0));
+            let x = c.local(nat);
+            let y = c.local(nat);
+            let motive = c.abstract_lam(x, nat);
+            let step = c.lams(&[x, y], y);
+            let u = c.h.levels.lists.intern(&[1]);
+            let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), u));
+            let count = c.v(Small(16384));
+            let a = c.apps(rec, &[motive, x, step, count]);
+            let b = c.apps(rec, &[motive, y, step, count]);
+            let pair = p.names.lookup("PProd").unwrap();
+            let us = c.h.levels.lists.intern(&[1, 1]);
+            let prod = c.v(Const(pair, us));
+            let ty = c.apps(prod, &[nat, nat]);
+            let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), us));
+            let id = c.v(Const(keep, 0));
+            let mut select = |live, unused| {
+                let mut fields = [live, unused];
+                fields.swap(0, index as usize);
+                let record = c.apps(mk, &[nat, nat, fields[0], fields[1]]);
+                let wrapped = c.apps(id, &[ty, record]);
+                c.v(Proj(pair, index, wrapped))
+            };
+            let left = select(x, a);
+            let same = select(x, b);
+            let different = select(y, a);
+            assert!(c.eq(left, same).unwrap());
+            assert!(!c.eq(left, different).unwrap());
+            assert_eq!(c.h.memo[a as usize].core, 0);
+            assert_eq!(c.h.memo[b as usize].core, 0);
+        }
     }
 
     #[test]
