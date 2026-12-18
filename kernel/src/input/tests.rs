@@ -70,6 +70,21 @@ fn crlf_keeps_compact_records_on_the_fast_paths() {
 }
 
 #[test]
+fn empty_crlf_lines_count_like_empty_lf_lines() {
+    let lf = include_str!("fixtures/pair-eta.ndjson");
+    let mixed = format!("\r\n{}\r\n", lf.replace('\n', "\n\r\n"));
+    let (a, b) = mixed.as_bytes().split_at(1);
+    let p = Program::decode(a.chain(b), 0).unwrap();
+    assert_eq!(p.exprs, example(lf.as_bytes()).exprs);
+    accepts(&p);
+
+    // An empty record still advances the physical line in diagnostics.
+    let invalid = format!("{META}\n\n{{\"ie\":0,\"sort\":7}}\n");
+    let error = |s: &str| Program::decode(s.as_bytes(), 0).err().unwrap();
+    assert_eq!(error(&invalid.replace('\n', "\r\n")), error(&invalid));
+}
+
+#[test]
 fn crlf_across_reads_preserves_validation() {
     let lf = include_str!("fixtures/pair-eta.ndjson").trim_end();
     let app = r#"{"app":{"arg":9,"fn":8},"ie":10}"#;

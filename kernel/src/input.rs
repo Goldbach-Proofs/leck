@@ -898,7 +898,8 @@ impl Program {
                     scratch.extend_from_slice(slice);
                     &scratch[..]
                 };
-                if !line.is_empty() {
+                // LF has been consumed. A blank CRLF line still contains its CR.
+                if !matches!(line, b"" | b"\r") {
                     decoder.line(line).map_err(|e| e.at(line_num))?
                 }
                 scratch.clear();
