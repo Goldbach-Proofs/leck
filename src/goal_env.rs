@@ -412,8 +412,15 @@ pub(crate) fn warm_snapshot(
         writeln!(f)?;
         f.sync_all()?;
     }
-    File::open(&staged_snap)?.sync_all()?;
-    File::open(&staged_deps)?.sync_all()?;
+    // These files were closed by the worker. Windows needs write access
+    // to flush them. Do not truncate or recreate either staged file.
+    for path in [&staged_snap, &staged_deps] {
+        File::options()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)?
+            .sync_all()?;
+    }
 
     set_dir_public_read(staging_dir.path());
     set_file_public_read(&staged_snap);

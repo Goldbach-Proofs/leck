@@ -668,6 +668,8 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
         assert_eq!(checked.report().modules.last().unwrap().replay_count, 1);
     }
     drop(opened);
+    // Stop the worker before corrupting a snapshot it may still have mapped on Windows.
+    drop(reader);
     let blob = fs::read_dir(relocated.join("objects"))?
         .next()
         .unwrap()?
@@ -732,11 +734,15 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
     let record: serde_json::Value = serde_json::from_slice(&fs::read(
         root.join("store/records").join(format!("{key}.leck")),
     )?)?;
-    fs::write(
-        root.join("store/objects")
-            .join(record["object"].as_str().unwrap()),
-        b"damaged",
-    )?;
+    let shared = root
+        .join("store/objects")
+        .join(record["object"].as_str().unwrap());
+    // Damage the same file without truncating a live worker's memory mapping.
+    use std::io::Write;
+    fs::File::options()
+        .write(true)
+        .open(&shared)?
+        .write_all(b"damaged")?;
     fs::remove_file(root.join(".lake/build/lib/lean/Lib/Base.olean"))?;
     let mut restored = session.verify_with_imports(&pin, &used).unwrap();
     assert_eq!(restored.pinned_imports(), 2);
