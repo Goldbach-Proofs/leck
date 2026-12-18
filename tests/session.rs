@@ -620,8 +620,8 @@ fn warm_suffix_reuses_only_an_exact_pinned_prefix() -> Result<()> {
     assert_eq!(original.verification.modules[2].replay_count, 1);
     assert_eq!(original.verification.modules[3].replay_count, 1);
     drop(cold);
-    let check_mixed = |session: &mut Session| {
-        let mut warm = session.verify_with_imports(&pin, &mixed).unwrap();
+    let check_mixed = |session: &mut Session, input: &VerifyRequest| {
+        let mut warm = session.verify_with_imports(&pin, input).unwrap();
         assert_eq!(warm.pinned_imports(), 2);
         let report = warm.theorem("Lib.mixed").check(&goal);
         assert_eq!(keys(&report), keys(&original));
@@ -642,7 +642,7 @@ fn warm_suffix_reuses_only_an_exact_pinned_prefix() -> Result<()> {
             Some(false)
         );
     };
-    check_mixed(&mut session);
+    check_mixed(&mut session, &mixed);
     // All three extra imports have warm records. Avoid launching a header
     // process per dependency for a longer chain.
     let longer = prepared(
@@ -699,9 +699,23 @@ fn warm_suffix_reuses_only_an_exact_pinned_prefix() -> Result<()> {
     );
     // The original files and shared certificates may disappear or be replaced after issuance.
     // A rotated worker must use the exact verified bytes owned by the handle.
+    // An unused binding must not force resolution of the original prefix files.
+    let extra = prepared(
+        root,
+        &["Lib.Mixed"],
+        &[
+            "Lib.Mixed",
+            "Lib.Next",
+            "Lib.After",
+            "Lib.Mid",
+            "Lib.Base",
+            "Lib.New",
+        ],
+    )?;
     damage(0)?;
     fs::remove_file(root.join(".lake/build/lib/lean/Lib/Base.olean"))?;
-    check_mixed(&mut session);
+    check_mixed(&mut session, &mixed);
+    check_mixed(&mut session, &extra);
     fs::write(
         root.join("Lib/Base.lean"),
         "module\npublic axiom Second : True\npublic theorem Lib.base : True := Second\n",

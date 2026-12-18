@@ -192,28 +192,20 @@ impl PinnedImports {
                 if stack.iter().any(|m| m.binding.name == extra.name) {
                     return Ok(None);
                 }
+                // Each new header starts a process. Count only reachable modules:
+                // the stack includes the target, so this is the next header's ordinal.
                 let next = stack.len() + suffix.len();
-                if next == 1 {
-                    // Each extra header needs a process. For larger or disjoint
-                    // manifests, use the ordinary resolver before starting any.
-                    let mut matched = false;
-                    let mut extras = 0;
-                    for b in &inputs.modules {
-                        if b.name == *name {
-                            continue;
-                        }
-                        if let Some(&i) = self.by_name.get(&b.name) {
-                            matched |= b.sha256 == self.digests[i];
-                        } else {
-                            extras += 1;
-                            if extras > 2 {
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    if !matched {
-                        return Ok(None);
-                    }
+                if next > 2 {
+                    return Ok(None);
+                }
+                if next == 1
+                    && !inputs.modules.iter().any(|b| {
+                        self.by_name
+                            .get(&b.name)
+                            .is_some_and(|&i| b.sha256 == self.digests[i])
+                    })
+                {
+                    return Ok(None);
                 }
                 let dir = scratch.path().join(next.to_string());
                 fs::create_dir(&dir)?;
