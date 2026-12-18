@@ -239,6 +239,32 @@ and run `python3 scripts/arena/inputs.py --pin results.json`. Review the
 upstream revision and input changes, update the suite counts and run all
 groups before committing.
 
+## Replay depth
+
+If a compiled module reports `checker recursion depth`, retry it with a
+higher limit for the Rust kernel. Both entry points accept the same
+environment variable.
+
+```sh
+LECK_KERNEL=independent LECK_KERNEL_MAX_REC_DEPTH=200000 \
+  leck verify +Main --no-build
+
+LECK_KERNEL_MAX_REC_DEPTH=200000 leck-kernel -j 4 Main.ndjson
+```
+
+The default is 65,536 nested checker calls per thread. Consecutive head
+reductions run in a loop. Checks that depend on the result of a nested
+reduction still use the stack. Lean's `maxRecDepth` and the Rust checker
+count different operations, so their values need not match. This setting
+does not change Lean compilation, goal elaboration or official replay.
+
+Use a positive integer. An invalid value or exhaustion returns
+`incomplete` (exit 2). Completed verification records remain reusable.
+The stack reservation per Rust worker grows from 192 MiB at the default
+to about 586 MiB at 200,000. Actual resident memory depends on the work
+performed and the operating system. Consider reducing parallelism for
+deeply nested proofs.
+
 ## Large natural numbers
 
 ### Budget for computed naturals

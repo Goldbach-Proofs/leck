@@ -9,7 +9,27 @@ use rustc_hash::FxHashMap as Map;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+const DEFAULT_MAX_DEPTH: u32 = 65_536;
 const WORKER_STACK: usize = 192 * 1024 * 1024;
+const DEPTH_SETTING: &str = "LECK_KERNEL_MAX_REC_DEPTH";
+
+// Keep the existing stack allowance per nested check when raising the
+// guard. A smaller limit must still leave room for non-recursive work.
+fn worker_limits() -> R<(u32, usize)> {
+    let Some(value) = std::env::var_os(DEPTH_SETTING) else {
+        return Ok((DEFAULT_MAX_DEPTH, WORKER_STACK));
+    };
+    let depth = value
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::unsupported(format!("{DEPTH_SETTING} must be a positive integer")))?;
+    let stack = (depth as usize)
+        .checked_mul(WORKER_STACK / DEFAULT_MAX_DEPTH as usize)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| Error::unsupported(format!("{DEPTH_SETTING} exceeds the address space")))?;
+    Ok((depth, stack.max(WORKER_STACK)))
+}
 
 // Multiplication of large values can exceed libtest's small default stack
 // in unoptimized builds. Run direct arithmetic tests like real kernel jobs.
@@ -169,6 +189,7 @@ struct Check<'a> {
     naturals: &'a compute::Naturals,
     fetch: Option<&'a crate::literal::Fetch<'a>>,
     depth: u32,
+    max_depth: u32,
     steps: u64,
     budget: u64,
     trace: bool,
@@ -184,6 +205,7 @@ impl<'a> Check<'a> {
             fetch: None,
             h: Heap::new(),
             depth: 0,
+            max_depth: DEFAULT_MAX_DEPTH,
             limit: 0,
             steps: 0,
             budget: u64::MAX,
@@ -242,6 +264,7 @@ impl Program {
             // Leave enough ranges per worker to redistribute uneven loads.
             ((count - first) / (workers * 32)).clamp(256, 8192)
         };
+        let (max_depth, stack_size) = worker_limits()?;
         let shared = bigint::configured()?;
         let naturals = compute::Naturals::with_pool(shared.clone());
         let result = thread::scope(|scope| {
@@ -257,7 +280,7 @@ impl Program {
                 let naturals = &naturals;
                 let t = thread::Builder::new()
                     .name(format!("kernel-{worker}"))
-                    .stack_size(WORKER_STACK)
+                    .stack_size(stack_size)
                     .spawn_scoped(scope, move || -> R<WorkerSpan> {
                         let mut span = WorkerSpan {
                             start_ns: 0,
@@ -275,6 +298,7 @@ impl Program {
                             limit: 0,
                             prim,
                             depth: 0,
+                            max_depth,
                             steps: 0,
                             budget: u64::MAX,
                             trace,
@@ -636,8 +660,11 @@ impl Check<'_> {
         }
         // Total CPU and memory belong to the caller's resource policy.
         // Keep the native stack guard separate from optional search budgets.
-        if self.depth >= 65536 {
-            return Err(Error::unsupported("checker recursion depth"));
+        if self.depth >= self.max_depth {
+            return Err(Error::unsupported(format!(
+                "checker recursion depth {} reached ({DEPTH_SETTING})",
+                self.max_depth
+            )));
         }
         self.depth += 1;
         Ok(())
@@ -1155,7 +1182,7 @@ mod tests {
         assert_eq!(c.start().unwrap_err().kind(), crate::ErrorKind::Unsupported);
         c.budget = u64::MAX;
         c.start().unwrap();
-        c.depth = 65536;
+        c.depth = c.max_depth;
         assert!(c.start().is_err());
     }
 

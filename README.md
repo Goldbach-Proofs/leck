@@ -121,6 +121,8 @@ LECK_KERNEL=official leck verify +Diamond.Main --fresh
 
 For proofs that compute large natural numbers, the Rust kernel can [share a memory budget](docs/independent-kernel.md#budget-for-computed-naturals) across all replay threads. Set `LECK_KERNEL_BIGINT_MIB=8192` for an 8 GiB target.
 
+If Rust replay reports `checker recursion depth`, see [adjusting replay depth](docs/independent-kernel.md#replay-depth) before raising `LECK_KERNEL_MAX_REC_DEPTH`.
+
 Lake builds missing or stale compiled files. `--no-build` asks Lake to require an up-to-date build. `--fresh` requests new kernel replay of each selected target. Imports can still reuse verified records. Point `--artifact-dir DIR` at a store whose writers you trust. [Artifact identity and sharing](docs/artifact-cache.md) · [Scheduling and thread limits](docs/parallel-replay.md)
 
 ### Check and freeze a standalone proposition

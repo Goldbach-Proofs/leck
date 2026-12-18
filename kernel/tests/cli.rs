@@ -131,6 +131,32 @@ fn missing_file_is_incomplete_and_empty_file_is_invalid() {
 }
 
 #[test]
+fn depth_limit_and_bad_configuration_are_incomplete() {
+    let path = temp_file("depth", VALID);
+    for (depth, status, reason) in [
+        ("200000", 0, ""),
+        ("1", 2, "checker recursion depth 1 reached"),
+        ("0", 2, "positive integer"),
+        ("-1", 2, "positive integer"),
+        ("4294967296", 2, "positive integer"),
+    ] {
+        let out = Command::new(BIN)
+            .env("LECK_KERNEL_MAX_REC_DEPTH", depth)
+            .args(["-j", "1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), status, "{}", stderr(&out));
+        if status != 0 {
+            let msg = stderr(&out);
+            assert!(msg.contains("LECK_KERNEL_MAX_REC_DEPTH"), "{msg}");
+            assert!(msg.contains(reason), "{msg}");
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn bigint_budget_is_optional_and_configuration_errors_are_not_rejections() {
     let path = temp_file("budget", VALID);
     for (value, expected) in [
