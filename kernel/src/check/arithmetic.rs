@@ -79,11 +79,20 @@ pub(super) fn folded_rem(ws: &[dashu_int::Word], m: u128) -> Option<u128> {
 #[cfg(feature = "malachite")]
 mod large {
     use super::BigUint;
+    use dashu_base::BitTest;
     use dashu_int::Word;
     use malachite_base::num::conversion::traits::VecFromOtherTypeSlice;
     use malachite_nz::{natural::Natural, platform::Limb};
 
     pub(super) const THRESHOLD: usize = 4096;
+
+    // A wide dividend alone is a poor predictor of division cost. Keep
+    // single-word divisors and short quotients on the original limbs.
+    pub(super) fn division(x: &BigUint, y: &BigUint) -> Option<(Natural, Natural)> {
+        let bits = y.bit_len();
+        (bits >= THRESHOLD && x.bit_len().saturating_sub(bits) >= THRESHOLD)
+            .then(|| (expand(x), expand(y)))
+    }
 
     // Both number formats use least-significant words first. Avoid assuming
     // the two crates picked the same word width on this target.
@@ -113,6 +122,46 @@ pub(super) fn multiply(x: &BigUint, y: &BigUint) -> BigUint {
         });
     }
     if x == y { x.sqr() } else { x * y }
+}
+
+pub(super) fn quotient(x: &BigUint, y: &BigUint) -> BigUint {
+    if *y == BigUint::ZERO {
+        return BigUint::ZERO;
+    }
+    #[cfg(feature = "malachite")]
+    if let Some((a, b)) = large::division(x, y) {
+        return large::compact(a / b);
+    }
+    x / y
+}
+
+pub(super) fn remainder(x: &BigUint, y: &BigUint) -> BigUint {
+    if *y == BigUint::ZERO {
+        return x.clone();
+    }
+    #[cfg(feature = "malachite")]
+    if let Some((a, b)) = large::division(x, y) {
+        return large::compact(a % b);
+    }
+    x % y
+}
+
+pub(super) fn gcd(x: &BigUint, y: &BigUint) -> BigUint {
+    use dashu_base::Gcd;
+    if *y == BigUint::ZERO {
+        return x.clone();
+    }
+    if *x == BigUint::ZERO {
+        return y.clone();
+    }
+    // Both backends can batch Euclidean steps instead of repeatedly
+    // allocating a full-width remainder for each small quotient.
+    #[cfg(feature = "malachite")]
+    if x.bit_len().min(y.bit_len()) >= large::THRESHOLD {
+        use malachite_base::num::arithmetic::traits::Gcd;
+        return large::compact(large::expand(x).gcd(large::expand(y)));
+    }
+    x.gcd(y)
 }
 
 pub(super) fn power(x: &BigUint, k: u32) -> BigUint {
@@ -229,7 +278,11 @@ mod tests {
                         "div_rem",
                     );
                     equal(r < y && &q * &y + &r == dividend, "Euclidean division");
-                    equal((&x).gcd(&y) == large::compact(a.gcd(b)), "gcd");
+                    equal(quotient(&dividend, &y) == q, "quotient dispatch");
+                    equal(remainder(&dividend, &y) == r, "remainder dispatch");
+                    let expected = (&x).gcd(&y);
+                    equal(expected == large::compact(a.gcd(b)), "gcd");
+                    equal(gcd(&x, &y) == expected, "gcd dispatch");
                 }
             }
         });

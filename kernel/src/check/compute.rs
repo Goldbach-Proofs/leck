@@ -590,20 +590,9 @@ impl<'a> Machine<'a> {
                 }
             }
             Mul => arithmetic::multiply(x, y),
-            Div => {
-                if y.is_zero() {
-                    BigUint::zero()
-                } else {
-                    x / y
-                }
-            }
-            Mod => {
-                if y.is_zero() {
-                    return Some(a);
-                } else {
-                    x % y
-                }
-            }
+            Div => arithmetic::quotient(x, y),
+            Mod if y.is_zero() => return Some(a),
+            Mod => arithmetic::remainder(x, y),
             Pow => {
                 let k = arithmetic::power_count(x.bit_len(), y.to_u32()?)?;
                 if x.is_zero() {
@@ -614,15 +603,7 @@ impl<'a> Machine<'a> {
                 }
                 arithmetic::power(x, k)
             }
-            Gcd => {
-                let (mut x, mut y) = (left.into_owned(), right.into_owned());
-                while !y.is_zero() {
-                    let r = &x % &y;
-                    x = y;
-                    y = r
-                }
-                x
-            }
+            Gcd => arithmetic::gcd(x, y),
             And => x & y,
             Or => x | y,
             Xor => x ^ y,

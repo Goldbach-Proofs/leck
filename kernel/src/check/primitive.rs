@@ -46,20 +46,8 @@ pub(super) fn eval_nat(calc: Calculation, x: &BigUint, y: &BigUint) -> R<BigUint
             }
         }
         Mul => arithmetic::multiply(x, y),
-        Div => {
-            if y.is_zero() {
-                BigUint::zero()
-            } else {
-                x / y
-            }
-        }
-        Mod => {
-            if y.is_zero() {
-                x.clone()
-            } else {
-                x % y
-            }
-        }
+        Div => arithmetic::quotient(x, y),
+        Mod => arithmetic::remainder(x, y),
         Pow => {
             // The count must fit even when the base is 0 or 1.
             let exp = y
@@ -74,15 +62,7 @@ pub(super) fn eval_nat(calc: Calculation, x: &BigUint, y: &BigUint) -> R<BigUint
                 arithmetic::power(x, exp)
             }
         }
-        Gcd => {
-            let (mut x, mut y) = (x.clone(), y.clone());
-            while !y.is_zero() {
-                let r = &x % &y;
-                x = y;
-                y = r
-            }
-            x
-        }
+        Gcd => arithmetic::gcd(x, y),
         And => x & y,
         Or => x | y,
         Xor => x ^ y,
@@ -597,6 +577,57 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_gcd_and_division_agree_on_live_inputs_in_both_evaluators() {
+        let p = bool_and_nat_program();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let mut check = |op, x: &BigUint, y: &BigUint, expected: &BigUint| {
+            let vx = c.intern_big(x.clone()).unwrap();
+            let vy = c.intern_big(y.clone()).unwrap();
+            let result = c.binary(op, vx, vy).unwrap();
+            assert_eq!(c.as_big(result), *expected, "ordinary {op:?}");
+            let mut m = compute::Machine::new(&c);
+            let a = m.bigint(x.clone()).unwrap();
+            let b = m.bigint(y.clone()).unwrap();
+            let result = m.op(op, a, b).unwrap();
+            assert_eq!(m.large(result).unwrap(), *expected, "scalar {op:?}");
+        };
+
+        // Consecutive Fibonacci numbers force a long chain of unit quotients.
+        // Multiplying both by the same factor gives a known, nontrivial gcd.
+        let (mut a, mut b) = (BigUint::ONE, BigUint::ONE);
+        while a.bit_len() < 8192 {
+            (a, b) = (&a + &b, a);
+        }
+        let factor = BigUint::from(15u8) << 193usize;
+        let x = &a * &factor;
+        let y = &b * &factor;
+        check(Gcd, &a, &b, &BigUint::ONE);
+        check(Gcd, &x, &y, &factor);
+        check(Gcd, &y, &x, &factor);
+        check(Gcd, &x, &x, &x);
+        check(Gcd, &x, &BigUint::ZERO, &x);
+        check(Gcd, &BigUint::ZERO, &x, &x);
+        check(Div, &x, &BigUint::ZERO, &BigUint::ZERO);
+        check(Mod, &x, &BigUint::ZERO, &x);
+
+        // Construct the dividend without using either division backend.
+        for divisor_bits in [4095usize, 4096, 4097] {
+            let d = (BigUint::ONE << (divisor_bits - 1)) + 5u8;
+            let r = &d - 1u8;
+            for shift in [1usize, 4095, 4096, 4097, 65536] {
+                let q = BigUint::ONE << shift;
+                let n = (&d << shift) + &r;
+                check(Div, &n, &d, &q);
+                check(Mod, &n, &d, &r);
+                check(Div, &d, &n, &BigUint::ZERO);
+                check(Mod, &d, &n, &d);
             }
         }
     }

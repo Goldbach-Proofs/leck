@@ -6,6 +6,20 @@ theorem symbolic : ∃ v : Nat, 1 ≤ v := by
 
 theorem demanded : let a : Nat := 10; 2 ^ a = 1024 := by rfl
 
+-- The quotient and divisor are both wide. After removing the common
+-- factor, the remainder and divisor are consecutive naturals.
+def wideResult (factor : Nat) : Prop :=
+  let r := 17 * (2 ^ 4101 + 1 : Nat)
+  let d := r + 17
+  let q := (2 ^ 8173 + 3 : Nat)
+  let n := q * d + r
+  n / d = q ∧ n % d = r ∧ Nat.gcd n d = factor
+
+theorem wideArithmetic : wideResult 17 := by
+  unfold wideResult
+  decide +kernel
+def wideArithmeticMismatch : Prop := wideResult 18
+
 def dependent (n : Nat) :=
   let size := n + 1
   let first : Fin size := ⟨0, Nat.succ_pos n⟩
