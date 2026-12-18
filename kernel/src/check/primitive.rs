@@ -373,6 +373,13 @@ impl Check<'_> {
         match (self.node(f), len) {
             (Const(n, 0), 1) if n == self.prim.succ => {
                 let b = self.slice(v)[0];
+                // A successor already exposes its constructor. Trying to
+                // normalize an open predecessor can force every remaining
+                // step of a recursion on a known number. The scalar machine
+                // can still find a numeral when the free input is discarded.
+                if !locals::closed(self.top(b)) {
+                    return self.compute(v);
+                }
                 let Some(y) = self.number(b)? else {
                     return Ok(None);
                 };
@@ -592,6 +599,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_open_successor_does_not_force_a_symbolic_predecessor() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+        let n = c.v(Small(256));
+        let sum = c.apps(add, &[x, n]);
+        let head = c.whnf(sum).unwrap();
+        let succ = c.v(Const(c.prim.succ, 0));
+        assert_eq!(c.head(head), succ);
+        let pred = c.slice(head)[0];
+        assert_eq!(c.h.memo[pred as usize].wh, 0);
+        assert!(c.steps < 512, "forced the predecessor in {} steps", c.steps);
+
+        // The same local in a discarded field still permits arithmetic.
+        let levels = c.h.levels.lists.intern(&[1, 1]);
+        let mk = c.v(Const(p.names.lookup("PProd.mk").unwrap(), levels));
+        let pair = c.apps(mk, &[nat, nat, n, x]);
+        let first = c.v(Proj(p.names.lookup("PProd").unwrap(), 0, pair));
+        let value = c.app(succ, first);
+        let expected = c.v(Small(257));
+        assert_eq!(c.number(value).unwrap(), Some(expected));
     }
 
     #[test]

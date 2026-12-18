@@ -25,7 +25,7 @@ impl Check<'_> {
         prefix: &[V],
         fields: &[V],
         tail: &[V],
-    ) -> R<V> {
+    ) -> R<Option<V>> {
         let mut env = self.root(d.params, us);
         let mut rhs = rule.rhs;
         for &arg in prefix.iter().chain(fields) {
@@ -34,23 +34,51 @@ impl Check<'_> {
             env = self.extend(env, arg, raw.b());
             rhs = raw.b()
         }
-        let result = self.apply_source(rhs, env, tail)?;
-        self.core(result)
+        self.apply_source(rhs, env, tail).map(Some)
     }
     /// Weak-head forms that leave definitions folded allow equality checks
     /// to stop at shared heads without expanding large proof terms.
-    pub(super) fn core(&mut self, t: V) -> R<V> {
-        let cached = self.h.memo[t as usize].core;
-        if cached != 0 {
-            return Ok(cached);
-        }
-        self.start()?;
-        let v = match self.node(t) {
-            LetDef(_, x) => self.core(x)?,
-            Let(def, s) => {
-                let b = self.inst(s, self.let_def(def).1)?;
-                self.core(b)?
+    pub(super) fn core(&mut self, mut t: V) -> R<V> {
+        // A contraction can leave another redex in tail position. Remember
+        // only which memo entries need the result, not a native frame per
+        // step. Nested demands (e.g. the scrutinee) still use the stack.
+        let mut path = SmallVec::<[V; 8]>::new();
+        let mut anchor = t;
+        loop {
+            let cached = self.h.memo[t as usize].core;
+            if cached != 0 {
+                t = cached;
+                break;
             }
+            self.start()?;
+            let next = self.core_step(t)?;
+            self.depth -= 1;
+            let Some(next) = next else {
+                self.h.memo[t as usize].core = t;
+                break;
+            };
+            // As in whnf, check exact repetitions without a visited set.
+            // A cycle has no completed form to publish.
+            if next == anchor {
+                return Err(Error::unsupported("cyclic head reduction"));
+            }
+            path.push(t);
+            if path.len().is_power_of_two() {
+                anchor = next;
+            }
+            t = next;
+        }
+        for &v in &path {
+            self.h.memo[v as usize].core = t;
+        }
+        Ok(t)
+    }
+
+    // None means that the head is already stuck, not a failed reduction.
+    pub(super) fn core_step(&mut self, t: V) -> R<Option<V>> {
+        match self.node(t) {
+            LetDef(_, x) => Ok(Some(x)),
+            Let(def, s) => self.inst(s, self.let_def(def).1).map(Some),
             Proj(_, i, x) => {
                 let a = self.whnf(x)?;
                 let a = self.expand_literal(a)?;
@@ -61,19 +89,16 @@ impl Check<'_> {
                         let Some(&field) = args.get((c.params + i) as usize) else {
                             invalid!("constructor field missing")
                         };
-                        self.core(field)?
+                        Ok(Some(field))
                     }
-                    _ => t,
+                    _ => Ok(None),
                 }
             }
-            App(..) => self.reduce_app(t)?,
-            _ => t,
-        };
-        self.depth -= 1;
-        self.h.memo[t as usize].core = v;
-        Ok(v)
+            App(..) => self.reduce_app(t),
+            _ => Ok(None),
+        }
     }
-    fn reduce_app(&mut self, t: V) -> R<V> {
+    fn reduce_app(&mut self, t: V) -> R<Option<V>> {
         let head = self.head(t);
         match self.node(head) {
             Const(n, args) => {
@@ -84,7 +109,7 @@ impl Check<'_> {
                         let xs = self.args(t);
                         let pos = if k == 2 { 5 } else { 4 };
                         if xs.len() <= pos {
-                            return Ok(t);
+                            return Ok(None);
                         }
                         let q = self.whnf(xs[pos])?;
                         if let Const(name, _) = self.node(self.head(q))
@@ -92,13 +117,12 @@ impl Check<'_> {
                             && let [_, _, a] = *self.slice(q)
                         {
                             let f = self.app(xs[3], a);
-                            let r = self.apps(f, &xs[pos + 1..]);
-                            self.core(r)
+                            Ok(Some(self.apps(f, &xs[pos + 1..])))
                         } else {
-                            Ok(t)
+                            Ok(None)
                         }
                     }
-                    _ => Ok(t),
+                    _ => Ok(None),
                 }
             }
             Lam(..) | Let(..) | LetDef(..) | Proj(..) => {
@@ -109,22 +133,18 @@ impl Check<'_> {
                     match self.node(f) {
                         Lam(_, s) if s.0 & ABS == 0 => {
                             let env = self.extend(s.1, x, s.0);
-                            let y = self.apply_source(s.0, env, &xs[i + 1..])?;
-                            return self.core(y);
+                            return self.apply_source(s.0, env, &xs[i + 1..]).map(Some);
                         }
                         Lam(_, s) => f = self.inst(s, x)?,
                         _ => {
                             let r = self.apps(f, &xs[i..]);
-                            if r == t {
-                                return Ok(t);
-                            }
-                            return self.core(r);
+                            return Ok((r != t).then_some(r));
                         }
                     }
                 }
-                self.core(f)
+                Ok(Some(f))
             }
-            _ => Ok(t),
+            _ => Ok(None),
         }
     }
     pub(super) fn structure(&self, n: Name) -> Option<(Name, u32)> {
@@ -135,11 +155,11 @@ impl Check<'_> {
         let ctor = info.ctors[0];
         Some((ctor, self.p.ctor(ctor)?.fields))
     }
-    fn iota(&mut self, t: V, d: Decl, r: &Rec, us: List) -> R<V> {
+    fn iota(&mut self, t: V, d: Decl, r: &Rec, us: List) -> R<Option<V>> {
         let xs = self.args(t);
         let pos = r.major();
         if pos >= xs.len() {
-            return Ok(t);
+            return Ok(None);
         }
         let item = xs[pos];
         // Eta for nonrecursive, unindexed structures permits reducing an
@@ -211,14 +231,14 @@ impl Check<'_> {
             major = self.whnf(item)?;
         }
         let Const(k, _) = self.node(self.head(major)) else {
-            return Ok(t);
+            return Ok(None);
         };
         let Some(rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
-            return Ok(t);
+            return Ok(None);
         };
         let fields = self.args(major);
         let Some(start) = fields.len().checked_sub(rule.fields as usize) else {
-            return Ok(t);
+            return Ok(None);
         };
         self.apply_rule(
             rule,
@@ -308,5 +328,70 @@ impl Check<'_> {
         }
         self.h.memo[t as usize].wh = v;
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deep_recursor_does_not_consume_a_frame_per_step() {
+        on_worker_stack(|| {
+            let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+            let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+            let naturals = compute::Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = p.decls.len() as u32;
+            let nat = c.v(Const(c.prim.nat, 0));
+            let x = c.local(nat);
+            let y = c.local(nat);
+            let motive = c.abstract_lam(x, nat);
+            let step = c.lams(&[x, y], y);
+            let levels = c.h.levels.lists.intern(&[1]);
+            let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+            let n = c.v(Small(70_000));
+            let t = c.apps(rec, &[motive, x, step, n]);
+            assert_eq!(c.core(t).unwrap(), x);
+            assert_eq!(c.depth, 0);
+            let k = c.v(Small(35_000));
+            let mid = c.apps(rec, &[motive, x, step, k]);
+            assert_eq!(c.h.memo[mid as usize].core, x);
+        });
+    }
+
+    #[test]
+    fn a_repeating_head_is_not_a_completed_reduction() {
+        let p = Program::default();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        // A synthetic beta loop exercises the reduction machine directly.
+        let ty = c.v(Sort(0));
+        let x = c.local(ty);
+        let body = c.app(x, x);
+        let f = c.abstract_lam(x, body);
+        let t = c.app(f, f);
+        c.budget = 256;
+        let err = c.core(t).unwrap_err();
+        assert!(err.to_string().contains("cyclic head reduction"));
+        assert_eq!(c.h.memo[t as usize].core, 0);
+    }
+
+    #[test]
+    fn interrupted_head_reduction_does_not_publish_partial_results() {
+        let p = Program::default();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        let ty = c.v(Sort(1));
+        let original = c.v(Sort(0));
+        let mut t = original;
+        for _ in 0..32 {
+            t = c.v(LetDef(ty, t));
+        }
+        c.budget = 16;
+        assert!(c.core(t).is_err());
+        assert!(c.h.memo.iter().all(|m| m.core == 0));
+        c.budget = u64::MAX;
+        assert_eq!(c.core(t).unwrap(), original);
     }
 }
