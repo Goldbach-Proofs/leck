@@ -821,35 +821,37 @@ mod tests {
 
     #[test]
     fn open_arithmetic_does_not_expand_a_large_common_operand() {
-        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
-        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
-        let naturals = compute::Naturals::default();
-        let mut c = Check::for_test(&p, &naturals);
-        c.limit = p.decls.len() as u32;
-        let nat = c.v(Const(c.prim.nat, 0));
-        let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
-        let x = c.local(nat);
-        let y = c.local(nat);
-        let motive = c.abstract_lam(x, nat);
-        let step = c.lams(&[x, y], y);
-        let levels = c.h.levels.lists.intern(&[1]);
-        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
-        // Make the comparison outlast a speculative congruence probe.
-        let count = c.v(Small(8192));
-        let delayed = c.apps(rec, &[motive, x, step, count]);
-        let n = c.v(Small(131_072));
-        let left = c.apps(add, &[delayed, n]);
-        let right = c.apps(add, &[x, n]);
-        assert!(c.eq(left, right).unwrap());
-        assert!(c.steps < 100_000, "expanded the common addend");
-        let one = c.v(Small(1));
-        let two = c.v(Small(2));
-        let first = c.apps(add, &[x, one]);
-        let twice = c.apps(add, &[first, one]);
-        let direct = c.apps(add, &[x, two]);
-        let other = c.apps(add, &[y, two]);
-        assert!(c.eq(twice, direct).unwrap());
-        assert!(!c.eq(direct, other).unwrap());
+        on_worker_stack(|| {
+            let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+            let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+            let naturals = compute::Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = p.decls.len() as u32;
+            let nat = c.v(Const(c.prim.nat, 0));
+            let add = c.v(Const(p.names.lookup("Nat.add").unwrap(), 0));
+            let x = c.local(nat);
+            let y = c.local(nat);
+            let motive = c.abstract_lam(x, nat);
+            let step = c.lams(&[x, y], y);
+            let levels = c.h.levels.lists.intern(&[1]);
+            let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+            // Make the comparison outlast a speculative congruence probe.
+            let count = c.v(Small(8192));
+            let delayed = c.apps(rec, &[motive, x, step, count]);
+            let n = c.v(Small(131_072));
+            let left = c.apps(add, &[delayed, n]);
+            let right = c.apps(add, &[x, n]);
+            assert!(c.eq(left, right).unwrap());
+            assert!(c.steps < 100_000, "expanded the common addend");
+            let one = c.v(Small(1));
+            let two = c.v(Small(2));
+            let first = c.apps(add, &[x, one]);
+            let twice = c.apps(add, &[first, one]);
+            let direct = c.apps(add, &[x, two]);
+            let other = c.apps(add, &[y, two]);
+            assert!(c.eq(twice, direct).unwrap());
+            assert!(!c.eq(direct, other).unwrap());
+        });
     }
 
     #[test]
