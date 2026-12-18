@@ -8,8 +8,22 @@ use super::{
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const MIN_BYTES: usize = 16 << 10;
+const DEFAULT_BYTES: u64 = 24 << 30;
 type Key = u64;
 pub(super) type Shared = Option<Arc<Mutex<Pool>>>;
+
+fn budget_bytes(value: Option<&std::ffi::OsStr>) -> R<usize> {
+    let Some(s) = value else {
+        // A 32-bit process cannot reach this threshold.
+        return Ok(usize::try_from(DEFAULT_BYTES).unwrap_or(0));
+    };
+    s.to_str()
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|n| n.checked_mul(1 << 20))
+        .ok_or_else(|| {
+            Error::unsupported("LECK_KERNEL_BIGINT_MIB must be a nonnegative integer in MiB")
+        })
+}
 
 pub(super) fn configured() -> R<Shared> {
     // All module lanes are threads of this process. Do not multiply the
@@ -17,18 +31,7 @@ pub(super) fn configured() -> R<Shared> {
     static BUDGET: OnceLock<R<Shared>> = OnceLock::new();
     BUDGET
         .get_or_init(|| {
-            let Some(s) = std::env::var_os("LECK_KERNEL_BIGINT_MIB") else {
-                return Ok(None);
-            };
-            let bytes = s
-                .to_str()
-                .and_then(|s| s.parse::<usize>().ok())
-                .and_then(|n| n.checked_mul(1 << 20))
-                .ok_or_else(|| {
-                    Error::unsupported(
-                        "LECK_KERNEL_BIGINT_MIB must be a nonnegative integer in MiB",
-                    )
-                })?;
+            let bytes = budget_bytes(std::env::var_os("LECK_KERNEL_BIGINT_MIB").as_deref())?;
             Ok((bytes != 0).then(|| Pool::new(bytes)))
         })
         .clone()
@@ -425,6 +428,19 @@ impl Check<'_> {
 mod tests {
     use super::super::primitive::Op::*;
     use super::*;
+
+    #[test]
+    fn default_budget_and_explicit_overrides() {
+        let default = budget_bytes(None).unwrap();
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(default, 24_576 * (1 << 20));
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(default, 0);
+        assert_eq!(budget_bytes(Some("0".as_ref())).unwrap(), 0);
+        assert_eq!(budget_bytes(Some("8".as_ref())).unwrap(), 8 << 20);
+        assert!(budget_bytes(Some("".as_ref())).is_err());
+        assert!(budget_bytes(Some(usize::MAX.to_string().as_ref())).is_err());
+    }
 
     fn checker<'a>(
         p: &'a Program,

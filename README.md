@@ -120,7 +120,7 @@ LECK_KERNEL=hybrid leck verify +Diamond.Main -j4 -t4 --json
 
 `--jobs` runs independent modules in parallel. `--threads-per-module` replays independent declaration groups within one module on either kernel. [Hybrid replay](docs/independent-kernel.md#hybrid-replay) starts with Rust. On a checker depth limit, Leck retries just that module once with a single official Lean thread and records which kernel checked each module.
 
-For proofs that compute large natural numbers, the Rust kernel can [share a memory budget](docs/independent-kernel.md#budget-for-computed-naturals) across all replay threads. Set `LECK_KERNEL_BIGINT_MIB=8192` for an 8 GiB target.
+The Rust kernel [shares a 24 GiB soft budget for computed natural numbers](docs/independent-kernel.md#budget-for-computed-naturals) across all replay threads in a process. Set `LECK_KERNEL_BIGINT_MIB=8192` for 8 GiB or `0` to disable eviction. Total process memory can exceed this budget.
 
 If Rust replay reports `checker recursion depth`, see [adjusting replay depth](docs/independent-kernel.md#replay-depth) before raising `LECK_KERNEL_MAX_REC_DEPTH`.
 

@@ -310,9 +310,10 @@ deeply nested proofs.
 ### Budget for computed naturals
 
 When several declarations evaluate large arithmetic expressions at once,
-their intermediate values can outlive the operations that used them. Give
-the Rust kernel a shared budget in MiB to trade some recomputation for
-lower peak memory.
+their intermediate values can outlive the operations that used them. The
+Rust kernel defaults to a **24 GiB soft budget** (24,576 MiB) for computed
+natural numbers per process. It allocates memory on demand. Set
+`LECK_KERNEL_BIGINT_MIB` to adjust the budget or use `0` to disable eviction.
 
 ```sh
 LECK_KERNEL=independent LECK_KERNEL_BIGINT_MIB=8192 \
@@ -325,7 +326,7 @@ LECK_KERNEL_BIGINT_MIB=8192 LECK_KERNEL_STATS=1 \
 The 8 GiB in these examples applies once per Rust process, including all
 concurrent modules and declaration workers. Each separate invocation gets
 its own budget. A long-lived host reads the setting on its first nonempty
-Rust replay. Leave it unset or use `0` to disable eviction. The setting
+Rust replay. The setting
 does not change verification keys or the requested thread count.
 
 The kernel tracks the digit buffers of computed naturals, including live
