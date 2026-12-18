@@ -161,10 +161,21 @@ impl Machine<'_> {
         self.calls = calls;
         let mut i = 1;
         let mut traced_keys = false;
-        loop {
+        let mut ceiling = None;
+        let byte_target = loop {
             if i == live.len() {
+                if let Some(limit) = ceiling {
+                    break limit;
+                }
                 if traced_keys {
-                    break;
+                    // Spend at most half the remaining allocation allowance
+                    // on cached scalars. Do not increase the next GC limit.
+                    let headroom = if live.len() > 1 << 20 { 192 } else { 80 };
+                    let extra = bytes.clamp(headroom << 20, 384 << 20);
+                    ceiling = Some(bytes + extra);
+                    let room = if bytes > 1 << 20 { extra / 2 } else { 0 };
+                    self.sharing.retain_flat(old, &mut live, &self.wide, room);
+                    continue;
                 }
                 // Decide which keys survived before tracing any cached value.
                 self.sharing.trace(old, &mut live, bytes);
@@ -222,7 +233,7 @@ impl Machine<'_> {
             }
             live[i] = node;
             i += 1
-        }
+        };
         // Function updates are weak. If no caller can use a thunk again,
         // its pending update must not keep its former environment alive.
         for t in &mut self.args.functions {
@@ -243,8 +254,7 @@ impl Machine<'_> {
         self.big_bytes = bytes;
         self.charged.get_mut().set(bytes);
         self.expanded.set(0);
-        let headroom = if self.cells.len() > 1 << 20 { 192 } else { 80 };
-        self.byte_target = bytes + bytes.clamp(headroom << 20, 384 << 20);
+        self.byte_target = byte_target;
         self.gc_count += 1;
         Some(())
     }

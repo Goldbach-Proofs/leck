@@ -45,7 +45,7 @@ impl Entry {
 pub(super) struct Sharing {
     #[cfg(test)]
     disabled: bool,
-    young: Map<Key, T>,
+    young: Map<Key, Entry>,
     words: usize,
     // A separate generation bounds the number of keys visited during GC.
     aged: Map<Key, Entry>,
@@ -57,7 +57,6 @@ pub(super) struct Sharing {
 
 impl Sharing {
     pub(super) fn trace(&mut self, old: &mut [Cell], live: &mut Vec<Cell>, bytes: usize) {
-        self.young.clear();
         self.words = self.captured.keys().map(|k| k.len()).sum();
         if self.aged.is_empty() {
             return;
@@ -89,6 +88,58 @@ impl Sharing {
         self.aged = kept;
     }
 
+    // Only retain a repeated computation with a closed, immediate key
+    // and a finished, flat result. It cannot hold an environment or a
+    // pending update alive. Always decide eligibility of aged keys first.
+    pub(super) fn retain_flat(
+        &mut self,
+        old: &mut [Cell],
+        live: &mut Vec<Cell>,
+        wide: &[Option<Wide>],
+        mut room: usize,
+    ) {
+        if room == 0 {
+            self.young.clear();
+            return;
+        }
+        // Leave space for the next working set even when the values
+        // are tiny or many different calls returned the same number.
+        let mut slots = AGED_ENTRIES;
+        self.young.retain(|key, entry| {
+            if slots == 0 || self.words + key.len() > KEY_WORDS / 2 {
+                return false;
+            }
+            if !entry.reused || entry.result & KIND != 0 || key[1..].iter().any(|&v| v & KIND == 0)
+            {
+                return false;
+            }
+            let mut r = entry.result;
+            if let Cell::Alias(x) = old[r as usize] {
+                r = x;
+            }
+            if r & KIND != 0 {
+                return false;
+            }
+            entry.result = match old[r as usize] {
+                Cell::Moved(id) if matches!(live[id as usize], Cell::Big(..)) => id,
+                Cell::Big(k) if k & ABS == 0 => {
+                    let Some(value) = &wide[k as usize] else {
+                        return false;
+                    };
+                    let Some(left) = room.checked_sub(value.bytes()) else {
+                        return false;
+                    };
+                    room = left;
+                    gc::forward(old, live, &mut r);
+                    r
+                }
+                _ => return false,
+            };
+            slots -= 1;
+            self.words += key.len();
+            true
+        });
+    }
     pub(super) fn end_collection(&mut self, live: usize) {
         self.survivors = live;
     }
@@ -227,8 +278,8 @@ impl Machine<'_> {
         if capture && let Some(entry) = self.sharing.captured.get_mut(&key) {
             return entry.get(&self.cells);
         }
-        if let Some(&t) = self.sharing.young.get(&key) {
-            return (!matches!(self.cells[t as usize], Cell::Busy)).then_some(t);
+        if let Some(entry) = self.sharing.young.get_mut(&key) {
+            return entry.get(&self.cells);
         }
         if old && let Some(entry) = self.sharing.aged.get_mut(&key) {
             return entry.get(&self.cells);
@@ -261,7 +312,7 @@ impl Machine<'_> {
         if keep {
             self.sharing.aged.insert(key, Entry::new(t));
         } else {
-            self.sharing.young.insert(key, t);
+            self.sharing.young.insert(key, Entry::new(t));
         }
         (!ENTERING).then_some(t)
     }
@@ -597,7 +648,7 @@ mod tests {
                 assert_eq!(pending, original);
             }
             assert_eq!(m.sharing.young.len(), 2);
-            assert!(m.sharing.young.values().all(|&t| t == pending));
+            assert!(m.sharing.young.values().all(|t| t.result == pending));
             assert_eq!(m.update, 0);
             let answer = m.branch_answer().unwrap();
             assert!(m.run(answer, &mut Args::new(), false) == Some(Scalar::Number(12)));
@@ -642,6 +693,94 @@ mod tests {
         assert!(m.sharing.aged.is_empty());
         assert_eq!(m.sharing.words, 0);
         assert_eq!(m.cells.len(), 2);
+    }
+
+    #[test]
+    fn repeated_wide_answers_survive_collection_without_a_larger_heap_allowance() {
+        // Three parameters bypass the separate unary and binary call cache.
+        // Only the base and exponent contribute to the result.
+        let p = difference(3, &[1, 0]);
+        let naturals = Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.prim.ops.insert(1, Op::Pow);
+        c.limit = 2;
+        let mut m = Machine::new(&c);
+        let mut reference = Machine::new(&c);
+        reference.sharing.disabled = true;
+        let mut run = |m: &mut Machine<'_>, a, b, unused| {
+            let args = [NUM | b, NUM | a, NUM | unused];
+            reference.args.extend(args);
+            let expected = reference.run(SYM | 2, &mut Args::new(), false);
+            assert!(matches!(expected, Some(Scalar::Big(_))));
+            let before = m.fuel;
+            m.args.extend(args);
+            assert!(m.run(SYM | 2, &mut Args::new(), false) == expected);
+            m.fuel - before
+        };
+        m.alloc(Cell::Wide(99));
+        let cold = run(&mut m, 3, 257, 11);
+        assert!(run(&mut m, 3, 257, 12) < cold);
+        assert_eq!(run(&mut m, 5, 257, 12), cold);
+        assert!(m.calls.is_empty());
+        let mut root = Atom(m.bigint(BigUint::ONE << (1usize << 23)).unwrap());
+        let mut other = Machine::new(&c);
+        let mut same = Atom(other.bigint(BigUint::ONE << (1usize << 23)).unwrap());
+        for _ in 0..3 {
+            m.collect(&mut root).unwrap();
+            other.collect(&mut same).unwrap();
+            assert_eq!(m.byte_target, other.byte_target);
+            assert_eq!(m.sharing.young.len(), 1);
+            assert_eq!(m.sharing.words, 3);
+            assert!(run(&mut m, 3, 257, 42) < cold);
+            assert_eq!(run(&mut m, 5, 257, 42), cold);
+            assert_eq!(run(&mut m, 3, 258, 42), cold);
+        }
+        m.collect(&mut Atom(NUM)).unwrap();
+        assert!(m.sharing.young.is_empty());
+        assert_eq!(run(&mut m, 3, 257, 11), cold);
+    }
+
+    #[test]
+    fn retaining_wide_answers_never_traces_a_heap_key_or_an_unfinished_value() {
+        let naturals = Naturals::default();
+        let p = Program::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        let n = m.bigint(BigUint::ONE << 4096usize).unwrap();
+        let alias = m.alloc(Cell::Alias(n));
+        let suspended = m.alloc(Cell::Thunk(0, n));
+        let pending = m.alloc(Cell::Busy);
+        let value = m.alloc(Cell::Alias(NUM | 2));
+        let other = m.bigint(BigUint::ONE << 8192usize).unwrap();
+        for (arg, result) in [
+            (n, n),
+            (NUM, pending),
+            (NUM | 1, suspended),
+            (NUM | 2, value),
+            (NUM | 3, other),
+            (NUM | 4, alias),
+            (NUM | 5, n),
+        ] {
+            m.sharing.young.insert(
+                Key::from_slice(&[1, arg]),
+                Entry {
+                    result,
+                    reused: true,
+                },
+            );
+        }
+        let mut live = vec![Cell::Empty];
+        let room = m.wide[0].as_ref().unwrap().bytes();
+        m.sharing
+            .retain_flat(&mut m.cells, &mut live, &m.wide, room);
+        assert_eq!(live.len(), 2);
+        assert_eq!(m.sharing.young.len(), 2);
+        for k in [4, 5] {
+            assert_eq!(m.sharing.young[&Key::from_slice(&[1, NUM | k])].result, 1);
+        }
+        assert_eq!(m.sharing.words, 4);
+        assert!(matches!(m.cells[pending as usize], Cell::Busy));
+        assert!(matches!(m.cells[suspended as usize], Cell::Thunk(..)));
     }
 
     #[test]
