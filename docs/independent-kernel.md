@@ -31,6 +31,12 @@ fallback to a different checker. Lean still prepares propositions, matches the
 theorem and runs policies. The worker, toolchain, foundations and trusted
 artifact store remain part of the trust boundary.
 
+The worker numbers expression nodes as it visits them. References to the
+same node share an ID within one stream. Two modules can contain separate
+copies of the same expression, so Rust may receive two IDs for equal terms.
+This avoids a structural comparison on each visit to a shared subterm.
+The stream contains no memory addresses. Rust still checks conversion.
+
 The two backends use distinct replay keys. `--fresh` rechecks the selected
 module and allows verified imports to be reused. Start with an empty
 `--artifact-dir` to measure a cold run. Use a new store when experimenting
@@ -103,11 +109,12 @@ Exchanging `x` and `y` can change the result and requires a separate entry.
 Stored closures follow the same rule, including across binder batches.
 The evaluator uses a sparse set for distant variables.
 
-Before an argument is demanded, it may never need to run. The evaluator
-can share it by already available immediate values or a single captured
-field. It skips building a key from multiple bindings that still include
-heap references. Once the definition is called, the body can use the
-identities of all its heap inputs regardless of their number or order.
+An argument may never be demanded. The evaluator can share a suspended
+argument by immediate values or a single captured field. For multiple
+bindings, each heap input must have survived a collection. For example,
+two iterations can share a table built from the same pair of records
+without evaluating the table to look it up. Once a definition is called,
+the body can use all of its heap inputs regardless of their age or order.
 A constructor that just wraps existing slots can use the fields directly
 without another lookup. An application with pending arguments cannot
 publish the caller's answer under the partially applied function.
@@ -116,11 +123,16 @@ Inputs can be small values or identities in the current evaluation. The
 evaluator never forces an argument to construct a key. When a live table
 is indexed by a known primitive operation, `f x y 5` and `f x y (k - j)`
 can share a result if `k` and `j` already hold 9 and 4. Most entries expire
-at collection. Up to 256 entries can survive if all referenced heap inputs
-remain live independently of the cached results. The two generations share
-a 1 MiB budget for key data per evaluator. This excludes map overhead and
-the values themselves. A miss or a full table leaves the original
-computation to run normally.
+at collection. The collector traces up to 512 captured thunks and their
+bindings as roots. Up to 4,096 additional answers can survive if all
+referenced heap inputs remain live independently of those answers. The
+collector discards dead keys before measuring pressure. Otherwise a batch
+of temporary arguments could evict a shared table between two lookups.
+Under pressure it gives recently reused entries a second chance.
+
+All three sets share a 1 MiB budget for key data per evaluator. This
+excludes map overhead and the values themselves. A miss or a full table
+leaves the original computation to run normally.
 
 Tail calls can share one pending result. A branch that exposes an exact
 large integer can still reuse an answer after the guard runs. The evaluator

@@ -80,6 +80,32 @@ def large_numeral_imports(tmp):
     assert set(states(run(project, store, "+Diamond.UseHuge", env=env)).values()) == {"reused"}
 
 
+def independent_expression_copies(tmp):
+    """Conversion must work across separately allocated copies in two imports."""
+    project = tmp / "separate-nodes"
+    shutil.copytree(FIXTURE, project)
+    for name in ("One", "Two"):
+        (project / f"Diamond/Copy{name}.lean").write_text(
+            f"def copy{name} (n : Nat) := fun m : Nat => (n + m, n + m + 1)\n"
+        )
+    (project / "Diamond/Compare.lean").write_text(
+        "import Diamond.CopyOne\nimport Diamond.CopyTwo\n"
+        "theorem sameCopy (n : Nat) : copyOne n = copyTwo n := rfl\n"
+        "theorem differentFields : (copyOne 3 4).1 ≠ (copyTwo 3 4).2 := by decide +kernel\n",
+        encoding="utf-8",
+    )
+    for kernel in ("official", "independent"):
+        args = ["+Diamond.Compare", "-j2", "-t2", "--fresh"]
+        if kernel == "independent":
+            args.append("--no-build")
+        report = run(project, tmp / f"copies-{kernel}", *args, env=dict(os.environ, LECK_KERNEL=kernel))
+        assert states(report) == {
+            "Diamond.CopyOne": "replayed",
+            "Diamond.CopyTwo": "replayed",
+            "Diamond.Compare": "replayed",
+        }, report
+
+
 def local_definitions(tmp):
     """Replay the same compiled lets in both kernels with separate empty stores."""
     project = tmp / "local-definitions"
@@ -360,6 +386,8 @@ def main(tmp):
     print("split import visibility and interrupted writer recovery passed", flush=True)
     large_numeral_imports(tmp)
     print("large imported numerals and replay reuse passed", flush=True)
+    independent_expression_copies(tmp)
+    print("separately compiled copies agree across kernels", flush=True)
     local_definitions(tmp)
     print("symbolic and demanded local definitions agree across kernels", flush=True)
 

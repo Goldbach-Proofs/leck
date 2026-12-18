@@ -13,7 +13,10 @@ open Lean
 private structure Encoding where
   names : Std.HashMap Name Nat := {}
   levels : Std.HashMap Level Nat := {}
-  terms : Std.HashMap Expr Nat := {}
+  -- Serialize the DAG already in memory. Each key holds its Expr alive
+  -- until the frame ends. Equal terms from different allocations may get
+  -- distinct IDs. Only the traversal IDs cross the wire, never addresses.
+  terms : Std.HashMap Lean.Meta.Sym.ExprPtr Nat := {}
   pending : Array Name := #[]
   seen : NameSet := {}
   buffer : ByteArray := .empty
@@ -134,7 +137,7 @@ private partial def levelId (u : Level) : Emit Nat := do
   xs.foldl (fun a i => word a i.toUInt32) (word b xs.length.toUInt32)
 
 private partial def termId (e : Expr) : Emit Nat := do
-  if let some i := (← get).terms[e]? then return i
+  if let some i := (← get).terms[Lean.Meta.Sym.ExprPtr.mk e]? then return i
   match e with
   | .mvar .. | .fvar .. => throw <| IO.userError "open term in a compiled declaration"
   | .mdata _ body => return ← termId body
@@ -187,7 +190,7 @@ private partial def termId (e : Expr) : Emit Nat := do
     if i >= 2^32 then throw <| IO.userError "projection exceeds the wire format"
     append fun buf => word (pair (buf.push 25) a i) b.toUInt32
   let id := (← get).terms.size
-  modify fun s => {s with terms := s.terms.insert e id}
+  modify fun s => {s with terms := s.terms.insert ⟨e⟩ id}
   return id
 
 private def references (names : List Name) : Emit (List Nat) :=
