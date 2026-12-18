@@ -266,6 +266,23 @@ fn request(a: &Args, output: Option<PathBuf>) -> Result<VerifyRequest> {
         worker: None,
     })
 }
+fn print_replay_policy(report: &Report) {
+    if report.kernel != Some(leck::Kernel::Hybrid) {
+        return;
+    }
+    println!("Replay policy: hybrid");
+    for module in &report.modules {
+        if let Some(leck::HybridReplay::Official { independent_reason }) = &module.hybrid {
+            let action = if module.state == State::Reused {
+                "cached official replay"
+            } else {
+                "official retry"
+            };
+            eprintln!("{}: {action} after {independent_reason}", module.name);
+        }
+    }
+}
+
 fn verify(args: VerifyArgs) -> ExitCode {
     let report =
         match request(&args.input, args.output).and_then(|r| Ok((r, leck::Kernel::from_env()?))) {
@@ -278,6 +295,7 @@ fn verify(args: VerifyArgs) -> ExitCode {
             serde_json::to_string(&report).expect("serializable verification report")
         );
     } else {
+        print_replay_policy(&report);
         for m in &report.modules {
             println!("{:?}  {}  {} ms", m.state, m.name, m.duration_ms);
             if let Some(reason) = &m.reason {
@@ -463,6 +481,7 @@ fn query(
             serde_json::to_string(&report).expect("serializable theorem report")
         );
     } else {
+        print_replay_policy(&report.verification);
         if let Some(ty) = &report.ty {
             println!("{} : {ty}", report.theorem);
         }

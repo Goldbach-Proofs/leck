@@ -4,6 +4,36 @@ A fast path can reach the right answer and still make a proof impractical
 to check. Look for repeated work and retained memory on individual proofs,
 even when the benchmark average improves.
 
+## Acceptance criteria
+
+Two failures block acceptance regardless of speed or coverage.
+
+- **Zero false accepts.** A single invalid proof accepted by the checker
+  blocks release. Reproduce any disagreement against the same compiled input
+  and pinned Lean version. Keep negative cases in the regression suite.
+- **Zero crashes and OOMs.** Count panics (including caught panics), stack
+  overflows, aborts and out-of-memory kills, even if a later run succeeds.
+  A checker limit may return a clean `incomplete` (exit 2). An exit code
+  alone does not distinguish a limit from a failed worker. Check process
+  status, diagnostics and memory events.
+
+Evaluate three properties separately once these conditions hold.
+
+1. **Independent coverage.** Target at least 99.9% on both real community
+   modules and Arena positive inputs. Use a fixed manifest of distinct,
+   known-valid inputs and a clean Rust store. Report verified / total for
+   each corpus. Keep refusals, incomplete checks and untested inputs visible.
+   A successful official retry never counts as a Rust success. Report
+   negative controls separately.
+2. **Speed.** Aim to beat official replay across shallow declarations,
+   large integer and reflection workloads, and single- and multi-threaded
+   runs. Compare paired times, tail latencies and the worst regressions
+   under the same resource limits. Include the cost of failed attempts.
+3. **Memory.** Minimize peak RSS. Measure the whole process tree or cgroup
+   as well as individual workers. Exercise increasing concurrency and long
+   sequences in a single session. Track retained memory after each task.
+   A per-worker snapshot cannot establish a bound on total peak usage.
+
 ## Preserve sharing
 
 Prefer fixing how the evaluator shares work over recognizing a particular

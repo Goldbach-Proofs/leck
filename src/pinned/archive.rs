@@ -290,6 +290,11 @@ impl PinnedImports {
                 r.module
             );
             let mut report = module_report(&r.module, State::Reused, None);
+            ensure!(
+                r.hybrid.is_some() == (kernel == crate::Kernel::Hybrid),
+                "snapshot replay policy mismatch"
+            );
+            report.hybrid = r.hybrid.clone();
             report.key = Some(r.key.clone());
             by_name.insert(r.module.clone(), nodes.len());
             modules.push(report);
@@ -302,6 +307,7 @@ impl PinnedImports {
             "snapshot contains no matching roots"
         );
         let report = Report {
+            kernel: (kernel == crate::Kernel::Hybrid).then_some(kernel),
             outcome: Outcome::Verified,
             targets: archive.targets.clone(),
             modules,

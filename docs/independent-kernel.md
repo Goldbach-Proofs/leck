@@ -37,7 +37,7 @@ copies of the same expression, so Rust may receive two IDs for equal terms.
 This avoids a structural comparison on each visit to a shared subterm.
 The stream contains no memory addresses. Rust still checks conversion.
 
-The two backends use distinct replay keys. `--fresh` rechecks the selected
+Each replay policy uses distinct replay keys. `--fresh` rechecks the selected
 module and allows verified imports to be reused. Start with an empty
 `--artifact-dir` to measure a cold run. Use a new store when experimenting
 with changes to the verifier.
@@ -238,6 +238,46 @@ To review a new round, download [results.json](https://arena.lean-lang.org/resul
 and run `python3 scripts/arena/inputs.py --pin results.json`. Review the
 upstream revision and input changes, update the suite counts and run all
 groups before committing.
+
+## Hybrid replay
+
+For a judge that accepts either kernel, opt in per invocation.
+
+```sh
+LECK_KERNEL=hybrid leck verify +Main -j4 -t4 --progress jsonl --json
+```
+
+The SDK equivalent is `Kernel::Hybrid.verify(request)` or
+`Session::new_with_kernel(config, Kernel::Hybrid)`. The default remains
+`official`. Use `independent` to measure standalone Rust coverage.
+The standalone `leck-kernel` binary always checks independently.
+
+In the example, up to four modules run concurrently with four Rust threads
+per module. If Rust reaches a checker depth limit, Leck retires that worker
+and replays the entire affected module once in a fresh official worker with
+one thread. It uses the same compiled input and verified dependencies.
+Other lanes can continue. Only one official retry runs at a time per Leck
+process. The next module starts on Rust again. For `match` and `inspect`,
+the worker that completed replay supplies the checked environment.
+
+Rejections, malformed inputs, invalid settings, worker failures and other
+infrastructure errors never trigger the retry. Neither do goal mismatches
+or policy decisions. A failed retry produces no new successful record.
+Set an external memory limit for the whole job. Serial retries reduce
+concurrency but a single proof can still require substantial memory.
+
+Hybrid JSON reports include `"kernel": "hybrid"`. Each checked or reused
+module carries its own provenance in `modules[].hybrid`. For example,
+a module completed by Rust has `{"kernel":"independent"}`. After a retry,
+the kernel is `official` and `independent_reason` contains the Rust
+diagnostic. A module checked by Rust can depend on an officially checked
+import. Inspect the whole report when accounting for these cases.
+
+`replay_count` includes both attempts. A cache hit reports zero attempts
+and preserves the recorded kernel. JSONL progress emits `kernel_fallback`
+when a retry is requested and includes provenance in `module_done`.
+The hybrid cache is separate from both strict modes, even on a run where
+every module finished on Rust.
 
 ## Replay depth
 

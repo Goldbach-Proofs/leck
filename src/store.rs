@@ -41,6 +41,8 @@ pub(crate) struct Record {
     pub object: String,
     pub bytes: u64,
     pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<crate::HybridReplay>,
 }
 
 pub(crate) struct Store {
@@ -184,7 +186,7 @@ impl Store {
             .flatten()
             .map(|r| r.object);
         if current == snapshot.previous {
-            self.publish_prepared(object, name, key, vec![])?;
+            self.publish_prepared(object, name, key, vec![], None)?;
         }
         Ok(lock.wait_ms)
     }
@@ -200,7 +202,7 @@ impl Store {
         key: &str,
         dependencies: Vec<String>,
     ) -> Result<Record> {
-        self.publish_prepared(self.prepare_object(source)?, name, key, dependencies)
+        self.publish_prepared(self.prepare_object(source)?, name, key, dependencies, None)
     }
 
     pub fn prepare_object(&self, source: TempPath) -> Result<PreparedObject> {
@@ -221,6 +223,7 @@ impl Store {
         name: &str,
         key: &str,
         dependencies: Vec<String>,
+        hybrid: Option<crate::HybridReplay>,
     ) -> Result<Record> {
         let PreparedObject { file, digest, size } = object;
         let dest = self.object(&digest);
@@ -234,6 +237,7 @@ impl Store {
             object: digest,
             bytes: size,
             dependencies,
+            hybrid,
         };
         write_record(&self.path(key), &record)?;
         Ok(record)
@@ -357,6 +361,7 @@ mod tests {
             object: "../outside".into(),
             bytes: 0,
             dependencies: vec![],
+            hybrid: None,
         };
         write_record(&store.path(&key), &record)?;
         assert!(store.lookup(&key, "M", &[]).is_err());

@@ -211,6 +211,9 @@ pub(crate) struct Reply {
     pub state: String,
     #[serde(skip)]
     pub replay_count: usize,
+    // Only the coordinator's local Rust checker can authorize a retry.
+    #[serde(skip)]
+    pub replay_limit: bool,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
@@ -221,6 +224,21 @@ pub(crate) struct Reply {
     pub fields: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     githash: Option<String>,
+}
+
+impl Reply {
+    pub(crate) fn incomplete(reason: String, replay_count: usize) -> Self {
+        Self {
+            state: "incomplete".into(),
+            reason: Some(reason),
+            replay_count,
+            replay_limit: false,
+            spans: Vec::new(),
+            policy: Value::Null,
+            fields: Default::default(),
+            githash: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -249,6 +267,9 @@ pub(crate) struct Worker {
     pub pinned_imports: bool,
 }
 impl Worker {
+    pub(crate) fn kernel(&self) -> Kernel {
+        self.kernel
+    }
     pub fn resident_bytes(&self) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
@@ -274,6 +295,7 @@ impl Worker {
         kernel: Kernel,
         lazy_foundation: bool,
     ) -> Result<Self> {
+        let kernel = kernel.primary();
         let mut command = Command::new(path);
         inject_lean_dll_path(&mut command, Some(sysroot));
         #[cfg(target_os = "linux")]
@@ -359,15 +381,7 @@ impl Worker {
                     "kernel worker exited without a result ({:?})",
                     self.child.wait()?
                 );
-                return Ok(Reply {
-                    state: "incomplete".into(),
-                    reason: Some(reason),
-                    replay_count,
-                    spans: Vec::new(),
-                    policy: Value::Null,
-                    fields: Default::default(),
-                    githash: None,
-                });
+                return Ok(Reply::incomplete(reason, replay_count));
             }
             let mut reply: Reply =
                 serde_json::from_str(&line).context("invalid kernel worker reply")?;
@@ -395,6 +409,7 @@ impl Worker {
             }
             if self.kernel == Kernel::Independent {
                 if let Some(error) = failure {
+                    reply.replay_limit = error.is_replay_limit() && reply.state == "incomplete";
                     reply.state = if error.kind() == leck_kernel::ErrorKind::Invalid {
                         "rejected"
                     } else {
@@ -486,6 +501,18 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn worker_messages_cannot_authorize_a_retry() {
+        let reply: Reply = serde_json::from_value(serde_json::json!({
+            "state": "incomplete", "reason": "checker recursion depth",
+            "replay_limit": true, "replay_count": 1,
+        }))
+        .unwrap();
+        assert!(!reply.replay_limit);
+        assert_eq!(reply.replay_count, 0);
+        assert!(!Reply::incomplete("worker exited".into(), 1).replay_limit);
+    }
 
     #[derive(Default)]
     struct Pipe {

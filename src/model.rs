@@ -124,11 +124,22 @@ pub struct PolicyResult {
     pub state: PolicyState,
 }
 
+/// Provenance of a module under the opt-in hybrid policy, including cache hits.
+/// The kernel here checked this module. Dependencies have their own provenance.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kernel", rename_all = "lowercase")]
+pub enum HybridReplay {
+    Independent,
+    Official { independent_reason: String },
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ModuleReport {
     pub name: String,
     pub state: State,
     pub replay_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<HybridReplay>,
     pub duration_ms: u64,
     /// Milliseconds waiting for this module's cache key, across lookup and publication.
     pub lock_wait_ms: u64,
@@ -169,6 +180,9 @@ pub struct Timings {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// Present when an opt-in mixed replay policy was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<crate::Kernel>,
     pub outcome: Outcome,
     pub targets: Vec<String>,
     pub modules: Vec<ModuleReport>,
@@ -194,6 +208,7 @@ impl Report {
 
     pub fn incomplete(message: impl Into<String>) -> Self {
         Self {
+            kernel: None,
             outcome: Outcome::Incomplete,
             targets: Vec::new(),
             modules: Vec::new(),

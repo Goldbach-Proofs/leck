@@ -192,7 +192,7 @@ impl Levels {
             return Ok(r);
         }
         if self.depth[a as usize].max(self.depth[b as usize]) > 8192 {
-            return Err(Error::unsupported("universe comparison depth"));
+            return Err(Error::replay_limit("universe comparison depth"));
         }
         let r = match (self.nodes[a as usize], self.nodes[b as usize]) {
             (Level::Succ(x), Level::Succ(y)) => self.leq(x, y)?,
@@ -211,7 +211,7 @@ impl Levels {
         // One recursive frame per unresolved guard. This is a stack
         // bound, independent of how many branches have been checked.
         if known.len() > 512 {
-            return Err(Error::unsupported("universe case split depth"));
+            return Err(Error::replay_limit("universe case split depth"));
         }
         let mut need = 0;
         let mut left = Form::default();

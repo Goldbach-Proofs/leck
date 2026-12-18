@@ -181,10 +181,13 @@ pub struct TheoremReport {
 fn module_fields<S: serde::Serializer>(report: &Report, serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct Fields<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kernel: Option<crate::Kernel>,
         targets: &'a [String],
         modules: &'a [crate::ModuleReport],
     }
     Fields {
+        kernel: report.kernel,
         targets: &report.targets,
         modules: &report.modules,
     }
@@ -749,7 +752,16 @@ impl Session {
                 .and_then(Worker::resident_bytes)
                 .is_some_and(|bytes| bytes >= limit)
         });
-        if self.uses >= self.limits.max_requests || over_memory || self.lane_threads != threads {
+        let fallback = self
+            .lane
+            .exclusive()
+            .as_ref()
+            .is_some_and(|w| w.kernel() != self.kernel.primary());
+        if self.uses >= self.limits.max_requests
+            || over_memory
+            || self.lane_threads != threads
+            || fallback
+        {
             self.lane.exclusive().take();
             self.uses = 0;
         }

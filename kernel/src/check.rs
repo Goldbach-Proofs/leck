@@ -384,7 +384,15 @@ impl Program {
                     .join()
                     .unwrap_or_else(|_| Err(Error::internal("thread panicked".to_string())));
                 match result {
-                    Err(e) if first.is_none() => first = Some(e),
+                    // A retryable limit must never hide another thread's
+                    // rejection, panic or infrastructure error.
+                    Err(e)
+                        if first.as_ref().is_none_or(|prev: &Error| {
+                            prev.is_replay_limit() && !e.is_replay_limit()
+                        }) =>
+                    {
+                        first = Some(e)
+                    }
                     Ok(span) if span.count != 0 => spans.push(span),
                     _ => {}
                 }
@@ -661,7 +669,7 @@ impl Check<'_> {
         // Total CPU and memory belong to the caller's resource policy.
         // Keep the native stack guard separate from optional search budgets.
         if self.depth >= self.max_depth {
-            return Err(Error::unsupported(format!(
+            return Err(Error::replay_limit(format!(
                 "checker recursion depth {} reached ({DEPTH_SETTING})",
                 self.max_depth
             )));

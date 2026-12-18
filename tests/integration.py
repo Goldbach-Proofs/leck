@@ -106,17 +106,80 @@ def independent_expression_copies(tmp):
         }, report
 
 
+def hybrid_replay(tmp):
+    """A depth limit in the middle of a graph changes exactly one replay."""
+    project = tmp / "mixed-project"
+    store = tmp / "mixed-store"
+    shutil.copytree(FIXTURE, project)
+    src = project / "Diamond"
+    (src / "Tiny.lean").write_text("def tiny : Nat := 0\n")
+    (src / "Limit.lean").write_text("""import Diamond.Tiny
+def deep (x : Nat) := Nat.rec (motive := fun _ => Nat) (Nat.succ x)
+  (fun _ v => Nat.rec (motive := fun _ => Nat) 0 (fun k _ => Nat.succ k) v) 200
+theorem deepCheck (x : Nat) : deep x = Nat.succ x := Eq.refl _
+theorem hybridId (x : Nat) : x = x := Eq.refl _
+""", encoding="utf-8")
+    (src / "Top.lean").write_text("import Diamond.Limit\ntheorem topCheck : tiny = tiny := hybridId _\n")
+    env = dict(os.environ, LECK_KERNEL="hybrid", LECK_KERNEL_MAX_REC_DEPTH="128")
+    target, limit = "+Diamond.Top", "Diamond.Limit"
+    cold = subprocess.run([CLI, "verify", target, "-j1", "-t4", "--artifact-dir", store,
+                           "--json", "--progress", "jsonl"], cwd=project, env=env,
+                          text=True, capture_output=True)
+    assert cold.returncode == 0, (cold.stdout, cold.stderr)
+    report = json.loads(cold.stdout)
+    assert report["kernel"] == "hybrid" and report["outcome"] == "verified", report
+    events = [json.loads(s.removeprefix("@leck-progress ")) for s in cold.stderr.splitlines()
+              if s.startswith("@leck-progress ")]
+    assert [(e["module"], e["threads"]) for e in events if e["event"] == "kernel_fallback"] == [(limit, 1)], events
+    assert next(e for e in events if e["event"] == "plan")["threads"] == 4
+    assert {m["name"]: (m["hybrid"]["kernel"], m["replay_count"]) for m in report["modules"]} == {
+        "Diamond.Tiny": ("independent", 1), limit: ("official", 2), "Diamond.Top": ("independent", 1)
+    }, report
+    source = row(report, limit)["hybrid"]
+    assert "LECK_KERNEL_MAX_REC_DEPTH" in source["independent_reason"], source
+    opts = ["--no-build", "-j4", "-t4"]
+    warm = run(project, store, target, *opts, env=env)
+    for result in warm["modules"]:
+        assert result["state"] == "reused" and result["replay_count"] == 0, warm
+        assert result["hybrid"] == row(report, result["name"])["hybrid"], result
+
+    # Strict policies must do their own work, even with a complete hybrid cache.
+    for kernel, status in (("independent", 2), ("official", 0)):
+        strict = run(project, store, target, *opts, env=dict(env, LECK_KERNEL=kernel), status=status)
+        assert "kernel" not in strict and "hybrid" not in row(strict, limit), strict
+        assert row(strict, limit)["replay_count"] == 1, strict
+        assert row(strict, limit)["key"] != row(report, limit)["key"], strict
+
+    # Inspect the very environment that checked the module, then the cached copy.
+    goal = tmp / "expected.txt"
+    for text, status, code, count in [("∀ x : Nat, x = x", 0, "matched", 2),
+                                      ("False", 1, "goal_mismatch", 0)]:
+        goal.write_text(text, encoding="utf-8")
+        data = json.loads(command([CLI, "match", "+" + limit, "--theorem", "hybridId",
+                                   "--expect", goal, "--artifact-dir", store, "--json", *opts,
+                                   *(["--fresh"] if count else [])], project, env, status))
+        assert data["kernel"] == "hybrid" and data["code"] == code, data
+        assert row(data, limit)["hybrid"] == source and row(data, limit)["replay_count"] == count, data
+        if status == 0:
+            assert data["matches_goal"] and data["axioms"] == [], data
+
+    invalid = run(project, store, "+Diamond.Tiny", "--fresh", *opts,
+                  env=dict(env, LECK_KERNEL_MAX_REC_DEPTH="0"), status=2)
+    result = row(invalid, "Diamond.Tiny")
+    assert "positive integer" in result["reason"] and result["replay_count"] == 1, invalid
+
+
 def local_definitions(tmp):
     """Replay the same open terms in both kernels with separate empty stores."""
     project = tmp / "local-definitions"
     shutil.copytree(FIXTURE, project)
     module = "Diamond.LocalDefs"
     shutil.copyfile(ROOT / "tests/fixtures/LocalDefs.lean", project / "Diamond/LocalDefs.lean")
-    kernels = ("official", "independent")
+    kernels = ("official", "independent", "hybrid")
     accepted_keys = {}
     for kernel in kernels:
         args = ["+" + module, "-j4", "-t4", "--fresh"]
-        if kernel == "independent":
+        if kernel != "official":
             args.append("--no-build")
         report = run(project, tmp / kernel, *args, env=dict(os.environ, LECK_KERNEL=kernel))
         assert states(report) == {module: "replayed"}, report
@@ -154,6 +217,17 @@ def local_definitions(tmp):
             assert result["state"] == "rejected" and result["replay_count"] == 1, result
             assert case in result["reason"], result
             assert result["key"] != accepted_keys[kernel], result
+            assert not (cache / "records" / (result["key"] + ".leck")).exists()
+        # A genuine depth limit can precede an invalid declaration. The
+        # official worker must check it, reject it and publish nothing.
+        if case == "productBranch":
+            cache = tmp / "hybrid"
+            refused = run(project, cache, "--prepared", manifest, "-j1", "-t1",
+                          env=dict(os.environ, LECK_KERNEL="hybrid", LECK_KERNEL_MAX_REC_DEPTH="1"),
+                          status=1)
+            result = row(refused, module)
+            assert result["hybrid"]["kernel"] == "official" and result["replay_count"] == 2, result
+            assert case in result["reason"], result
             assert not (cache / "records" / (result["key"] + ".leck")).exists()
     for kernel in kernels:
         warm = run(project, tmp / kernel, *retry, env=dict(os.environ, LECK_KERNEL=kernel))
@@ -410,6 +484,8 @@ def main(tmp):
     print("separately compiled copies agree across kernels", flush=True)
     local_definitions(tmp)
     print("symbolic and demanded local definitions agree across kernels", flush=True)
+    hybrid_replay(tmp)
+    print("hybrid replay is opt-in, scoped, and recorded across cache hits", flush=True)
 
 
 if __name__ == "__main__":

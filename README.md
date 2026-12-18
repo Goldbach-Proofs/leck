@@ -110,14 +110,15 @@ leck verify Diamond/Main.lean --no-build --json
 leck verify +Diamond.Main -o Main.leck
 ```
 
-Select a backend for one invocation with `LECK_KERNEL`. The two kernels use separate verification records. Keeping the same artifact directory lets you switch back without discarding earlier work.
+Select a replay policy for one invocation with `LECK_KERNEL`. Each policy uses separate verification records. Keeping the same artifact directory lets you switch back without discarding earlier work.
 
 ```sh
 LECK_KERNEL=independent leck verify +Diamond.Main --fresh
 LECK_KERNEL=official leck verify +Diamond.Main --fresh
+LECK_KERNEL=hybrid leck verify +Diamond.Main -j4 -t4 --json
 ```
 
-`--jobs` runs independent modules in parallel. `--threads-per-module` replays independent declaration groups within one module on either kernel.
+`--jobs` runs independent modules in parallel. `--threads-per-module` replays independent declaration groups within one module on either kernel. [Hybrid replay](docs/independent-kernel.md#hybrid-replay) starts with Rust. On a checker depth limit, Leck retries just that module once with a single official Lean thread and records which kernel checked each module.
 
 For proofs that compute large natural numbers, the Rust kernel can [share a memory budget](docs/independent-kernel.md#budget-for-computed-naturals) across all replay threads. Set `LECK_KERNEL_BIGINT_MIB=8192` for an 8 GiB target.
 
@@ -220,7 +221,7 @@ Leck resolves the import graph through Lake or reads a [prepared manifest](docs/
 ![Two jobs reuse Shared and check Algebra and Bounds in parallel. Four Rust kernel threads then check declaration groups inside Main.](docs/architecture.svg)
 
 1. **Look up the module.** The verification key covers the kernel, toolchain, trusted foundation, compiled module and its direct imports' keys. Changing `Algebra` changes the keys for `Algebra` and `Main`. The records for `Shared` and `Bounds` remain reusable.
-2. **Replay missing work.** The Lean worker restores verified imports and reads the compiled declarations. With `LECK_KERNEL=independent`, Rust checks those declarations. Leck publishes a record only after a successful check. A failed check never switches kernels.
+2. **Replay missing work.** The Lean worker restores verified imports and reads the compiled declarations. With `LECK_KERNEL=independent`, Rust alone checks those declarations. Leck publishes a record only after a successful check. A rejection is final in every mode.
 3. **Check the requested theorem.** For `match`, Leck checks ownership, audits transitive axioms and asks Lean to use the theorem as a witness for the supplied proposition. A cached module can still yield `goal_mismatch` when the judge changes the problem.
 
 [Replay and kernel selection](docs/independent-kernel.md#check-a-compiled-module) · [Cache keys](docs/artifact-cache.md) · [Pinned imports and worker rotation](docs/pinned-imports.md)

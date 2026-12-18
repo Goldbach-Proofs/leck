@@ -109,7 +109,7 @@ fn emit_module_done(lane: usize, target: bool, olean_bytes: u64, report: &Module
     if !progress_jsonl_enabled() {
         return;
     }
-    emit_progress(serde_json::json!({
+    let mut event = serde_json::json!({
         "event": "module_done",
         "lane": lane,
         "module": report.name,
@@ -125,7 +125,11 @@ fn emit_module_done(lane: usize, target: bool, olean_bytes: u64, report: &Module
         "olean_bytes": olean_bytes,
         "worker_rss_bytes": report.worker_rss_bytes,
         "reason": report.reason,
-    }));
+    });
+    if let Some(provenance) = &report.hybrid {
+        event["hybrid"] = serde_json::json!(provenance);
+    }
+    emit_progress(event);
 }
 
 type Completed = (ModuleReport, Option<Record>);
@@ -142,6 +146,7 @@ fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleRepo
         name: name.into(),
         state,
         reason,
+        hybrid: None,
         key: None,
         replay_count: 0,
         duration_ms: 0,
@@ -158,6 +163,54 @@ fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleRepo
         policy: serde_json::Value::Null,
         module_policy: None,
     }
+}
+
+// Only the failing module crosses this boundary. The caller still owns its
+// original plan, pinned inputs, dependency objects and publication lock.
+fn retry_official(
+    plan: &Plan,
+    job: &Job,
+    target: bool,
+    output: &Path,
+    worker: &mut Option<Worker>,
+) -> Result<(process::Reply, Option<u64>)> {
+    // Release the original worker before waiting. A verifier process may have
+    // several lanes, but only one is allowed to run an official retry at once.
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    worker.take();
+    let _permit = SLOT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("official retry slot unavailable"))?;
+    let mut official = Worker::start(
+        &plan.worker,
+        &plan.sysroot,
+        &plan.baseline,
+        1,
+        Kernel::Official,
+        job.lazy_foundation,
+    )?;
+    let reply = official.check(
+        &plan.nodes[job.index],
+        &job.deps,
+        1,
+        target,
+        &process::CheckOutput {
+            path: output,
+            retain: job.retain,
+            cached: None,
+        },
+    )?;
+    ensure!(
+        reply.state != "reused" && (reply.state != "replayed" || reply.replay_count > 0),
+        "official retry did not replay the module"
+    );
+    let rss = official.resident_bytes();
+    // A theorem query must inspect exactly the environment that passed.
+    // Session::rotate_lane retires it before the next module.
+    if job.retain && reply.state == "replayed" {
+        *worker = Some(official);
+    }
+    Ok((reply, rss))
 }
 
 fn check_one(
@@ -192,11 +245,18 @@ fn check_one(
     } else {
         (None, None, 0, None)
     };
+    if let Some(record) = &cached {
+        ensure!(
+            record.hybrid.is_some() == (plan.kernel == Kernel::Hybrid),
+            "cached replay policy mismatch"
+        );
+    }
     if !job.retain
         && let Some(record) = cached
     {
         let mut report = module_report(&node.name, State::Reused, None);
         report.key = Some(node.key.clone());
+        report.hybrid = record.hybrid.clone();
         report.duration_ms = elapsed(start);
         report.lock_wait_ms = wait_ms;
         emit_module_done(job.lane, target, olean_bytes, &report);
@@ -219,8 +279,13 @@ fn check_one(
             job.lazy_foundation,
         )?);
     }
-    let tmp = store.temporary()?;
-    let reply = worker.as_mut().context("worker unavailable")?.check(
+    let mut tmp = store.temporary()?;
+    let active = worker.as_mut().context("worker unavailable")?;
+    ensure!(
+        active.kernel() == plan.kernel.primary(),
+        "unexpected replay authority"
+    );
+    let mut reply = active.check(
         node,
         &job.deps,
         req.threads_per_module,
@@ -231,6 +296,36 @@ fn check_one(
             cached: cached.as_ref().map(|rec| store.object(&rec.object)),
         },
     )?;
+    let mut hybrid = cached.as_ref().and_then(|record| record.hybrid.clone());
+    let mut retry_rss = None;
+    if plan.kernel == Kernel::Hybrid && cached.is_none() {
+        if reply.replay_limit {
+            let reason = reply
+                .reason
+                .take()
+                .context("missing Rust replay diagnostic")?;
+            emit_progress(serde_json::json!({
+                "event":"kernel_fallback", "module":node.name, "lane":job.lane,
+                "from":"independent", "to":"official", "threads":1, "reason":reason,
+            }));
+            let attempts = reply.replay_count;
+            // Never publish a file touched by the interrupted checker.
+            tmp = store.temporary()?;
+            (reply, retry_rss) =
+                retry_official(plan, &job, target, &tmp, worker).unwrap_or_else(|e| {
+                    (
+                        process::Reply::incomplete(format!("official retry: {e:#}"), 0),
+                        None,
+                    )
+                });
+            reply.replay_count += attempts;
+            hybrid = Some(HybridReplay::Official {
+                independent_reason: reason,
+            });
+        } else if reply.replay_count > 0 {
+            hybrid = Some(HybridReplay::Independent);
+        }
+    }
     let state = match reply.state.as_str() {
         "replayed" => State::Replayed,
         "reused" if cached.is_some() => State::Reused,
@@ -238,11 +333,12 @@ fn check_one(
         "incomplete" => State::Incomplete,
         other => anyhow::bail!("unexpected worker state {other}"),
     };
-    let worker_rss = worker.as_ref().and_then(Worker::resident_bytes);
+    let worker_rss = retry_rss.or_else(|| worker.as_ref().and_then(Worker::resident_bytes));
     if state == State::Incomplete {
         worker.take();
     }
     let mut report = module_report(&node.name, state, reply.reason.or(reason));
+    report.hybrid = hybrid;
     report.lock_wait_ms = wait_ms;
     report.key = Some(node.key.clone());
     report.replay_count = reply.replay_count;
@@ -301,7 +397,7 @@ fn check_one(
                     lock
                 }
             };
-            store.publish_prepared(object, &node.name, &node.key, direct)
+            store.publish_prepared(object, &node.name, &node.key, direct, report.hybrid.clone())
         };
         match publish() {
             Ok(record) => Some(record),
@@ -506,6 +602,7 @@ fn finish_report(
         }
     }
     Ok(Report {
+        kernel: (plan.kernel == Kernel::Hybrid).then_some(plan.kernel),
         outcome,
         targets: plan.targets.clone(),
         modules: done.into_iter().map(|r| r.0).collect(),

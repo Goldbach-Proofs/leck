@@ -215,6 +215,7 @@ impl PinnedImports {
             indices.insert(node.name.clone(), nodes.len());
             let mut report = module_report(&node.name, State::Reused, None);
             report.key = Some(node.key.clone());
+            report.hybrid = self.records[i].hybrid.clone();
             done.push((report, Some(self.records[i].clone())));
             nodes.push(node);
         }
