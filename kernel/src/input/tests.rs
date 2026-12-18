@@ -4,6 +4,45 @@ fn read(s: &str) -> R<Program> {
     let lines = format!("{META}\n{s}\n");
     Program::decode(lines.as_bytes(), lines.len() as u64)
 }
+
+#[test]
+fn a_universe_can_be_open_and_still_exclude_prop() {
+    let mut r = Reader::new();
+    for (i, l) in [
+        Level::Param(1),   // u
+        Level::Succ(0),    // 1
+        Level::Succ(1),    // u + 1
+        Level::Max(1, 2),  // max u 1
+        Level::Max(3, 1),  // max (u + 1) u
+        Level::IMax(3, 1), // imax (u + 1) u can be zero
+        Level::IMax(1, 4), // imax u (max u 1) cannot
+        Level::Max(6, 1),  // both arguments can be zero
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        r.add_level(i as U + 1, l).unwrap();
+    }
+    for (u, data) in [false, false, true, true, true, true, false, true, false]
+        .into_iter()
+        .enumerate()
+    {
+        r.add_expr(u as E, Expr::new(SORT, 0, u as U)).unwrap();
+        assert_eq!(r.p.returns_type(u as E), data);
+        assert_eq!(r.p.uses[u] & OPEN_LEVELS != 0, u != 0 && u != 2);
+    }
+}
+
+#[test]
+fn shared_universe_levels_do_not_require_tree_traversal() {
+    let mut r = Reader::new();
+    r.add_level(1, Level::Param(1)).unwrap();
+    for i in 2..=4096 {
+        r.add_level(i, Level::Max(i - 1, i - 1)).unwrap();
+    }
+    r.add_expr(0, Expr::new(SORT, 0, 4096)).unwrap();
+    assert!(!r.p.returns_type(0));
+}
 #[test]
 fn invalid_or_ambiguous_records() {
     for line in [

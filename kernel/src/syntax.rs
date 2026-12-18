@@ -246,7 +246,7 @@ pub struct Program {
     pub(crate) exprs: Vec<Expr>,
     // Mask of free de Bruijn slots (saturated) and universe dependence.
     pub(crate) uses: Vec<Uses>,
-    pub(crate) level_open: Vec<bool>,
+    pub(crate) level_nonzero: Vec<bool>,
     pub(crate) lets: Vec<(E, E)>,
     pub(crate) projections: Vec<(Name, u32)>,
     pub(crate) big: Vec<Literal>,
@@ -266,7 +266,7 @@ impl Program {
         while ty.tag() == PI {
             ty = self.expr(ty.b());
         }
-        ty.tag() == SORT && matches!(self.levels[ty.b() as usize], Level::Succ(_))
+        ty.tag() == SORT && self.level_nonzero[ty.b() as usize]
     }
     pub fn declarations(&self) -> usize {
         self.decls.len()

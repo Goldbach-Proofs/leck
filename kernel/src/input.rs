@@ -66,6 +66,7 @@ struct Reader {
     // first ID as representative, including for prefixes of later names.
     aliases: rustc_hash::FxHashMap<Name, Name>,
     level_depth: Vec<u16>,
+    level_open: Vec<bool>,
 }
 
 impl Reader {
@@ -74,7 +75,7 @@ impl Reader {
         p.names.nodes.push((0, Part::Num(0)));
         p.by_name.push(NONE);
         p.levels.push(Level::Zero);
-        p.level_open.push(false);
+        p.level_nonzero.push(false);
         p.lists.intern(&[]);
         Self {
             p,
@@ -84,6 +85,7 @@ impl Reader {
             sparse_exprs: false,
             aliases: Default::default(),
             level_depth: vec![0],
+            level_open: vec![false],
         }
     }
     fn name(&self, n: Name) -> R<Name> {
@@ -153,10 +155,10 @@ impl Reader {
                         .lists
                         .get(b)
                         .iter()
-                        .any(|&l| self.p.level_open[l as usize]),
+                        .any(|&l| self.level_open[l as usize]),
                 ) * OPEN_LEVELS
             }
-            SORT => Uses::from(self.p.level_open[b as usize]) * OPEN_LEVELS,
+            SORT => Uses::from(self.level_open[b as usize]) * OPEN_LEVELS,
             _ => 0,
         };
         if i as usize == self.p.exprs.len() && i < MAX {
@@ -261,14 +263,25 @@ impl Reader {
         );
         let open = match l {
             Level::Param(_) => true,
-            Level::Succ(x) => self.p.level_open[x as usize],
+            Level::Succ(x) => self.level_open[x as usize],
             Level::Max(x, y) | Level::IMax(x, y) => {
-                self.p.level_open[x as usize] || self.p.level_open[y as usize]
+                self.level_open[x as usize] || self.level_open[y as usize]
             }
             _ => false,
         };
-        grow(&mut self.p.level_open, i, false)?;
-        self.p.level_open[i as usize] = open;
+        grow(&mut self.level_open, i, false)?;
+        self.level_open[i as usize] = open;
+        // Compute on the input DAG once. Even a small level can represent
+        // an exponentially large tree of shared maxima.
+        let nz = |n: U| self.p.level_nonzero[n as usize];
+        let nonzero = match l {
+            Level::Succ(_) => true,
+            Level::Max(x, y) => nz(x) || nz(y),
+            Level::IMax(_, y) => nz(y),
+            _ => false,
+        };
+        grow(&mut self.p.level_nonzero, i, false)?;
+        self.p.level_nonzero[i as usize] = nonzero;
         self.p.levels[i as usize] = l;
         Ok(())
     }

@@ -101,7 +101,19 @@ theorem hiddenRecursor (x : Nat) :
     Nat.rec (motive := fun _ => Nat) x (fun _ v => v) (nested x) =
     through (keepBase (through x) (nested (through x))) := Eq.refl _
 theorem knownConstructor (x : Nat) : Nat.pred (Nat.succ (nested x)) = nested x := Eq.refl _
+
+-- Prod lives in Sort (max (u + 1) (v + 1)). Both matches inspect the
+-- same data up to conversion, even with the index still open.
+def bundle (x : Nat) := Nat.rec (motive := fun _ => Nat × Nat × Nat)
+  (x, 1, x) (fun _ v => v) (nested x)
+def middleA (x : Nat) : Nat := match bundle x with | (_, yz) => yz.1
+def middleB (x : Nat) : Nat := match bundle (id x) with | (_, yz) => yz.1
+theorem openProduct (x : Nat) : middleA x = middleB x := Eq.refl _
 end
+
+def chooseMiddle (p : Nat × Nat × Nat) : Nat := match p with | (_, yz) => yz.1
+theorem productBranch (p : Nat × Nat × Nat) : chooseMiddle p = p.2.1 := Eq.refl _
+def productBranchMismatch : Prop := ∀ p : Nat × Nat × Nat, chooseMiddle p = p.2.2
 
 abbrev hidden (n : Nat) (b : Tag n) : Prop :=
   (fun (_ : Nat) (_ : Bool) => True) n b
