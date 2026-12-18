@@ -659,8 +659,8 @@ impl Session {
     }
 
     /// Use an issued import snapshot when the manifest requests those exact digests.
-    /// A new or changed dependency uses ordinary resolution. The submitted file is
-    /// always read, digest-checked and subjected to the request's target replay policy.
+    /// A small, already verified suffix can follow the pinned imports. Other
+    /// changes use ordinary resolution. The target keeps its requested replay policy.
     pub fn verify_with_imports<'s>(
         &'s mut self,
         imports: &'s crate::PinnedImports,
@@ -810,7 +810,7 @@ impl Session {
             let worker = self.ready_lane(req.threads_per_module)?;
             ensure!(worker.pinned_imports, "worker lacks pinned imports support");
             match pin.target(input, worker) {
-                Ok(result) => result.map(|(plan, done)| (plan, done, pin.objects().to_owned())),
+                Ok(result) => result,
                 Err(e) => {
                     self.lane.exclusive().take();
                     return Err(e);
@@ -819,12 +819,12 @@ impl Session {
         } else {
             None
         };
-        let (plan, prior, objects) = if let Some((plan, done, objects)) = fast {
-            (plan, Some(done), objects)
+        let (plan, prior, pinned_imports) = if let Some(target) = fast {
+            (target.plan, target.done, target.pinned)
         } else {
             let plan = Plan::resolve_in(req, Some(&self.sysroot), None, self.kernel)?;
             self.check_context(req, &plan)?;
-            (plan, None, self.store.root.join("objects"))
+            (plan, None, 0)
         };
         let index = plan.nodes.len().checked_sub(1).context("missing module")?;
         let node = &plan.nodes[index];
@@ -835,14 +835,32 @@ impl Session {
         let prepared = elapsed(start);
         crate::emit_plan(req, &plan, prepared);
         let verify = Instant::now();
-        let pinned_imports = prior.as_ref().map_or(0, Vec::len);
         let mut done = match prior {
-            Some(done) => done,
+            Some(done) => {
+                if crate::progress_jsonl_enabled() {
+                    for (dep, (report, _)) in plan.nodes.iter().zip(&done) {
+                        crate::emit_module_done(
+                            0,
+                            false,
+                            crate::olean_parts_bytes(&dep.parts),
+                            report,
+                        );
+                    }
+                }
+                done
+            }
             None => crate::dispatch(req, &plan, &self.store, Some(index))?,
         };
         let mut view = String::new();
         if done.iter().all(|r| r.1.is_some()) {
-            let deps = dependencies(&plan, &node.closure, &done, &objects)?;
+            let deps = dependencies(
+                &plan,
+                &node.closure,
+                &done,
+                &self.store,
+                pin,
+                pinned_imports,
+            )?;
             let bindings = deps
                 .iter()
                 .map(|d| {
@@ -915,7 +933,9 @@ fn dependencies(
     plan: &Plan,
     closure: &[usize],
     done: &[Completed],
-    objects: &Path,
+    store: &Store,
+    pin: Option<&crate::PinnedImports>,
+    pinned_imports: usize,
 ) -> Result<Vec<Dependency>> {
     closure
         .iter()
@@ -925,7 +945,13 @@ fn dependencies(
             Ok(Dependency {
                 name: n.name.clone(),
                 key: n.key.clone(),
-                object: objects.join(&rec.object),
+                object: if i < pinned_imports {
+                    pin.context("missing pinned imports")?
+                        .objects()
+                        .join(&rec.object)
+                } else {
+                    store.object(&rec.object)
+                },
                 parts: n.parts.clone(),
             })
         })

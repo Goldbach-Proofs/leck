@@ -1,10 +1,10 @@
 //! A controller can bind a resident session to verifier-owned copies of a prepared import DAG.
 mod archive;
-use crate::model::{Binding, Outcome, PreparedModules, Report, State, VerifyRequest};
+use crate::model::{Binding, Outcome, PreparedModules, Report, VerifyRequest};
 use crate::prepare::{Import, Plan, compose_node, declared_bindings, elapsed};
 use crate::process::{Dependency, Worker};
 use crate::store::{Record, Store, copy_digest};
-use crate::{Completed, dispatch, finish_report, module_report};
+use crate::{Completed, dispatch, finish_report};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,12 +143,13 @@ impl PinnedImports {
         })
     }
 
-    /// A changed binding or an import outside this set must go through ordinary resolution.
+    /// Keep the original dependency order. A small suffix may come from the
+    /// writable store, but only after the exact same checks as an ordinary hit.
     pub(crate) fn target(
         &self,
         inputs: &PreparedModules,
         worker: &mut Worker,
-    ) -> Result<Option<(Plan, Vec<Completed>)>> {
+    ) -> Result<Option<PinnedTarget>> {
         let name = inputs.targets.first().context("missing target")?;
         let declared = declared_bindings(&inputs.modules)?;
         let binding = declared
@@ -158,33 +159,62 @@ impl PinnedImports {
             return Ok(None);
         }
         let scratch = tempfile::tempdir()?;
-        let parts = snapshot_target(binding, scratch.path())?;
-        let imports: Vec<Import> = serde_json::from_slice(&crate::process::output(
-            Command::new(&self.plan.worker).arg("target-header"),
-            Some(&serde_json::to_vec(&parts)?),
-        )?)?;
-        let header = worker.request(&json!({"classifyImports":{"name":name,"imports":imports}}))?;
-        ensure!(
-            header.state == "classified",
-            "target inspection failed: {}",
-            header.reason.as_deref().unwrap_or("invalid worker reply")
-        );
-        let trusted: BTreeSet<String> = serde_json::from_value(
-            header
-                .fields
-                .get("trusted")
-                .context("missing trusted import classifications")?
-                .clone(),
-        )?;
+        let target = self.header(binding, scratch.path(), worker)?;
+        let mut stack = vec![target];
+        let mut suffix: Vec<Header<'_>> = Vec::new();
         let mut order = Vec::new();
         let mut remap = vec![None; self.plan.nodes.len()];
-        for import in &imports {
-            if trusted.contains(&import.module) {
+        // Depth-first traversal mirrors inspect. Do not reorder a new module
+        // past a pinned one: the order can determine which proof Lean selects.
+        while let Some(current) = stack.last_mut() {
+            let Some(position) = current.remaining.next() else {
+                if stack.len() == 1 {
+                    break;
+                }
+                // The first completed dependency must belong to the pin.
+                if order.is_empty() {
+                    return Ok(None);
+                }
+                suffix.push(stack.pop().unwrap());
+                continue;
+            };
+            let import = &current.imports[position].module;
+            if current.trusted.contains(import) {
                 continue;
             }
-            let Some(&index) = self.by_name.get(&import.module) else {
-                return Ok(None);
+            let Some(&index) = self.by_name.get(import) else {
+                let Some(&extra) = declared.get(import.as_str()) else {
+                    return Ok(None);
+                };
+                if suffix.iter().any(|m| m.binding.name == extra.name) {
+                    continue;
+                }
+                if stack.iter().any(|m| m.binding.name == extra.name) {
+                    return Ok(None);
+                }
+                // Each new header starts a process. Count only reachable modules:
+                // the stack includes the target, so this is the next header's ordinal.
+                let next = stack.len() + suffix.len();
+                if next > 2 {
+                    return Ok(None);
+                }
+                if next == 1
+                    && !inputs.modules.iter().any(|b| {
+                        self.by_name
+                            .get(&b.name)
+                            .is_some_and(|&i| b.sha256 == self.digests[i])
+                    })
+                {
+                    return Ok(None);
+                }
+                let dir = scratch.path().join(next.to_string());
+                fs::create_dir(&dir)?;
+                stack.push(self.header(extra, &dir, worker)?);
+                continue;
             };
+            if !suffix.is_empty() && remap[index].is_none() {
+                return Ok(None);
+            }
             for &i in self.plan.nodes[index]
                 .closure
                 .iter()
@@ -204,26 +234,53 @@ impl PinnedImports {
                 order.push(i);
             }
         }
+        let pinned = order.len();
         let mut indices = BTreeMap::new();
-        let mut nodes = Vec::with_capacity(order.len() + 1);
-        let mut done = Vec::with_capacity(order.len() + 1);
+        let mut nodes = Vec::with_capacity(pinned + suffix.len() + 1);
+        let mut done = Vec::with_capacity(pinned + suffix.len());
         for i in order {
             let mut node = self.plan.nodes[i].clone();
             for d in node.direct.iter_mut().chain(&mut node.closure) {
                 *d = remap[*d].context("non-closed pinned import set")?;
             }
             indices.insert(node.name.clone(), nodes.len());
-            let mut report = module_report(&node.name, State::Reused, None);
-            report.key = Some(node.key.clone());
-            report.hybrid = self.records[i].hybrid.clone();
-            done.push((report, Some(self.records[i].clone())));
+            let record = &self.records[i];
+            done.push((record.reused_report(self.plan.kernel)?, Some(record.clone())));
             nodes.push(node);
         }
+        let store = Store {
+            root: self.store_root.clone(),
+        };
+        for header in suffix {
+            let node = compose_node(
+                header.binding.name.clone(),
+                header.parts,
+                &header.binding.sha256,
+                header.imports,
+                (self.plan.kernel, &self.plan.baseline),
+                &nodes,
+                &indices,
+            )?;
+            indices.insert(node.name.clone(), nodes.len());
+            nodes.push(node);
+        }
+        for node in &nodes[pinned..] {
+            let direct = node
+                .direct
+                .iter()
+                .map(|&i| nodes[i].key.clone())
+                .collect::<Vec<_>>();
+            let Ok(Some(record)) = store.lookup(&node.key, &node.name, &direct) else {
+                break;
+            };
+            done.push((record.reused_report(self.plan.kernel)?, Some(record)));
+        }
+        let header = stack.pop().context("missing target header")?;
         let target = compose_node(
             name.clone(),
-            parts,
+            header.parts,
             &binding.sha256,
-            imports,
+            header.imports,
             (self.plan.kernel, &self.plan.baseline),
             &nodes,
             &indices,
@@ -234,9 +291,22 @@ impl PinnedImports {
                 "binding shadows trusted module {external}"
             );
         }
+        let (done, pinned) = if done.len() == nodes.len() {
+            (Some(done), pinned)
+        } else {
+            // We already know the ordered graph. For ordinary dispatch, take
+            // fresh copies of the prefix too: the caller's files must still
+            // match the digests from which we derived these edges and keys.
+            for (i, node) in nodes[..pinned].iter_mut().enumerate() {
+                let dir = scratch.path().join(format!("prefix-{i}"));
+                fs::create_dir(&dir)?;
+                node.parts = snapshot_target(declared[node.name.as_str()], &dir)?;
+            }
+            (None, 0)
+        };
         nodes.push(target);
-        Ok(Some((
-            Plan {
+        Ok(Some(PinnedTarget {
+            plan: Plan {
                 kernel: self.plan.kernel,
                 targets: vec![name.clone()],
                 nodes,
@@ -251,8 +321,57 @@ impl PinnedImports {
                 _snapshots: Some(scratch),
             },
             done,
-        )))
+            pinned,
+        }))
     }
+
+    fn header<'a>(
+        &self,
+        binding: &'a Binding,
+        directory: &Path,
+        worker: &mut Worker,
+    ) -> Result<Header<'a>> {
+        let name = &binding.name;
+        let parts = snapshot_target(binding, directory)?;
+        let imports: Vec<Import> = serde_json::from_slice(&crate::process::output(
+            Command::new(&self.plan.worker).arg("target-header"),
+            Some(&serde_json::to_vec(&parts)?),
+        )?)?;
+        let header = worker.request(&json!({"classifyImports":{"name":name,"imports":imports}}))?;
+        ensure!(
+            header.state == "classified",
+            "target inspection failed: {}",
+            header.reason.as_deref().unwrap_or("invalid worker reply")
+        );
+        let trusted: BTreeSet<String> = serde_json::from_value(
+            header
+                .fields
+                .get("trusted")
+                .context("missing trusted import classifications")?
+                .clone(),
+        )?;
+        Ok(Header {
+            binding,
+            parts,
+            remaining: 0..imports.len(),
+            imports,
+            trusted,
+        })
+    }
+}
+
+struct Header<'a> {
+    binding: &'a Binding,
+    parts: Vec<PathBuf>,
+    imports: Vec<Import>,
+    trusted: BTreeSet<String>,
+    remaining: std::ops::Range<usize>,
+}
+
+pub(crate) struct PinnedTarget {
+    pub plan: Plan,
+    pub done: Option<Vec<Completed>>,
+    pub pinned: usize,
 }
 
 fn snapshot_target(binding: &Binding, directory: &Path) -> Result<Vec<PathBuf>> {

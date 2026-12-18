@@ -289,13 +289,7 @@ impl PinnedImports {
                 "snapshot module identity mismatch for {}",
                 r.module
             );
-            let mut report = module_report(&r.module, State::Reused, None);
-            ensure!(
-                r.hybrid.is_some() == (kernel == crate::Kernel::Hybrid),
-                "snapshot replay policy mismatch"
-            );
-            report.hybrid = r.hybrid.clone();
-            report.key = Some(r.key.clone());
+            let report = r.reused_report(kernel).context("checking snapshot record")?;
             by_name.insert(r.module.clone(), nodes.len());
             modules.push(report);
             nodes.push(node);

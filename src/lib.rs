@@ -133,6 +133,25 @@ fn emit_module_done(lane: usize, target: bool, olean_bytes: u64, report: &Module
 }
 
 type Completed = (ModuleReport, Option<Record>);
+
+impl Record {
+    fn check_kernel(&self, kernel: Kernel) -> Result<()> {
+        ensure!(
+            self.hybrid.is_some() == (kernel == Kernel::Hybrid),
+            "cached replay policy mismatch"
+        );
+        Ok(())
+    }
+
+    fn reused_report(&self, kernel: Kernel) -> Result<ModuleReport> {
+        self.check_kernel(kernel)?;
+        let mut report = module_report(&self.module, State::Reused, None);
+        report.key = Some(self.key.clone());
+        report.hybrid = self.hybrid.clone();
+        Ok(report)
+    }
+}
+
 struct Job {
     index: usize,
     lane: usize,
@@ -246,21 +265,14 @@ fn check_one(
         (None, None, 0, None)
     };
     if let Some(record) = &cached {
-        ensure!(
-            record.hybrid.is_some() == (plan.kernel == Kernel::Hybrid),
-            "cached replay policy mismatch"
-        );
-    }
-    if !job.retain
-        && let Some(record) = cached
-    {
-        let mut report = module_report(&node.name, State::Reused, None);
-        report.key = Some(node.key.clone());
-        report.hybrid = record.hybrid.clone();
-        report.duration_ms = elapsed(start);
-        report.lock_wait_ms = wait_ms;
-        emit_module_done(job.lane, target, olean_bytes, &report);
-        return Ok((report, Some(record)));
+        if !job.retain {
+            let mut report = record.reused_report(plan.kernel)?;
+            report.duration_ms = elapsed(start);
+            report.lock_wait_ms = wait_ms;
+            emit_module_done(job.lane, target, olean_bytes, &report);
+            return Ok((report, cached));
+        }
+        record.check_kernel(plan.kernel)?;
     }
     emit_progress(serde_json::json!({
         "event": "module_start",
