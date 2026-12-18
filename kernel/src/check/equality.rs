@@ -413,11 +413,11 @@ impl Check<'_> {
         let Some(other) = candidate else {
             return Ok(false);
         };
-        // Nested attempts can compare arguments of a shared head. Searching
-        // unrelated receivers here can exhaust the enclosing comparison:
-        // two unrelated recursors often both project the first field.
+        // A common recursor name alone can lead a nested comparison into
+        // branches that neither side selects. Leave the enclosing probe
+        // room to reduce those calls instead. Still check all arguments.
         Ok(target == other
-            || ((self.budget == u64::MAX || self.head(target) == self.head(other))
+            || ((self.budget == u64::MAX || self.shares_elimination(target, other))
                 && self.speculate(target, other, true)? == Some(true)))
     }
     // Unfold a wrapper before its open argument. A recursive call on a
@@ -1129,6 +1129,49 @@ mod tests {
             assert!(!c.exposes(call, different).unwrap());
             assert!(!c.eq(call, different).unwrap());
         }
+    }
+
+    #[test]
+    fn nested_wrappers_skip_unrelated_branches_but_preserve_shared_folds() {
+        let (p, wrap_name, outer) = wrapped_naturals();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let y = c.local(nat);
+        let motive = c.abstract_lam(x, nat);
+        let zero = c.v(Small(0));
+        let one = c.v(Small(1));
+        let unused = wrap(&mut c, nat, one);
+        let f = c.lams(&[x, y], unused);
+        let g = c.lams(&[x, y], zero);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        let outer = c.v(Const(outer, 0));
+        // Both return zero. Comparing f and g as functions would force
+        // a computation that the left call discards.
+        let a = c.apps(rec, &[motive, zero, f, zero]);
+        let id = c.v(Const(wrap_name, 0));
+        let hidden_one = c.app(id, one);
+        let b = c.apps(rec, &[motive, zero, g, hidden_one]);
+        let wrapped = c.app(outer, b);
+        assert_eq!(c.speculate(a, wrapped, false).unwrap(), Some(true));
+        assert_eq!(c.h.memo[unused as usize].core, 0);
+
+        // Changing the input makes that same branch relevant.
+        let changed = c.apps(rec, &[motive, zero, f, one]);
+        assert!(!c.eq(changed, wrapped).unwrap());
+
+        // The same operation on a wrapped input still merits congruence.
+        let n = c.v(Small(8192));
+        let alias = c.app(id, n);
+        let left = c.apps(rec, &[motive, zero, g, n]);
+        let right = c.apps(rec, &[motive, zero, g, alias]);
+        let other = c.app(outer, right);
+        assert_eq!(c.speculate(left, other, false).unwrap(), Some(true));
+        assert_eq!(c.h.memo[left as usize].core, 0);
+        assert_eq!(c.h.memo[right as usize].core, 0);
     }
 
     #[test]

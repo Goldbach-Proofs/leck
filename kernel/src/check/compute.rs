@@ -1601,7 +1601,7 @@ impl<'a> Machine<'a> {
                                 self.data(n, &[arg])
                             }
                             Kind::Quot(k @ (2 | 3)) => {
-                                let i = if k == 2 { 5 } else { 4 };
+                                let i = quotient::major_pos(k);
                                 if arity <= i {
                                     return None;
                                 }

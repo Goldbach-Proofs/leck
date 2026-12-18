@@ -74,23 +74,44 @@ impl Check<'_> {
         Ok(t)
     }
 
+    fn major_pos(&self, head: V) -> Option<usize> {
+        let Const(k, _) = self.node(head) else {
+            return None;
+        };
+        match self.p.get(k)?.kind {
+            Kind::Rec(i) => Some(self.p.recs[i as usize].major()),
+            Kind::Quot(k @ (2 | 3)) => Some(quotient::major_pos(k)),
+            _ => None,
+        }
+    }
+
     // The argument that a head reduction would have to inspect. A projection
     // can itself be applied to more arguments. An unsaturated eliminator
     // does not yet need any input.
     pub(super) fn major_input(&self, t: V) -> Option<V> {
-        match self.node(self.head(t)) {
+        let head = self.head(t);
+        match self.node(head) {
             Proj(_, _, x) => Some(x),
-            Const(k, _) => {
-                let pos = match self.p.get(k)?.kind {
-                    Kind::Rec(i) => self.p.recs[i as usize].major(),
-                    Kind::Quot(2) => 3,
-                    Kind::Quot(3) => 4,
-                    _ => return None,
-                };
-                self.slice(t).get(pos).copied()
-            }
-            _ => None,
+            _ => self.slice(t).get(self.major_pos(head)?).copied(),
         }
+    }
+
+    // Is there shared work worth trying to preserve? A projection already
+    // contains its receiver. For a recursor we can share either the input
+    // or the operation applied to it. This is only a search heuristic.
+    pub(super) fn shares_elimination(&self, a: V, b: V) -> bool {
+        let head = self.head(a);
+        if head != self.head(b) {
+            return false;
+        }
+        if matches!(self.node(head), Proj(..)) {
+            return true;
+        }
+        let Some(i) = self.major_pos(head) else {
+            return false;
+        };
+        let (xs, ys) = (self.slice(a), self.slice(b));
+        xs.len() == ys.len() && i < xs.len() && (xs[i] == ys[i] || xs[..i] == ys[..i])
     }
 
     pub(super) fn is_constructor(&self, t: V) -> bool {
@@ -130,7 +151,7 @@ impl Check<'_> {
                     Kind::Rec(i) => self.iota(t, d, &self.p.recs[i as usize], args),
                     Kind::Quot(k @ (2 | 3)) => {
                         let xs = self.args(t);
-                        let pos = if k == 2 { 5 } else { 4 };
+                        let pos = quotient::major_pos(k);
                         if xs.len() <= pos {
                             return Ok(None);
                         }
@@ -357,6 +378,29 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotient_eliminators_only_demand_the_quotient_when_saturated() {
+        let bytes = include_bytes!("../input/fixtures/quotient.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        for (name, arity) in [("Quot.lift", 6), ("Quot.ind", 5)] {
+            let mut call = c.v(Const(p.names.lookup(name).unwrap(), 0));
+            for i in 0..arity {
+                assert_eq!(c.major_input(call), None);
+                let arg = c.v(Small(i));
+                call = c.app(call, arg);
+                if i + 1 == arity {
+                    assert_eq!(c.major_input(call), Some(arg));
+                    let extra = c.v(Small(42));
+                    let applied = c.app(call, extra);
+                    assert_eq!(c.major_input(applied), Some(arg));
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_visible_constructor_selects_a_branch_without_forcing_its_payload() {

@@ -2,6 +2,12 @@
 //! Quotient reduction is only available for these declaration kinds.
 use super::*;
 
+// Zero-based major premise of Quot.lift or Quot.ind. The lift also
+// takes a proof that the function respects the relation.
+pub(super) fn major_pos(k: u8) -> usize {
+    if k == 2 { 5 } else { 4 }
+}
+
 impl Check<'_> {
     fn quotient_name(&self, name: &str, k: u8) -> R<Name> {
         let n = self
