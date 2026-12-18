@@ -150,16 +150,7 @@ impl Machine<'_> {
             forward(old, &mut live, t);
             self.origins.insert(*t, e);
         }
-        let mut cap = Map::default();
-        for ((e, mut x), mut t) in std::mem::take(&mut self.captured) {
-            if !self.keep_capture(x) {
-                continue;
-            }
-            forward(old, &mut live, &mut x);
-            forward(old, &mut live, &mut t);
-            cap.insert((e, x), t);
-        }
-        self.captured = cap;
+        self.trace_captures(old, &mut live);
         let mut calls = Map::default();
         for ((k, mut x, mut y), mut v) in self.calls.drain() {
             forward(old, &mut live, &mut x);

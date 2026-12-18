@@ -242,10 +242,6 @@ pub(super) struct Machine<'a> {
     observing: bool,
     last: Control,
     sharing: sharing::Sharing,
-    // Keep a bounded set of single-slot thunks through collection. Both
-    // the captured slot and its result are GC roots with movable IDs.
-    // Larger heaps revert to generation-local sharing.
-    captured: Map<(E, T), T>,
     symbol: Name,
     lengths: Map<T, u32>,
     operations: Map<E, Option<Op>>,
@@ -301,7 +297,6 @@ impl<'a> Machine<'a> {
             free: capture::Slots::default(),
             last: Atom(0),
             sharing: sharing::Sharing::default(),
-            captured: Map::default(),
             symbol: 0,
             lengths: Map::default(),
             operations: Map::default(),
@@ -1153,7 +1148,9 @@ impl<'a> Machine<'a> {
                 }
                 self.ready_index(x).map(|i| (NUM | i, 0))
             }
-            [y, x] if matches!(x & KIND, 0 | NUM) && y & KIND == 0 && y != 0 => Some((x, y)),
+            [y, x] if matches!(x & KIND, 0 | NUM) && matches!(y & KIND, 0 | NUM) && y != 0 => {
+                Some((x, y))
+            }
             [y, x] if y & KIND == SYM && self.deref(x) & KIND == NUM && self.same_atom(y, y) => {
                 Some((x, y))
             }
@@ -1166,6 +1163,9 @@ impl<'a> Machine<'a> {
         if y == 0 {
             debug_assert!(matches!(x & KIND, NUM | SYM));
             return Some((k, x, 0));
+        }
+        if let Some((a, b)) = self.index_pair(x, y) {
+            return Some((k, a, b));
         }
         let x = self.deref(x);
         if x & KIND == NUM
@@ -1749,20 +1749,21 @@ impl<'a> Machine<'a> {
                         // A table indexed by a small natural often has many
                         // modest entries. Do not suppress nested sharing on
                         // a miss: adjacent indices can share the same work.
-                        let indexed = y == 0 && x & KIND == NUM;
                         if value & KIND == 0
                             && matches!(self.cells[value as usize], Cell::Big(_))
                             && let Some((n, _)) = self.wide_ref(value)
-                            && (n.bit_len() >= 32768 || (indexed && self.calls.len() < 2048))
                             && n.bit_len() <= (4 << 23)
                             && self.retained < 96 << 20
                             && let Some(key) = self.call_key(k, x, y)
+                            && (n.bit_len() >= 32768
+                                || (Self::indexed_call(key) && self.calls.len() < 2048))
+                            && !self.calls.contains_key(&key)
                         {
                             if key.2 & KIND == RAW {
                                 self.naturals.save(key, &n.number())
                             }
                             self.retained += n.bit_len().div_ceil(8);
-                            if !indexed {
+                            if !Self::indexed_call(key) {
                                 self.worth_sharing.insert(k, ());
                             }
                             self.calls.insert(key, value);
@@ -1884,6 +1885,13 @@ impl<'a> Machine<'a> {
                     Need::Succ => value = self.op(Op::Add, value, NUM | 1)?,
                     Need::Log2 => value = self.num(self.log2(value)?),
                     Need::Rec(r) => {
+                        if value & KIND == NUM
+                            && !self.calls.is_empty()
+                            && let Some(hit) = self.rec_answer()
+                        {
+                            value = hit;
+                            continue;
+                        }
                         next = self.iota(r, value)?;
                         continue 'run;
                     }
@@ -2271,10 +2279,10 @@ mod tests {
         m.cells[first as usize] = Cell::Alias(NUM | 9);
         let ordinary = m.alloc(Cell::Slot(NUM | 7, 0));
         m.suspend(1, ordinary).unwrap();
-        assert_eq!(m.captured.len(), 2);
+        assert_eq!(m.sharing.captured.len(), 2);
         m.big_bytes = 80 << 20;
         m.collect(&mut Atom(NUM)).unwrap();
-        assert_eq!(m.captured.len(), 1);
+        assert_eq!(m.sharing.captured.len(), 1);
         let env = m.alloc(Cell::Slot(flag, 0));
         let moved = m.suspend(1, env).unwrap();
         assert_eq!(m.deref(moved), NUM | 9);
@@ -2282,7 +2290,7 @@ mod tests {
         assert_ne!(m.suspend(1, env), Some(moved));
         m.big_bytes = 128 << 20;
         m.collect(&mut Atom(NUM)).unwrap();
-        assert!(m.captured.is_empty());
+        assert!(m.sharing.captured.is_empty());
         assert_eq!(m.cells.len(), 1);
     }
 
@@ -3079,15 +3087,14 @@ mod tests {
         let Code(_, env) = control else {
             unreachable!()
         };
-        let x = m.slot(env, 0).unwrap();
-        let moved = m.captured[&(1, x)];
+        let moved = m.suspend(1, env).unwrap();
         assert_ne!(thunk, moved);
         assert_eq!(m.suspend(1, env), Some(moved));
         let other = m.alloc(Cell::Slot(NUM | 12, 0));
         assert_ne!(m.suspend(1, other), Some(moved));
         m.threshold = 1 << 21;
         m.collect(&mut control).unwrap();
-        assert!(m.captured.is_empty());
+        assert!(m.sharing.captured.is_empty());
     }
 
     // A sparse, hand-expandable square. At 4001 64-bit limbs the NTT

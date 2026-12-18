@@ -6,13 +6,40 @@ use super::*;
 // The program fixes the list of slot positions for each expression. The
 // vector starts with its expression ID, then one atom per slot in that order.
 // Short keys are inline. Equality always compares the entire vector.
-type Key = SmallVec<[T; 4]>;
+pub(super) type Key = SmallVec<[T; 4]>;
 
-// At most one MiB of logical key data per machine across both generations.
+// At most one MiB of logical key data per machine, including captured thunks.
 // Admission limits never terminate a computation.
 const KEY_WORDS: usize = 1 << 18;
 const YOUNG_ENTRIES: usize = 1 << 16;
-const AGED_ENTRIES: usize = 256;
+const AGED_ENTRIES: usize = 4096;
+const CAPTURE_ENTRIES: usize = 512;
+
+pub(super) struct Entry {
+    result: T,
+    reused: bool,
+}
+
+impl Entry {
+    fn new(result: T) -> Self {
+        Self {
+            result,
+            reused: false,
+        }
+    }
+
+    fn get(&mut self, cells: &[Cell]) -> Option<T> {
+        if matches!(cells[self.result as usize], Cell::Busy) {
+            return None;
+        }
+        self.reused = true;
+        Some(self.result)
+    }
+
+    fn second_chance(&mut self) -> bool {
+        std::mem::take(&mut self.reused)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Sharing {
@@ -20,22 +47,24 @@ pub(super) struct Sharing {
     disabled: bool,
     young: Map<Key, T>,
     words: usize,
-    // Old and young keys have the same representation. A separate
-    // generation makes the collector visit at most 256 candidates.
-    aged: Map<Key, T>,
+    // A separate generation bounds the number of keys visited during GC.
+    aged: Map<Key, Entry>,
+    // Captured thunks are roots. Unlike an aged answer, they can keep the
+    // identity of an input table stable across many downstream lookups.
+    pub(super) captured: Map<Key, Entry>,
     survivors: usize,
 }
 
 impl Sharing {
     pub(super) fn trace(&mut self, old: &mut [Cell], live: &mut Vec<Cell>, bytes: usize) {
         self.young.clear();
-        self.words = 0;
+        self.words = self.captured.keys().map(|k| k.len()).sum();
         if self.aged.is_empty() {
             return;
         }
         let mut kept = Map::default();
         if live.len() <= 1 << 19 && bytes <= 1 << 20 {
-            'entries: for (mut key, result) in self.aged.drain() {
+            'entries: for (mut key, entry) in self.aged.drain() {
                 for x in &mut key[1..] {
                     if *x & KIND == 0 {
                         let Cell::Moved(id) = old[*x as usize] else {
@@ -44,12 +73,17 @@ impl Sharing {
                         *x = id;
                     }
                 }
-                self.words += key.len();
-                kept.insert(key, result);
+                kept.insert(key, entry);
+            }
+            // Judge pressure by surviving keys. Short-lived arguments can
+            // fill a generation between two uses of the same expensive call.
+            if kept.len() >= AGED_ENTRIES / 2 {
+                kept.retain(|_, entry| entry.second_chance());
             }
             // A cached result must never make another key eligible.
-            for result in kept.values_mut() {
-                gc::forward(old, live, result);
+            for (key, entry) in &mut kept {
+                self.words += key.len();
+                gc::forward(old, live, &mut entry.result);
             }
         }
         self.aged = kept;
@@ -61,14 +95,31 @@ impl Sharing {
 }
 
 impl Machine<'_> {
-    // A suspended argument might never be demanded. Intern it by ready
-    // values, without building tuples of transient heap identities. A
-    // single captured field also has a dedicated root across collections.
-    // Once a body is actually entered, all stable identities are useful.
+    // Trace roots before deciding which aged answers have live keys.
+    // Rebuild the table after relocation. Never hash a stale address.
+    pub(super) fn trace_captures(&mut self, old: &mut [Cell], live: &mut Vec<Cell>) {
+        let pressure = self.sharing.captured.len() >= CAPTURE_ENTRIES / 2;
+        for (mut key, mut entry) in std::mem::take(&mut self.sharing.captured) {
+            if (pressure && !entry.second_chance())
+                || !key[1..].iter().all(|&x| self.keep_capture(x))
+            {
+                continue;
+            }
+            for x in &mut key[1..] {
+                gc::forward(old, live, x);
+            }
+            gc::forward(old, live, &mut entry.result);
+            self.sharing.captured.insert(key, entry);
+        }
+    }
+
+    // Suspending an argument must not pin a tuple of transient inputs.
+    // Multiple captured slots can share a thunk once every heap binding
+    // has already survived a collection independently.
     #[inline]
     fn binding<const ENTERING: bool>(&self, raw: T, single: bool) -> Option<T> {
         let v = self.deref(raw);
-        if !ENTERING && !single && v & KIND == 0 {
+        if !ENTERING && !single && v & KIND == 0 && v as usize >= self.sharing.survivors {
             return None;
         }
         self.same_atom(v, v).then_some(v)
@@ -172,36 +223,33 @@ impl Machine<'_> {
                 }
             }
         }
-        if let [_, x] = key[..]
-            && let Some(&t) = self.captured.get(&(body, x))
-        {
+        let capture = key.len() == 2 || (!ENTERING && old);
+        if capture && let Some(entry) = self.sharing.captured.get_mut(&key) {
+            return entry.get(&self.cells);
+        }
+        if let Some(&t) = self.sharing.young.get(&key) {
             return (!matches!(self.cells[t as usize], Cell::Busy)).then_some(t);
         }
-        let hit = self.sharing.young.get(&key).or_else(|| {
-            if old {
-                self.sharing.aged.get(&key)
-            } else {
-                None
-            }
-        });
-        if let Some(&t) = hit {
-            return (!matches!(self.cells[t as usize], Cell::Busy)).then_some(t);
+        if old && let Some(entry) = self.sharing.aged.get_mut(&key) {
+            return entry.get(&self.cells);
+        }
+        if self.sharing.words + key.len() > KEY_WORDS {
+            return None;
         }
         if !ENTERING
-            && let [_, x] = key[..]
-            && self.captured.len() < 512
-            && self.keep_capture(x)
+            && capture
+            && self.sharing.captured.len() < CAPTURE_ENTRIES
+            && key[1..].iter().all(|&x| self.keep_capture(x))
         {
             let t = self.alloc(Cell::Thunk(body, env));
-            self.captured.insert((body, x), t);
+            self.sharing.words += key.len();
+            self.sharing.captured.insert(key, Entry::new(t));
             return Some(t);
         }
 
         // Bound aggregate key storage independently of function arity.
         keep &= self.sharing.aged.len() < AGED_ENTRIES;
-        if self.sharing.words + key.len() > KEY_WORDS
-            || (!keep && self.sharing.young.len() >= YOUNG_ENTRIES)
-        {
+        if !keep && self.sharing.young.len() >= YOUNG_ENTRIES {
             return None;
         }
         self.sharing.words += key.len();
@@ -211,7 +259,7 @@ impl Machine<'_> {
             self.alloc(Cell::Thunk(body, env))
         };
         if keep {
-            self.sharing.aged.insert(key, t);
+            self.sharing.aged.insert(key, Entry::new(t));
         } else {
             self.sharing.young.insert(key, t);
         }
@@ -439,6 +487,57 @@ mod tests {
     }
 
     #[test]
+    fn stable_captures_share_a_lazy_call_but_not_its_changed_inputs() {
+        for n in [4, 65] {
+            let p = difference(n, &[0, n - 1]);
+            let body = p.exprs.len() as E - n - 1;
+            let naturals = Naturals::default();
+            let mut c = Check::for_test(&p, &naturals);
+            c.prim.ops.insert(1, Op::Sub);
+            c.limit = 2;
+            let mut m = Machine::new(&c);
+            let x = m.alloc(Cell::Wide(19));
+            let y = m.alloc(Cell::Wide(5));
+            let scope = |m: &mut Machine<'_>, x, y, unused| {
+                let mut env = m.alloc(Cell::Slot(y, 0));
+                for _ in 1..n - 1 {
+                    env = m.alloc(Cell::Slot(unused, env));
+                }
+                m.alloc(Cell::Slot(x, env))
+            };
+            let env = scope(&mut m, x, y, NUM);
+            let _ = m.suspend(body, env).unwrap();
+            assert!(m.sharing.captured.is_empty(), "transient inputs");
+            m.args.extend([x, y]);
+            m.collect(&mut Atom(NUM)).unwrap();
+            let (x, y) = (m.args[0], m.args[1]);
+            let env = scope(&mut m, x, y, NUM);
+            let thunk = m.suspend(body, env).unwrap();
+            let changed = scope(&mut m, x, y, NUM | 7);
+            assert_eq!(m.suspend(body, changed), Some(thunk));
+            assert!(matches!(m.cells[thunk as usize], Cell::Thunk(..)));
+            for i in 0..CAPTURE_ENTRIES - 1 {
+                let dead = m.alloc(Cell::Wide(i as u64));
+                m.sharing
+                    .captured
+                    .insert(Key::from_slice(&[body, NUM | i as T]), Entry::new(dead));
+            }
+            m.collect(&mut Atom(NUM)).unwrap();
+            assert_eq!(m.sharing.captured.len(), 1);
+            let y = m.args.pop().unwrap();
+            let x = m.args.pop().unwrap();
+            let env = scope(&mut m, x, y, NUM);
+            let moved = m.suspend(body, env).unwrap();
+            assert_eq!(m.sharing.captured.len(), 1);
+            let swapped = scope(&mut m, y, x, NUM);
+            let other = m.suspend(body, swapped).unwrap();
+            assert_ne!(moved, other);
+            assert!(m.run(moved, &mut Args::new(), false) == Some(Scalar::Number(14)));
+            assert!(m.run(other, &mut Args::new(), false) == Some(Scalar::Number(0)));
+        }
+    }
+
+    #[test]
     fn unknown_inputs_and_pending_arguments_do_not_publish_body_answers() {
         let mut p = difference(2, &[1, 0]);
         let e = p.exprs.len() as E - 3;
@@ -561,6 +660,56 @@ mod tests {
     }
 
     #[test]
+    fn dead_bindings_cannot_evict_an_infrequently_used_live_call() {
+        let naturals = Naturals::default();
+        let p = Program::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        let live = m.alloc(Cell::Wide(7));
+        let dead = m.alloc(Cell::Wide(8));
+        let answer = m.alloc(Cell::Alias(NUM | 1));
+        for i in 0..AGED_ENTRIES as T {
+            let arg = if i == 0 { live } else { dead };
+            let key = Key::from_slice(&[1, arg, NUM | i]);
+            m.sharing.aged.insert(key, Entry::new(answer));
+        }
+        m.collect(&mut Atom(live)).unwrap();
+        assert_eq!(m.sharing.aged.len(), 1);
+        assert_eq!(m.sharing.words, 3);
+    }
+
+    #[test]
+    fn pressure_keeps_reused_calls_and_admits_the_next_working_set() {
+        let naturals = Naturals::default();
+        let p = Program::default();
+        let c = Check::for_test(&p, &naturals);
+        let mut m = Machine::new(&c);
+        let a = m.alloc(Cell::Wide(7));
+        let mut root = Atom(a);
+        for i in 0..AGED_ENTRIES as T {
+            let result = m.alloc(Cell::Alias(NUM | i));
+            let key = Key::from_slice(&[1, a, NUM | i]);
+            m.sharing.aged.insert(
+                key,
+                Entry {
+                    result,
+                    reused: i == 1,
+                },
+            );
+        }
+        m.collect(&mut root).unwrap();
+        assert_eq!(m.sharing.aged.len(), 1);
+        let Atom(live) = root else { unreachable!() };
+        let key = Key::from_slice(&[1, live, NUM | 1]);
+        let entry = &m.sharing.aged[&key];
+        assert!(!entry.reused);
+        assert_eq!(m.deref(entry.result), NUM | 1);
+        assert_eq!(m.sharing.words, key.len());
+        m.collect(&mut root).unwrap();
+        assert_eq!(m.sharing.aged.len(), 1);
+    }
+
+    #[test]
     fn cached_results_cannot_keep_other_keys_alive() {
         let naturals = Naturals::default();
         let p = Program::default();
@@ -570,12 +719,20 @@ mod tests {
         let b = m.alloc(Cell::Wide(8));
         let result = m.alloc(Cell::Alias(b));
         let other = m.alloc(Cell::Alias(NUM | 9));
-        m.sharing
-            .aged
-            .insert(Key::from_slice(&[1, a, a, NUM]), result);
-        m.sharing
-            .aged
-            .insert(Key::from_slice(&[1, a, b, NUM]), other);
+        m.sharing.aged.insert(
+            Key::from_slice(&[1, a, a, NUM]),
+            Entry {
+                result,
+                reused: true,
+            },
+        );
+        m.sharing.aged.insert(
+            Key::from_slice(&[1, a, b, NUM]),
+            Entry {
+                result: other,
+                reused: true,
+            },
+        );
         m.collect(&mut Atom(a)).unwrap();
         assert_eq!(m.sharing.aged.len(), 1);
         m.collect(&mut Atom(NUM)).unwrap();
