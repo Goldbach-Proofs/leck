@@ -656,7 +656,12 @@ fn warm_suffix_reuses_only_an_exact_pinned_prefix() -> Result<()> {
         let modules = &warm.report().modules;
         assert_eq!(modules.len(), 5);
         for m in modules {
-            assert_eq!(m.hybrid, Some(leck::HybridReplay::Independent), "{}", m.name);
+            assert_eq!(
+                m.hybrid,
+                Some(leck::HybridReplay::Independent),
+                "{}",
+                m.name
+            );
         }
         let key = modules[3].key.as_ref().unwrap();
         let path = root.join("store/records").join(format!("{key}.leck"));

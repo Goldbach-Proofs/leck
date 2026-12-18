@@ -245,7 +245,10 @@ impl PinnedImports {
             }
             indices.insert(node.name.clone(), nodes.len());
             let record = &self.records[i];
-            done.push((record.reused_report(self.plan.kernel)?, Some(record.clone())));
+            done.push((
+                record.reused_report(self.plan.kernel)?,
+                Some(record.clone()),
+            ));
             nodes.push(node);
         }
         let store = Store {

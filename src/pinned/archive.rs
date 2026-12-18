@@ -289,7 +289,9 @@ impl PinnedImports {
                 "snapshot module identity mismatch for {}",
                 r.module
             );
-            let report = r.reused_report(kernel).context("checking snapshot record")?;
+            let report = r
+                .reused_report(kernel)
+                .context("checking snapshot record")?;
             by_name.insert(r.module.clone(), nodes.len());
             modules.push(report);
             nodes.push(node);
