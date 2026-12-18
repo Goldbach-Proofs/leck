@@ -137,7 +137,7 @@ def local_definitions(tmp):
     # Exercise both kernels against identical negative inputs, including
     # the store that already contains the valid module under the same name.
     valid = binding(project, module)
-    cases = ["selectedField", "projectedCall", "liveIndex", "wideArithmetic"]
+    cases = ["selectedField", "wrappedFirst", "wrappedBase", "projectedCall", "liveIndex", "wideArithmetic"]
     command(["lean", "--run", ROOT / "tests/fixtures/ConversionFailures.lean",
              valid["path"], tmp, *cases], project)
     for case in cases:

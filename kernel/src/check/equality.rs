@@ -380,32 +380,45 @@ impl Check<'_> {
         }
         Ok(true)
     }
-    // Look through wrappers for the same field before forcing a record.
-    // If the search misses, keep the original application: unfolding its
-    // head can destroy a congruence or turn arithmetic into recursion.
-    // Finding the field only changes reduction order, never the verdict.
-    fn matching_projection(&mut self, field: V, original: V) -> R<Option<V>> {
-        let Proj(name, index, _) = self.node(field) else {
-            return Ok(None);
-        };
-        if self.delta_height(original).is_none() || self.numeric(original) {
-            return Ok(None);
+    // An eliminator may force a large input. First look through wrappers
+    // on the other side for a common application. Only a confirmed match
+    // settles the comparison. A miss leaves both original terms folded.
+    fn exposes(&mut self, target: V, term: V) -> R<bool> {
+        if self.major_input(target).is_none()
+            || self.delta_height(term).is_none()
+            || self.numeric(term)
+        {
+            return Ok(false);
         }
-        self.probe(|c| {
-            let mut v = original;
-            // A cached delta need not increment steps. Bound a chain of
-            // hits by the remainder of this same attempt.
+        let candidate = self.probe(|c| {
+            let mut t = term;
+            // A cached delta need not increment steps.
             for _ in c.steps..c.budget {
-                v = c.delta(v)?;
-                if let Proj(n, i, _) = c.node(v) {
-                    return Ok((n == name && i == index).then_some(v));
+                if c.delta_height(t).is_some() && !c.numeric(t) {
+                    t = c.delta(t)?;
+                } else if matches!(c.node(c.head(t)), Lam(..))
+                    || c.major_input(t).is_some_and(|m| c.is_constructor(m))
+                {
+                    let Some(next) = c.core_step(t)? else { break };
+                    t = next;
+                } else {
+                    break;
                 }
-                if c.delta_height(v).is_none() || c.numeric(v) {
+                if t == target {
                     break;
                 }
             }
-            Ok(None)
-        })
+            Ok(Some(t))
+        })?;
+        let Some(other) = candidate else {
+            return Ok(false);
+        };
+        // Nested attempts can compare arguments of a shared head. Searching
+        // unrelated receivers here can exhaust the enclosing comparison:
+        // two unrelated recursors often both project the first field.
+        Ok(target == other
+            || ((self.budget == u64::MAX || self.head(target) == self.head(other))
+                && self.speculate(target, other, true)? == Some(true)))
     }
     // Unfold a wrapper before its open argument. A recursive call on a
     // subtree often has the same head as the opposite side, but different
@@ -619,13 +632,8 @@ impl Check<'_> {
             {
                 return Ok(true);
             }
-            if let Some(v) = self.matching_projection(a, b)? {
-                b = v;
-                continue;
-            }
-            if let Some(v) = self.matching_projection(b, a)? {
-                a = v;
-                continue;
+            if self.exposes(a, b)? || self.exposes(b, a)? {
+                return Ok(true);
             }
             let left = self.core(a)?;
             let right = self.core(b)?;
@@ -1050,8 +1058,7 @@ mod tests {
         assert!(!c.eq(left, wrong).unwrap());
     }
 
-    #[test]
-    fn a_shared_projection_survives_asymmetric_unfolding() {
+    fn wrapped_naturals() -> (Program, Name, Name) {
         let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
         let mut p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
         // Add wrap : Nat → Nat := fun x => x at the height of Nat.add.
@@ -1083,6 +1090,51 @@ mod tests {
             name: outer,
             ..p.get(wrap).unwrap()
         });
+        (p, wrap, outer)
+    }
+
+    #[test]
+    fn a_wrapper_can_expose_a_recursor_without_running_it() {
+        let (p, wrap, outer) = wrapped_naturals();
+        let naturals = compute::Naturals::default();
+        for reverse in [false, true] {
+            let mut c = Check::for_test(&p, &naturals);
+            c.limit = p.decls.len() as u32;
+            let nat = c.v(Const(c.prim.nat, 0));
+            let x = c.local(nat);
+            let y = c.local(nat);
+            let motive = c.abstract_lam(x, nat);
+            let step = c.lams(&[x, y], y);
+            let u = c.h.levels.lists.intern(&[1]);
+            let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), u));
+            let n = c.v(Small(8192));
+            let call = c.apps(rec, &[motive, x, step, n]);
+            let wrap = c.v(Const(wrap, 0));
+            let outer = c.v(Const(outer, 0));
+            let arg = c.app(wrap, x);
+            let same = c.apps(rec, &[motive, arg, step, n]);
+            let wrapped = c.app(outer, same);
+            let (a, b) = if reverse {
+                (wrapped, call)
+            } else {
+                (call, wrapped)
+            };
+            assert!(c.eq(a, b).unwrap());
+            assert_eq!(c.h.memo[call as usize].core, 0);
+            assert_eq!(c.h.memo[same as usize].core, 0);
+            // Changing the initial value invalidates congruence even
+            // though the head, motive, step and iteration count match.
+            let changed = c.apps(rec, &[motive, y, step, n]);
+            let different = c.app(outer, changed);
+            assert!(!c.exposes(call, different).unwrap());
+            assert!(!c.eq(call, different).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_shared_projection_survives_asymmetric_unfolding() {
+        let (p, wrap, outer) = wrapped_naturals();
+        let nat_name = p.names.lookup("Nat").unwrap();
         let naturals = compute::Naturals::default();
         let mut c = Check::for_test(&p, &naturals);
         c.limit = p.decls.len() as u32;
@@ -1102,11 +1154,11 @@ mod tests {
         // becomes (x, wrap x). The two paths have already met.
         let outer = c.v(Const(outer, 0));
         let long = c.app(outer, wrapped);
-        assert_eq!(c.matching_projection(field, long).unwrap(), Some(field));
+        assert!(c.exposes(field, long).unwrap());
         // Both unfoldings are now cached. With only one step left, leave
         // the original expression for ordinary comparison.
         c.budget = c.steps + 1;
-        assert_eq!(c.matching_projection(field, long).unwrap(), None);
+        assert!(!c.exposes(field, long).unwrap());
         c.budget = u64::MAX;
         assert_eq!(c.speculate(wrapped, long, false).unwrap(), Some(true));
         // The ordinary comparison must also expose the projection before
@@ -1116,10 +1168,11 @@ mod tests {
         assert_eq!(c.h.memo[record as usize].wh, 0);
 
         let other = c.v(Proj(pair, 1, record));
-        assert_eq!(c.matching_projection(other, long).unwrap(), None);
+        assert!(!c.exposes(other, long).unwrap());
         assert!(!c.eq(wrapped, other).unwrap());
         let swapped = c.apps(mk, &[nat, nat, two, one]);
         let different = c.v(Proj(pair, 0, swapped));
+        assert!(!c.exposes(different, long).unwrap());
         assert!(!c.eq(long, different).unwrap());
     }
 

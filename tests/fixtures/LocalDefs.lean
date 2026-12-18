@@ -66,6 +66,43 @@ theorem selectFirst (x y : Nat) :
     ((x, nested x), y).1.1 = ((x, nested y), y).1.1 := Eq.refl _
 theorem selectLast (x y : Nat) :
     (x, (nested x, y)).2.2 = (x, (nested y, y)).2.2 := Eq.refl _
+
+-- Unfolding the outer Nat recursion once exposes the same List operation.
+-- The recursors both use PProd.fst internally, but run on different data.
+-- Neither direction of conversion needs the seed of the search.
+def expandBranch (i n : Nat) : List Nat := [n, n + i]
+def branches (x : Nat) : Nat → List Nat
+  | 0 => if nested x == 0 then [] else [x]
+  | k+1 => (branches x k).flatMap (expandBranch k)
+theorem expandLast (x : Nat) :
+    branches x 2 = (branches x 1).flatMap (expandBranch 1) := Eq.refl _
+
+-- The common filter starts an argument comparison. Probing the unrelated
+-- recursion inside flatMap must not prevent that comparison from finishing.
+theorem filteredBranches :
+    (branches 0 2).filter (fun t => t == 0) =
+    ((branches 0 1).flatMap (expandBranch 1)).filter (fun t => t == 0) := Eq.refl _
+
+def prune (x : Nat) : Nat → List Nat
+  | 0 => if nested x == 0 then [] else [x]
+  | k+1 => (prune x k).filter (fun p => p == k)
+theorem pruneLast (x : Nat) :
+    (prune x 1).filter (fun p => p == 1) = prune x 2 := Eq.refl _
+
+-- These examples need a deeper stack when compiling the source in Lean.
+-- The independent checker can compare the suspended calls directly.
+def keepBase (x n : Nat) := Nat.rec (motive := fun _ => Nat) x (fun _ v => v) n
+def through (x : Nat) := x
+section
+set_option maxRecDepth 200000
+set_option maxHeartbeats 5000000
+
+theorem hiddenRecursor (x : Nat) :
+    Nat.rec (motive := fun _ => Nat) x (fun _ v => v) (nested x) =
+    through (keepBase (through x) (nested (through x))) := Eq.refl _
+theorem knownConstructor (x : Nat) : Nat.pred (Nat.succ (nested x)) = nested x := Eq.refl _
+end
+
 abbrev hidden (n : Nat) (b : Tag n) : Prop :=
   (fun (_ : Nat) (_ : Bool) => True) n b
 theorem unfoldAbbreviation (x y : Nat) (h : hidden (nested x) false) :
@@ -99,6 +136,15 @@ theorem selected (x : Nat) (h : ∃ i : Nat, i < 40000 ∧ x ≤ i) : pick x = 1
 -- tests use its type with the original proof, one change per module.
 theorem selectedField (p : (Nat × Nat) × Nat) : p.1.1 = p.1.1 := Eq.refl p.1.1
 def selectedFieldMismatch : Prop := ∀ p : (Nat × Nat) × Nat, p.1.2 = p.1.1
+
+def firstOf (x y : Nat) := (x, y).1
+theorem wrappedFirst (x y : Nat) : (x, y).1 = firstOf x 0 := Eq.refl (x, y).1
+def wrappedFirstMismatch : Prop := ∀ x y : Nat, (x, y).1 = firstOf y 0
+
+theorem wrappedBase (x _y n : Nat) :
+    Nat.rec (motive := fun _ => Nat) x (fun _ v => v) n = through (keepBase x n) := Eq.refl _
+def wrappedBaseMismatch : Prop := ∀ x y n : Nat,
+  Nat.rec (motive := fun _ => Nat) x (fun _ v => v) n = through (keepBase y n)
 
 theorem projectedCall (p : (Nat → Nat) × Nat) (x _y : Nat) :
     (id p).1 x = p.1 x := Eq.refl (p.1 x)

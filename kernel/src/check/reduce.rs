@@ -74,6 +74,29 @@ impl Check<'_> {
         Ok(t)
     }
 
+    // The argument that a head reduction would have to inspect. A projection
+    // can itself be applied to more arguments. An unsaturated eliminator
+    // does not yet need any input.
+    pub(super) fn major_input(&self, t: V) -> Option<V> {
+        match self.node(self.head(t)) {
+            Proj(_, _, x) => Some(x),
+            Const(k, _) => {
+                let pos = match self.p.get(k)?.kind {
+                    Kind::Rec(i) => self.p.recs[i as usize].major(),
+                    Kind::Quot(2) => 3,
+                    Kind::Quot(3) => 4,
+                    _ => return None,
+                };
+                self.slice(t).get(pos).copied()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_constructor(&self, t: V) -> bool {
+        matches!(self.node(self.head(t)), Const(k, _) if self.p.ctor(k).is_some())
+    }
+
     // None means that the head is already stuck, not a failed reduction.
     pub(super) fn core_step(&mut self, t: V) -> R<Option<V>> {
         match self.node(t) {
@@ -184,16 +207,16 @@ impl Check<'_> {
         }
         // K checks the type before forcing its proof. Unfolding first
         // can expand an arbitrarily long chain of otherwise trivial casts.
-        let mut major = if r.k {
+        // A visible constructor already selects the rule. Normalizing it
+        // first could force its fields (e.g. computing the predecessor of a
+        // successor whose branch ignores that predecessor).
+        let mut major = if r.k || self.is_constructor(item) {
             item
         } else {
             let major = self.whnf(item)?;
             self.expand_literal(major)?
         };
-        if r.rules.len() == 1
-            && (r.k
-                || !matches!(self.node(self.head(major)),Const(n,_) if self.p.ctor(n).is_some()))
-        {
+        if r.rules.len() == 1 && (r.k || !self.is_constructor(major)) {
             let name = r.rules[0].ctor;
             let info = self
                 .p
@@ -334,6 +357,40 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visible_constructor_selects_a_branch_without_forcing_its_payload() {
+        let bytes = include_bytes!("../input/fixtures/open-arithmetic.ndjson");
+        let p = Program::decode(&bytes[..], bytes.len() as u64).unwrap();
+        let naturals = compute::Naturals::default();
+        let mut c = Check::for_test(&p, &naturals);
+        c.limit = p.decls.len() as u32;
+        let nat = c.v(Const(c.prim.nat, 0));
+        let x = c.local(nat);
+        let y = c.local(nat);
+        let motive = c.abstract_lam(x, nat);
+        let step = c.lams(&[x, y], y);
+        let levels = c.h.levels.lists.intern(&[1]);
+        let rec = c.v(Const(p.names.lookup("Nat.rec").unwrap(), levels));
+        let one = c.v(Small(1));
+        let two = c.v(Small(2));
+        let n = c.v(Small(8192));
+        let payload = c.apps(rec, &[motive, one, step, n]);
+        let succ = c.v(Const(c.prim.succ, 0));
+        let item = c.app(succ, payload);
+        let discard = c.lams(&[x, y], two);
+        let partial = c.apps(rec, &[motive, one, discard]);
+        assert_eq!(c.major_input(partial), None);
+        let call = c.app(partial, item);
+        assert_eq!(c.major_input(call), Some(item));
+        assert_eq!(c.core(call).unwrap(), two);
+        assert_eq!(c.h.memo[item as usize].wh, 0);
+        assert_eq!(c.h.memo[payload as usize].core, 0);
+        // A different branch can still demand the same suspended payload.
+        let use_field = c.lams(&[x, y], x);
+        let call = c.apps(rec, &[motive, two, use_field, item]);
+        assert_eq!(c.core(call).unwrap(), one);
+    }
 
     #[test]
     fn a_deep_recursor_does_not_consume_a_frame_per_step() {
