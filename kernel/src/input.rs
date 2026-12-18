@@ -57,6 +57,8 @@ fn grow<T: Clone>(v: &mut Vec<T>, i: u32, missing: T) -> R<()> {
 struct Reader {
     p: Program,
     meta: bool,
+    #[cfg(test)]
+    slow_lines: usize,
     // Until the first gap, exprs and uses have identical dense indices.
     // Once a gap appears we always check the expression for a hole.
     sparse_exprs: bool,
@@ -77,6 +79,8 @@ impl Reader {
         Self {
             p,
             meta: false,
+            #[cfg(test)]
+            slow_lines: 0,
             sparse_exprs: false,
             aliases: Default::default(),
             level_depth: vec![0],
@@ -460,6 +464,10 @@ impl Reader {
         Ok(())
     }
     fn slow_line(&mut self, line: &[u8]) -> R<()> {
+        #[cfg(test)]
+        {
+            self.slow_lines += 1;
+        }
         let json::Record(o) = serde_json::from_slice(line)
             .map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
         let Some(obj) = o.as_object() else {
@@ -711,7 +719,9 @@ impl Reader {
         let f = dec(&mut a)?;
         a = a.strip_prefix(br#"},"ie":"#)?;
         let i = dec(&mut a)?;
-        let rest = a.strip_prefix(b"}\n")?;
+        let rest = a
+            .strip_prefix(b"}\n")
+            .or_else(|| a.strip_prefix(b"}\r\n"))?;
         let x = f as usize;
         let y = arg as usize;
         if i >= MAX || i as usize != self.p.exprs.len() || self.sparse_exprs {
@@ -724,7 +734,10 @@ impl Reader {
         Some(s.len() - rest.len())
     }
     #[inline]
-    fn line(&mut self, s: &[u8]) -> R<()> {
+    fn line(&mut self, line: &[u8]) -> R<()> {
+        // The splitter consumes LF. Accept CRLF in the compact paths too,
+        // leaving the original bytes for JSON validation and diagnostics.
+        let s = line.strip_suffix(b"\r").unwrap_or(line);
         if self.meta
             && let Some((id, tag, x, y, name)) = fast(s)
         {
@@ -743,7 +756,7 @@ impl Reader {
         {
             return r;
         }
-        self.slow_line(s)
+        self.slow_line(line)
     }
 }
 
