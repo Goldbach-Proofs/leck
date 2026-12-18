@@ -157,15 +157,18 @@ impl Plan {
             "project uses incompatible Lean toolchain {}",
             ws.githash
         );
-        // A native worker reports its own compiler hash. Check the selected Lake toolchain independently.
-        let actual = process::output(
-            Command::new(ws.sysroot.join("bin/lean")).arg("--githash"),
-            None,
-        )?;
-        ensure!(
-            std::str::from_utf8(&actual)?.trim() == LEAN_COMMIT,
-            "selected Lake toolchain is incompatible"
-        );
+        // A Lake workspace reports the worker's hash, so also check the selected
+        // compiler. Prepared inputs already obtained ws.githash from that binary.
+        if matches!(req.inputs, Inputs::LakeProject { .. }) {
+            let actual = process::output(
+                Command::new(ws.sysroot.join("bin/lean")).arg("--githash"),
+                None,
+            )?;
+            ensure!(
+                std::str::from_utf8(&actual)?.trim() == LEAN_COMMIT,
+                "selected Lake toolchain is incompatible"
+            );
+        }
         ensure!(
             baseline.search_path.is_empty() || !baseline.modules.is_empty(),
             "a baseline search path requires explicit trusted foundation modules"

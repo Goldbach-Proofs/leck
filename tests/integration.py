@@ -54,6 +54,34 @@ def binding(project, module):
     return {"name": module, "path": str(path), "sha256": list(map(digest, parts))}
 
 
+def prepared_compiler_probe(tmp, project, store):
+    """Count compiler probes without requiring a second toolchain installation."""
+    prefix = tmp / "probe"
+    (prefix / "bin").mkdir(parents=True)
+    lean = prefix / "bin/lean"
+    lean.write_text(
+        '#!/bin/sh\n'
+        'case "$1" in\n'
+        '  --print-prefix) echo "$PROBE_PREFIX" ;;\n'
+        '  --githash) echo probe >> "$PROBE_PREFIX/calls"; echo "$PROBE_HASH" ;;\n'
+        '  *) exit 1 ;;\n'
+        'esac\n'
+    )
+    lean.chmod(0o755)
+    # Stop at digest validation so no worker needs to load this synthetic sysroot.
+    manifest = prefix / "prepared.json"
+    manifest.write_text(json.dumps({"targets": [MAIN], "modules": [
+        {"name": MAIN, "path": "unused.olean", "sha256": ["invalid"]}]}))
+    env = dict(os.environ, PATH=str(lean.parent) + os.pathsep + os.environ["PATH"],
+               PROBE_PREFIX=str(prefix), PROBE_HASH=command(["lean", "--githash"], project).strip())
+    report = run(project, store, "--prepared", manifest, env=env, status=2)
+    assert "invalid part digests" in report["reason"], report
+    assert (prefix / "calls").read_text().splitlines() == ["probe"]
+    env["PROBE_HASH"] = "wrong"
+    report = run(project, store, "--prepared", manifest, env=env, status=2)
+    assert "incompatible Lean toolchain" in report["reason"], report
+
+
 def large_numeral_imports(tmp):
     """Exercise both directions of the worker stream with real compiled imports."""
     project = tmp / "large-numerals"
@@ -255,6 +283,8 @@ def main(tmp):
     assert all(sum(row(r, m)["replay_count"] for r in reports) == 1 for m in states(cold))
     print("damaged stores recover; simultaneous processes replay each module once", flush=True)
 
+    if os.name == "posix":
+        prepared_compiler_probe(tmp, project, store)
     manifest = tmp / "prepared.json"
     inp = {"targets": [MAIN], "modules": [binding(project, name) for name in states(cold)]}
     manifest.write_text(json.dumps(inp))
