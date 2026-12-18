@@ -9,6 +9,7 @@ cargo test --locked --workspace
 cargo test --locked -p leck-kernel --features worker,malachite
 cargo build --locked --bins --example judge
 lake build leck-worker Leck:shared
+lake env lean tests/Audit.lean
 sh scripts/test-nat-export.sh
 export LECK_BIN="$root/target/debug/leck" LECK_WORKER="$root/.lake/build/bin/leck-worker"
 cargo test --locked --test session -- --ignored

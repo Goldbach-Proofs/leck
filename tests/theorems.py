@@ -215,11 +215,13 @@ def suite(tmp):
         "import Diamond.Trust\n"
         "theorem One.good : 1 + 1 = 2 := rfl\n"
         "theorem One.assumed : True := Trust.indirect\n"
+        "theorem One.prime : True := True.intro\n"
         "theorem One.unfinished : True := by sorry\n"
         "theorem One.index : (⟨0, by decide⟩ : Fin 3) = 0 := rfl\n"
         "theorem One.poly.{u} : ∀ (α : Type u) (x : α), x = x := fun _ _ => rfl\n")
     (src / "Two.lean").write_text(
-        "import Diamond.Extra\nimport Diamond.Trust\ntheorem Two.other : True := Trust.indirect\n")
+        "import Diamond.Extra\nimport Diamond.Trust\ntheorem Two.other : True := Trust.indirect\n"
+        "theorem Two.prepare : True := True.intro\ntheorem Two.again : True := True.intro\n")
     goal = tmp / "official.txt"
     goal.write_text("Nat.succ 1 = 2\n")
     check_incomplete_import(tmp, project, goal)
@@ -312,6 +314,14 @@ def suite(tmp):
     assert assumed["axioms"] == ["Trust.first"], assumed
     second = query("inspect", "+Diamond.Two", "Two.other", cache=isolated)
     assert second["axioms"] == assumed["axioms"] and second["audit"]["shared"] > 0, second
+    # Both foundation boundaries (True and True.intro) come from a shared pack on
+    # the first visit to the wider view. The next theorem must find them in that view.
+    boundaries = tmp / "boundaries"
+    query("inspect", "+Diamond.One", "One.prime", cache=boundaries)
+    for theorem, shared in (("Two.prepare", 2), ("Two.again", 0)):
+        counted = query("inspect", "+Diamond.Two", theorem, cache=boundaries)
+        assert counted["axioms"] == [], counted
+        assert counted["audit"] == {"visited": 1, "hits": 2, "cached": 2, "shared": shared}, counted
     # A redundant explicit import from an already pinned foundation does not alter any binding.
     (src / "FoundationPart.lean").write_text("def authorityValue : Nat := 1\n")
     (src / "Foundation.lean").write_text("import Diamond.FoundationPart\n")
