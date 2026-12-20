@@ -79,4 +79,5 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-          python3 scripts/test-dist.py || python scripts/test-dist.py
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/test-dist.py
