@@ -861,7 +861,16 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
     {
         use std::os::unix::fs::PermissionsExt;
         let wrapper = root.join("count-worker");
-        fs::write(&wrapper, b"#!/bin/sh\nif [ \"$1\" = serve ]; then echo \"$LEAN_NUM_THREADS\" >> \"$0.starts\"; fi\nexec \"$LECK_WORKER\" \"$@\"\n")?;
+        fs::write(
+            &wrapper,
+            br#"#!/bin/sh
+case "$1" in
+    serve) echo "$LEAN_NUM_THREADS" >> "$0.starts" ;;
+    capabilities) echo probe >> "$0.probes" ;;
+esac
+exec "$LECK_WORKER" "$@"
+"#,
+        )?;
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
         let mut library = roots.clone();
         library.worker = Some(wrapper.clone());
@@ -884,12 +893,25 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
         target.worker = Some(wrapper);
         target.jobs = 4;
         target.threads_per_module = 4;
+        let probes = root.join("count-worker.probes");
+        fs::write(&probes, "")?;
         let mut checked = four.verify_with_imports(&opened, &target).unwrap();
         assert_eq!(
             checked.theorem("Lib.answer").check(&goal).matches_goal,
             Some(true)
         );
         assert_eq!(fs::read_to_string(starts)?, "4\n");
+        assert_eq!(fs::read_to_string(&probes)?, "probe\n");
+        drop(checked);
+        // A target already in the pin forces ordinary resolution. Each request
+        // must probe again, but falling back must not start a second probe.
+        target.inputs = prepared(root, &["Lib.Mid"], &["Lib.Base", "Lib.Mid"])?.inputs;
+        for count in 2..=3 {
+            let module = four.verify_with_imports(&opened, &target).unwrap();
+            assert_eq!(module.pinned_imports(), 0);
+            assert_eq!(module.report().modules.last().unwrap().replay_count, 1);
+            assert_eq!(fs::read_to_string(&probes)?, "probe\n".repeat(count));
+        }
     }
     let archives = root.join("snapshots");
     let id = pin.publish_snapshot(&archives)?;

@@ -798,13 +798,23 @@ impl Session {
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
         );
-        let fast = if let (Some(pin), Inputs::PreparedModules(input)) = (pin, &req.inputs) {
+        let pinned = if let (Some(pin), Inputs::PreparedModules(input)) = (pin, &req.inputs) {
             self.check_context(req, &pin.plan)?;
             ensure!(
                 pin.store_root == self.store.root
                     && foundation_id(&input.baseline)? == self.foundation
-                    && input.baseline.search_path == self.baseline.search_path
-                    && process::worker_path(req.worker.as_deref())?.0 == self.program,
+                    && input.baseline.search_path == self.baseline.search_path,
+                "pinned request has a different foundation, store or worker"
+            );
+            Some((pin, input))
+        } else {
+            None
+        };
+        // Keep the validated path and capabilities together for this request's fallback.
+        let probe = process::worker_path(req.worker.as_deref())?;
+        let fast = if let Some((pin, input)) = pinned {
+            ensure!(
+                probe.0 == self.program,
                 "pinned request has a different foundation, store or worker"
             );
             let worker = self.ready_lane(req.threads_per_module)?;
@@ -822,7 +832,8 @@ impl Session {
         let (plan, prior, pinned_imports) = if let Some(target) = fast {
             (target.plan, target.done, target.pinned)
         } else {
-            let plan = Plan::resolve_in(req, Some(&self.sysroot), None, self.kernel)?;
+            let plan =
+                Plan::resolve_with_worker(req, Some(&self.sysroot), None, self.kernel, probe)?;
             self.check_context(req, &plan)?;
             (plan, None, 0)
         };

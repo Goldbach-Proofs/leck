@@ -83,7 +83,17 @@ impl Plan {
             req.jobs > 0 && req.threads_per_module > 0,
             "parallelism limits must be positive"
         );
-        let (worker, capabilities) = process::worker_path(req.worker.as_deref())?;
+        let probe = process::worker_path(req.worker.as_deref())?;
+        Self::resolve_with_worker(req, selected, staging, kernel, probe)
+    }
+
+    pub(crate) fn resolve_with_worker(
+        req: &VerifyRequest,
+        selected: Option<&Path>,
+        staging: Option<&Path>,
+        kernel: crate::Kernel,
+        (worker, capabilities): (PathBuf, process::Capabilities),
+    ) -> Result<Self> {
         kernel.require(capabilities.independent_kernel)?;
         let mut build_ms = 0;
         let (mut ws, baseline, bindings, strict) = match &req.inputs {
