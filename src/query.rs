@@ -886,11 +886,17 @@ impl Session {
             let job = Job {
                 index,
                 lane: 0,
-                deps,
                 retain: true,
                 lazy_foundation: !self.reuse_foundation_goals,
             };
-            let result = crate::check_one(req, &plan, &self.store, self.lane.exclusive(), job);
+            let result = crate::check_one(
+                req,
+                &plan,
+                &self.store,
+                self.lane.exclusive(),
+                job,
+                move || Ok(deps),
+            );
             let mut result = match result {
                 Ok(v) => v,
                 Err(e) => {
