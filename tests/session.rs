@@ -866,7 +866,10 @@ fn pinned_imports_are_immutable_and_follow_actual_target_imports() -> Result<()>
             br#"#!/bin/sh
 case "$1" in
     serve) echo "$LEAN_NUM_THREADS" >> "$0.starts" ;;
-    capabilities) echo probe >> "$0.probes" ;;
+    capabilities)
+        echo probe >> "$0.probes"
+        if [ -f "$0.caps" ]; then exec cat "$0.caps"; fi
+        ;;
 esac
 exec "$LECK_WORKER" "$@"
 "#,
@@ -903,10 +906,40 @@ exec "$LECK_WORKER" "$@"
         assert_eq!(fs::read_to_string(starts)?, "4\n");
         assert_eq!(fs::read_to_string(&probes)?, "probe\n");
         drop(checked);
+        // A changed worker at the same path must not inherit the pinned
+        // plan's capabilities or its module policy.
+        let caps = root.join("count-worker.caps");
+        let actual: serde_json::Value = serde_json::from_slice(
+            &Command::new(target.worker.as_ref().unwrap())
+                .arg("capabilities")
+                .output()?
+                .stdout,
+        )?;
+        let mut no_queries = actual.clone();
+        no_queries["theoremQueries"] = 0.into();
+        let mut new_policy = actual;
+        new_policy["policy"] = true.into();
+        new_policy["modulePolicyId"] = "different-policy".into();
+        for changed in [no_queries, new_policy] {
+            fs::write(&caps, serde_json::to_vec(&changed)?)?;
+            for pin in [Some(&opened), None] {
+                let result = match pin {
+                    Some(pin) => four.verify_with_imports(pin, &target),
+                    None => four.verify_module(&target),
+                };
+                assert!(matches!(
+                    result,
+                    Err(r) if r.outcome == Outcome::Incomplete
+                        && r.reason.as_deref() == Some("worker capabilities changed during the session")
+                ));
+            }
+        }
+        fs::remove_file(caps)?;
+        fs::write(&probes, "")?;
         // A target already in the pin forces ordinary resolution. Each request
         // must probe again, but falling back must not start a second probe.
         target.inputs = prepared(root, &["Lib.Mid"], &["Lib.Base", "Lib.Mid"])?.inputs;
-        for count in 2..=3 {
+        for count in 1..=2 {
             let module = four.verify_with_imports(&opened, &target).unwrap();
             assert_eq!(module.pinned_imports(), 0);
             assert_eq!(module.report().modules.last().unwrap().replay_count, 1);

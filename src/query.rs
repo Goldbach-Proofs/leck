@@ -245,15 +245,11 @@ pub struct Session {
     aux: Store,
     baseline: Baseline,
     foundation: String,
-    goal_policy_id: Option<String>,
-    theorem_inspector_id: Option<String>,
+    capabilities: process::Capabilities,
     sysroot: PathBuf,
     program: PathBuf,
     lane: ResidentLane,
     lane_threads: usize,
-    supports_foundation_goals: bool,
-    supports_goal_applications: bool,
-    supports_goal_limits: bool,
     goal_limits: GoalLimits,
     reuse_foundation_goals: bool,
     uses: usize,
@@ -408,8 +404,7 @@ impl Session {
         Ok(Self {
             kernel,
             foundation: foundation_id(&baseline)?,
-            goal_policy_id: capabilities.goal_policy_id,
-            theorem_inspector_id: capabilities.theorem_inspector_id,
+            capabilities,
             baseline,
             sysroot,
             program,
@@ -417,9 +412,6 @@ impl Session {
             aux,
             lane: ResidentLane::default(),
             lane_threads: 1,
-            supports_foundation_goals: capabilities.foundation_goals == 1,
-            supports_goal_applications: capabilities.goal_applications == 1,
-            supports_goal_limits: capabilities.goal_limits == 1,
             goal_limits: GoalLimits::default(),
             reuse_foundation_goals: false,
             uses: 0,
@@ -437,7 +429,7 @@ impl Session {
         threads_per_module: std::num::NonZeroUsize,
     ) -> Result<()> {
         ensure!(
-            self.supports_foundation_goals,
+            self.capabilities.foundation_goals == 1,
             "worker lacks resident foundation goals"
         );
         self.rotate_lane(threads_per_module.get());
@@ -448,7 +440,7 @@ impl Session {
     /// Set limits for subsequent goal elaborations, including verified specification contexts.
     pub fn set_goal_limits(&mut self, limits: GoalLimits) -> Result<()> {
         ensure!(
-            limits.is_default() || self.supports_goal_limits,
+            limits.is_default() || self.capabilities.goal_limits == 1,
             "the selected worker does not support goal elaboration limits"
         );
         self.goal_limits = limits;
@@ -735,6 +727,7 @@ impl Session {
             plan.kernel == self.kernel
                 && plan.queries
                 && plan.worker == self.program
+                && plan.module_policy_id == self.capabilities.module_policy_id
                 && plan.sysroot == self.sysroot
                 && foundation_id(&plan.baseline)? == self.foundation
                 && plan.baseline.search_path == self.baseline.search_path
@@ -810,13 +803,15 @@ impl Session {
         } else {
             None
         };
-        // Keep the validated path and capabilities together for this request's fallback.
+        // The resident lane and the pin can outlive the executable at this
+        // path. Validate the current probe before either route uses it.
         let probe = process::worker_path(req.worker.as_deref())?;
+        ensure!(probe.0 == self.program, "request uses a different worker");
+        ensure!(
+            probe.1 == self.capabilities,
+            "worker capabilities changed during the session"
+        );
         let fast = if let Some((pin, input)) = pinned {
-            ensure!(
-                probe.0 == self.program,
-                "pinned request has a different foundation, store or worker"
-            );
             let worker = self.ready_lane(req.threads_per_module)?;
             ensure!(worker.pinned_imports, "worker lacks pinned imports support");
             match pin.target(input, worker) {
@@ -1208,6 +1203,7 @@ impl VerifiedTheorem<'_, '_> {
         let module = &mut self.module;
         let inspector = module
             .session
+            .capabilities
             .theorem_inspector_id
             .clone()
             .context("the selected worker has no theorem inspector")?;
@@ -1316,8 +1312,8 @@ impl VerifiedTheorem<'_, '_> {
         let start = Instant::now();
         let mut report = TheoremReport::initial(self.module.report.clone(), &self.name);
         report.goal_policy = PolicyResult {
-            id: self.module.session.goal_policy_id.clone(),
-            state: if self.module.session.goal_policy_id.is_some() {
+            id: self.module.session.capabilities.goal_policy_id.clone(),
+            state: if self.module.session.capabilities.goal_policy_id.is_some() {
                 PolicyState::NotRun
             } else {
                 PolicyState::NotConfigured
@@ -1344,14 +1340,14 @@ impl VerifiedTheorem<'_, '_> {
     ) -> Result<()> {
         let module = &mut self.module;
         ensure!(
-            policy_input.is_none() || module.session.goal_policy_id.is_some(),
+            policy_input.is_none() || module.session.capabilities.goal_policy_id.is_some(),
             "the selected worker has no goal policy"
         );
         let mut context = None;
         let goal_path = if let Some(g) = goal {
             if let Some(op) = operator {
                 ensure!(
-                    module.session.supports_goal_applications,
+                    module.session.capabilities.goal_applications == 1,
                     "worker does not support applied goals"
                 );
                 out.goal = Some(hash(&serde_json::to_vec(&(
@@ -1579,7 +1575,7 @@ impl crate::Kernel {
         if let Err(e) = session.set_goal_limits(limits) {
             return TheoremReport::incomplete(name, "setup", e.to_string());
         }
-        if policy_input.is_some() && session.goal_policy_id.is_none() {
+        if policy_input.is_some() && session.capabilities.goal_policy_id.is_none() {
             return TheoremReport::incomplete(
                 name,
                 "setup",
@@ -1674,7 +1670,7 @@ impl crate::Kernel {
             Ok(s) => s,
             Err(e) => return TheoremReport::incomplete(name, "setup", format!("{e:#}")),
         };
-        if policy_input.is_some() && session.goal_policy_id.is_none() {
+        if policy_input.is_some() && session.capabilities.goal_policy_id.is_none() {
             return TheoremReport::incomplete(
                 name,
                 "setup",

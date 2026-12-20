@@ -133,7 +133,7 @@ fn inject_lean_dll_path(cmd: &mut Command, sysroot: Option<&Path>) {
 #[cfg(not(windows))]
 fn inject_lean_dll_path(_cmd: &mut Command, _sysroot: Option<&Path>) {}
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 pub(crate) struct Capabilities {
     #[serde(default, rename = "independentKernel")]
     pub independent_kernel: u32,

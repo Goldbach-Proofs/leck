@@ -45,6 +45,8 @@ The handle owns its copied files until it is dropped. An issued handle can survi
 
 Worker replacement drops its in-memory Lean environment. A subsequent request can restore the imports from the handle's private certificates. The default limit is 16 submitted modules. Hosts can select a request count and Linux RSS threshold through `SessionConfig::limits`, and enforce a hard process memory limit separately. Preloading helps when consecutive targets use the same ordered import prefix. Pinning on its own also works when their import orders vary.
 
+Within a session, `verify_with_imports` probes the worker once per request and reuses the result if it falls back to ordinary resolution. If the same path advertises different capabilities or policy identifiers, both `verify_with_imports` and `verify_module` return `incomplete`. Open a new session after replacing a worker.
+
 In hybrid mode every reused module retains the kernel that checked it, including modules after the pinned prefix. A record with missing or unexpected hybrid provenance stops verification with `incomplete`.
 
 ## Publish imports for multiple processes
