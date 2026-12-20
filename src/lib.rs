@@ -155,7 +155,6 @@ impl Record {
 struct Job {
     index: usize,
     lane: usize,
-    deps: Vec<Dependency>,
     retain: bool,
     lazy_foundation: bool,
 }
@@ -189,6 +188,7 @@ fn module_report(name: &str, state: State, reason: Option<String>) -> ModuleRepo
 fn retry_official(
     plan: &Plan,
     job: &Job,
+    deps: &[Dependency],
     target: bool,
     output: &Path,
     worker: &mut Option<Worker>,
@@ -210,7 +210,7 @@ fn retry_official(
     )?;
     let reply = official.check(
         &plan.nodes[job.index],
-        &job.deps,
+        deps,
         1,
         target,
         &process::CheckOutput {
@@ -238,6 +238,7 @@ fn check_one(
     store: &Store,
     worker: &mut Option<Worker>,
     job: Job,
+    resolve_dependencies: impl FnOnce() -> Result<Vec<Dependency>>,
 ) -> Result<Completed> {
     let start = Instant::now();
     let node = &plan.nodes[job.index];
@@ -274,6 +275,8 @@ fn check_one(
         }
         record.check_kernel(plan.kernel)?;
     }
+    // Only replay and retained queries need the full transitive closure.
+    let deps = resolve_dependencies()?;
     emit_progress(serde_json::json!({
         "event": "module_start",
         "lane": job.lane,
@@ -299,7 +302,7 @@ fn check_one(
     );
     let mut reply = active.check(
         node,
-        &job.deps,
+        &deps,
         req.threads_per_module,
         target,
         &process::CheckOutput {
@@ -323,8 +326,8 @@ fn check_one(
             let attempts = reply.replay_count;
             // Never publish a file touched by the interrupted checker.
             tmp = store.temporary()?;
-            (reply, retry_rss) =
-                retry_official(plan, &job, target, &tmp, worker).unwrap_or_else(|e| {
+            (reply, retry_rss) = retry_official(plan, &job, &deps, target, &tmp, worker)
+                .unwrap_or_else(|e| {
                     (
                         process::Reply::incomplete(format!("official retry: {e:#}"), 0),
                         None,
@@ -441,7 +444,9 @@ fn dispatch(
     let count = query_target.unwrap_or(plan.nodes.len());
     let origin = Instant::now();
     let lanes = req.jobs.min(count);
-    let mut results: Vec<Option<Completed>> = (0..count).map(|_| None).collect();
+    // The scheduler publishes each result before making its dependents ready.
+    // Lanes can then read the completed closure without waiting on other jobs.
+    let results: Vec<OnceLock<Completed>> = (0..count).map(|_| OnceLock::new()).collect();
     let mut remaining = vec![0usize; count];
     let mut users = vec![Vec::new(); count];
     let mut ready = VecDeque::new();
@@ -457,6 +462,7 @@ fn dispatch(
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = mpsc::channel();
         let mut queues = Vec::new();
+        let results = &results;
         for lane in 0..lanes {
             let (send, recv) = mpsc::channel::<Job>();
             queues.push(send);
@@ -466,19 +472,20 @@ fn dispatch(
                 while let Ok(job) = recv.recv() {
                     let index = job.index;
                     let started = origin.elapsed().as_micros() as u64;
-                    let mut result =
-                        check_one(req, plan, store, &mut worker, job).unwrap_or_else(|e| {
-                            worker.take();
-                            let rep = module_report(
-                                &plan.nodes[index].name,
-                                State::Incomplete,
-                                Some(format!("{e:#}")),
-                            );
-                            let is_target =
-                                plan.targets.binary_search(&plan.nodes[index].name).is_ok();
-                            emit_module_done(lane, is_target, 0, &rep);
-                            (rep, None)
-                        });
+                    let mut result = check_one(req, plan, store, &mut worker, job, || {
+                        dependencies_for(plan, store, index, results)
+                    })
+                    .unwrap_or_else(|e| {
+                        worker.take();
+                        let rep = module_report(
+                            &plan.nodes[index].name,
+                            State::Incomplete,
+                            Some(format!("{e:#}")),
+                        );
+                        let is_target = plan.targets.binary_search(&plan.nodes[index].name).is_ok();
+                        emit_module_done(lane, is_target, 0, &rep);
+                        (rep, None)
+                    });
                     result.0.started_us = started;
                     result.0.finished_us = origin.elapsed().as_micros() as u64;
                     if reply.send((index, lane, result)).is_err() {
@@ -504,7 +511,7 @@ fn dispatch(
                 } else {
                     n.direct
                         .iter()
-                        .find(|&&d| results[d].as_ref().is_none_or(|r| r.1.is_none()))
+                        .find(|&&d| results[d].get().is_none_or(|r| r.1.is_none()))
                         .map(|&d| format!("blocked by {}", plan.nodes[d].name))
                 };
                 if let Some(cause) = blocked {
@@ -514,29 +521,11 @@ fn dispatch(
                     finished = Some((index, (rep, None)));
                     break;
                 }
-                let deps = n
-                    .closure
-                    .iter()
-                    .map(|&d| {
-                        let rec = results[d]
-                            .as_ref()
-                            .and_then(|r| r.1.as_ref())
-                            .context("missing dependency result")?;
-                        let dependency = &plan.nodes[d];
-                        Ok(Dependency {
-                            key: dependency.key.clone(),
-                            name: dependency.name.clone(),
-                            object: store.object(&rec.object),
-                            parts: dependency.parts.clone(),
-                        })
-                    })
-                    .collect::<Result<_>>()?;
                 let lane = idle.pop().unwrap();
                 queues[lane]
                     .send(Job {
                         index,
                         lane,
-                        deps,
                         retain: false,
                         lazy_foundation: true,
                     })
@@ -555,7 +544,9 @@ fn dispatch(
             if query_target.is_some() && result.0.state == State::Incomplete {
                 stopped_by.get_or_insert(index);
             }
-            results[index] = Some(result);
+            results[index]
+                .set(result)
+                .map_err(|_| anyhow::anyhow!("duplicate verification result"))?;
             completed += 1;
             for &u in &users[index] {
                 remaining[u] -= 1;
@@ -569,7 +560,32 @@ fn dispatch(
     })?;
     results
         .into_iter()
-        .map(|r| r.context("missing verification result"))
+        .map(|r| r.into_inner().context("missing verification result"))
+        .collect()
+}
+
+fn dependencies_for(
+    plan: &Plan,
+    store: &Store,
+    index: usize,
+    results: &[OnceLock<Completed>],
+) -> Result<Vec<Dependency>> {
+    plan.nodes[index]
+        .closure
+        .iter()
+        .map(|&d| {
+            let rec = results[d]
+                .get()
+                .and_then(|r| r.1.as_ref())
+                .context("missing dependency result")?;
+            let dependency = &plan.nodes[d];
+            Ok(Dependency {
+                key: dependency.key.clone(),
+                name: dependency.name.clone(),
+                object: store.object(&rec.object),
+                parts: dependency.parts.clone(),
+            })
+        })
         .collect()
 }
 
@@ -650,4 +666,76 @@ pub fn default_store() -> Result<PathBuf> {
     let home =
         std::env::var_os("HOME").context("set --artifact-dir to select a verification store")?;
     Ok(PathBuf::from(home).join(".cache/leck"))
+}
+
+#[test]
+fn only_valid_non_retained_hits_skip_replay_dependencies() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let key = store::hash(b"input");
+    let mut plan = Plan {
+        kernel: Kernel::Official,
+        targets: vec!["Example".into()],
+        nodes: vec![prepare::Node {
+            name: "Example".into(),
+            key: key.clone(),
+            parts: vec![],
+            hashes: vec![],
+            imports: vec![],
+            direct: vec![],
+            closure: vec![],
+            external: vec![],
+        }],
+        sysroot: dir.path().into(),
+        baseline: Baseline::default(),
+        worker: dir.path().join("unused"),
+        policy: false,
+        module_policy_id: None,
+        queries: false,
+        pinned: false,
+        build_ms: 0,
+        _snapshots: None,
+    };
+    let check = |plan: &Plan, target_replay, retain| {
+        let req = VerifyRequest {
+            inputs: Inputs::LakeProject {
+                directory: dir.path().into(),
+                target: None,
+                no_build: true,
+            },
+            artifact_dir: dir.path().into(),
+            jobs: 1,
+            threads_per_module: 1,
+            target_replay,
+            output: None,
+            worker: None,
+        };
+        let job = Job {
+            index: 0,
+            lane: 0,
+            retain,
+            lazy_foundation: true,
+        };
+        check_one(&req, plan, &store, &mut None, job, || {
+            anyhow::bail!("requested replay dependencies")
+        })
+    };
+    let miss = "requested replay dependencies";
+    use TargetReplay::{Fresh, Reuse};
+    assert_eq!(check(&plan, Reuse, false).unwrap_err().to_string(), miss);
+    let tmp = store.temporary()?;
+    std::fs::write(&tmp, b"certificate")?;
+    let record = store.publish(tmp, "Example", &key, vec![])?;
+    assert_eq!(check(&plan, Reuse, false)?.0.state, State::Reused);
+    assert_eq!(check(&plan, Reuse, true).unwrap_err().to_string(), miss);
+    assert_eq!(check(&plan, Fresh, false).unwrap_err().to_string(), miss);
+    plan.kernel = Kernel::Hybrid;
+    assert_eq!(
+        check(&plan, Reuse, false).unwrap_err().to_string(),
+        "cached replay policy mismatch"
+    );
+    plan.kernel = Kernel::Official;
+    std::fs::write(store.object(&record.object), b"CERTIFICATE")?;
+    assert_eq!(check(&plan, Reuse, false).unwrap_err().to_string(), miss);
+    Ok(())
 }
