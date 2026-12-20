@@ -167,13 +167,15 @@ def check_incomplete_import(tmp, project, goal):
     env = dict(os.environ, LECK_WORKER=str(wrapper), REAL_WORKER=str(WORKER), STARTS=str(marker))
     for mode, jobs, started in [("inspect", 1, 1), ("match", 2, 2), ("verify", 1, 3)]:
         marker.write_text("")
-        args = [CLI, mode, "+Diamond.CheckImports", "-j", jobs,
+        args = [CLI, mode, "+Diamond.CheckImports", "-j", str(jobs), "--progress", "jsonl",
                 "--artifact-dir", tmp / ("broken-" + mode), "--json"]
         if mode != "verify":
             args += ["--theorem", "CheckImports.good"]
         if mode == "match":
             args += ["--expect", goal]
-        report = json.loads(command(args, project, env, status=2))
+        result = subprocess.run(args, cwd=project, env=env, text=True, capture_output=True)
+        assert result.returncode == 2, (result.returncode, result.stderr, result.stdout)
+        report = json.loads(result.stdout)
         assert report["outcome"] == "incomplete", report
         assert marker.read_text().splitlines() == ["start"] * started, report
         modules = report["modules"]
@@ -181,6 +183,16 @@ def check_incomplete_import(tmp, project, goal):
         assert [m["state"] for m in modules].count("incomplete") == started, modules
         assert [m["state"] for m in modules].count("blocked") == 4 - started, modules
         assert all(m.get("reason") for m in modules), modules
+        events = [json.loads(line.removeprefix("@leck-progress ")) for line in result.stderr.splitlines()
+                  if line.startswith("@leck-progress ")]
+        assert [e["total"] for e in events if e["event"] == "plan"] == [len(modules)], events
+        done = [e for e in events if e["event"] == "module_done"]
+        assert sorted((e["module"], e["state"], e["target"], e["reason"]) for e in done) == sorted(
+            (m["name"], m["state"], m["name"] == "Diamond.CheckImports", m["reason"]) for m in modules
+        ), events
+        assert sorted(e["module"] for e in events if e["event"] == "module_start") == sorted(
+            m["name"] for m in modules if m["state"] == "incomplete"
+        ), events
         if mode != "verify":
             assert report["code"] == "verification_failed" and "matches_goal" not in report, report
 

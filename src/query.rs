@@ -903,14 +903,13 @@ impl Session {
             done.push(result);
             self.uses += 1;
         } else {
-            done.push((
-                crate::module_report(
-                    &node.name,
-                    State::Blocked,
-                    Some("a required dependency failed".into()),
-                ),
-                None,
-            ));
+            let report = crate::module_report(
+                &node.name,
+                State::Blocked,
+                Some("a required dependency failed".into()),
+            );
+            crate::emit_module_done(0, true, 0, &report);
+            done.push((report, None));
         }
         let report = crate::finish_report(req, &plan, done, start, prepared, verify)?;
         Ok((plan, report, view, pinned_imports))
