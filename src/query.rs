@@ -909,16 +909,19 @@ impl Session {
                 move || Ok(deps),
             );
             let mut result = match result {
-                Ok(v) => v,
+                Ok(v) => {
+                    self.uses += 1;
+                    v
+                }
                 Err(e) => {
                     self.lane.exclusive().take();
-                    return Err(e);
+                    self.uses = 0;
+                    crate::failed_job(&plan, index, 0, e)
                 }
             };
             result.0.started_us = started;
             result.0.finished_us = verify.elapsed().as_micros() as u64;
             done.push(result);
-            self.uses += 1;
         } else {
             let report = crate::module_report(
                 &node.name,
@@ -928,7 +931,13 @@ impl Session {
             crate::emit_module_done(0, true, 0, &report);
             done.push((report, None));
         }
-        let report = crate::finish_report(req, &plan, done, start, prepared, verify)?;
+        let mut report = crate::finish_report(req, &plan, done, start, prepared, verify)?;
+        // Preserve the target diagnostic at the query boundary as well.
+        if let Some(target) = report.modules.last()
+            && target.state == State::Incomplete
+        {
+            report.reason = target.reason.clone();
+        }
         Ok((plan, report, view, pinned_imports))
     }
 }

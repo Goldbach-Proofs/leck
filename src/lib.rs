@@ -432,6 +432,15 @@ fn check_one(
     Ok((report, record))
 }
 
+// A failed startup or protocol exchange must finish the module in both
+// ordinary dispatch and the retained theorem lane.
+fn failed_job(plan: &Plan, index: usize, lane: usize, error: anyhow::Error) -> Completed {
+    let name = &plan.nodes[index].name;
+    let report = module_report(name, State::Incomplete, Some(format!("{error:#}")));
+    emit_module_done(lane, plan.targets.binary_search(name).is_ok(), 0, &report);
+    (report, None)
+}
+
 /// A query checks the prefix before its retained target. After an incomplete
 /// import, starting more workers cannot produce a verdict for that target.
 /// Whole-project verification still reports every independent branch.
@@ -477,14 +486,7 @@ fn dispatch(
                     })
                     .unwrap_or_else(|e| {
                         worker.take();
-                        let rep = module_report(
-                            &plan.nodes[index].name,
-                            State::Incomplete,
-                            Some(format!("{e:#}")),
-                        );
-                        let is_target = plan.targets.binary_search(&plan.nodes[index].name).is_ok();
-                        emit_module_done(lane, is_target, 0, &rep);
-                        (rep, None)
+                        failed_job(plan, index, lane, e)
                     });
                     result.0.started_us = started;
                     result.0.finished_us = origin.elapsed().as_micros() as u64;

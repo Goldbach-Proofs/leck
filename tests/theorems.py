@@ -165,10 +165,17 @@ def check_incomplete_import(tmp, project, goal):
         'exec "$REAL_WORKER" "$@"\n')
     wrapper.chmod(0o755)
     env = dict(os.environ, LECK_WORKER=str(wrapper), REAL_WORKER=str(WORKER), STARTS=str(marker))
-    for mode, jobs, started in [("inspect", 1, 1), ("match", 2, 2), ("verify", 1, 3)]:
+    # With warm imports the same failed handshake happens in the retained
+    # target lane, after the scheduler has reported three cache hits.
+    warm = tmp / "warm-dependencies"
+    command([CLI, "verify", "+Diamond.CheckImports", "--artifact-dir", warm], project)
+    for mode, jobs, started, cached in [
+        ("inspect", 1, 1, False), ("match", 2, 2, False), ("verify", 1, 3, False),
+        ("inspect", 4, 1, True), ("match", 4, 1, True),
+    ]:
         marker.write_text("")
         args = [CLI, mode, "+Diamond.CheckImports", "-j", str(jobs), "--progress", "jsonl",
-                "--artifact-dir", tmp / ("broken-" + mode), "--json"]
+                "--artifact-dir", warm if cached else tmp / ("broken-" + mode), "--json"]
         if mode != "verify":
             args += ["--theorem", "CheckImports.good"]
         if mode == "match":
@@ -179,16 +186,21 @@ def check_incomplete_import(tmp, project, goal):
         assert report["outcome"] == "incomplete", report
         assert marker.read_text().splitlines() == ["start"] * started, report
         modules = report["modules"]
-        assert len(modules) == 4 and modules[-1]["state"] == "blocked", modules
-        assert [m["state"] for m in modules].count("incomplete") == started, modules
-        assert [m["state"] for m in modules].count("blocked") == 4 - started, modules
-        assert all(m.get("reason") for m in modules), modules
+        assert len(modules) == 4, (report, result.stderr)
+        states = [m["state"] for m in modules]
+        if cached:
+            assert states == ["reused"] * 3 + ["incomplete"], modules
+            assert report["reason"] == modules[-1]["reason"], report
+        else:
+            assert states[-1] == "blocked" and states.count("blocked") == 4 - started, modules
+        assert states.count("incomplete") == started, modules
+        assert all(m.get("reason") for m in modules if m["state"] != "reused"), modules
         events = [json.loads(line.removeprefix("@leck-progress ")) for line in result.stderr.splitlines()
                   if line.startswith("@leck-progress ")]
         assert [e["total"] for e in events if e["event"] == "plan"] == [len(modules)], events
         done = [e for e in events if e["event"] == "module_done"]
         assert sorted((e["module"], e["state"], e["target"], e["reason"]) for e in done) == sorted(
-            (m["name"], m["state"], m["name"] == "Diamond.CheckImports", m["reason"]) for m in modules
+            (m["name"], m["state"], m["name"] == "Diamond.CheckImports", m.get("reason")) for m in modules
         ), events
         assert sorted(e["module"] for e in events if e["event"] == "module_start") == sorted(
             m["name"] for m in modules if m["state"] == "incomplete"
