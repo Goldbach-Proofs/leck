@@ -88,14 +88,35 @@ pub(crate) fn emit_plan(req: &VerifyRequest, plan: &Plan, prepare_ms: u64) {
     if !progress_jsonl_enabled() {
         return;
     }
-    emit_progress(serde_json::json!({
+    let mut event = serde_json::json!({
         "event": "plan",
         "total": plan.nodes.len(),
         "targets": plan.targets,
         "lanes": req.jobs.min(plan.nodes.len().max(1)),
         "threads": req.threads_per_module,
         "prepare_ms": prepare_ms,
-    }));
+    });
+    if std::env::var_os("LECK_PROGRESS_PLAN").is_some_and(|value| value == "1") {
+        event["plan_schema"] = serde_json::json!(1);
+        event["kernel"] = serde_json::json!(plan.kernel);
+        event["baseline"] = serde_json::json!({
+            "identity": plan.baseline.identity,
+            "modules": plan.baseline.modules,
+        });
+        event["modules"] = serde_json::Value::Array(
+            plan.nodes
+                .iter()
+                .map(|node| {
+                    serde_json::json!({
+                        "name": node.name,
+                        "key": node.key,
+                        "target": plan.targets.contains(&node.name),
+                    })
+                })
+                .collect(),
+        );
+    }
+    emit_progress(event);
 }
 
 fn olean_parts_bytes(parts: &[PathBuf]) -> u64 {

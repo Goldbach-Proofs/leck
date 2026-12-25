@@ -292,6 +292,7 @@ def main(tmp):
     prog_res = subprocess.run(
         [CLI, "verify", "--artifact-dir", prog_store, "--json", "--progress", "jsonl", "+" + MAIN, "-j2", "-t1"],
         cwd=project,
+        env={**os.environ, "LECK_PROGRESS_PLAN": "1"},
         text=True,
         capture_output=True,
     )
@@ -303,7 +304,15 @@ def main(tmp):
         for line in prog_res.stderr.splitlines()
         if line.startswith("@leck-progress ")
     ]
-    assert any(e.get("event") == "plan" and e.get("total") == 4 for e in prog_events), prog_events
+    plan = prog_events[0]
+    assert plan["event"] == "plan" and plan["total"] == 4, prog_events
+    assert plan["kernel"] == "official" and plan["plan_schema"] == 1, plan
+    assert {m["name"] for m in plan["modules"]} == {SHARED, ALGEBRA, BOUNDS, MAIN}, plan
+    assert {m["name"] for m in plan["modules"] if m["target"]} == {MAIN}, plan
+    assert {m["name"]: m["key"] for m in plan["modules"]} == {
+        m["name"]: m["key"] for m in prog_report["modules"]
+    }, plan
+    assert set(plan["baseline"]) == {"identity", "modules"}, plan
     started_mods = {e["module"] for e in prog_events if e.get("event") == "module_start"}
     done_evts = {e["module"]: e for e in prog_events if e.get("event") == "module_done"}
     assert started_mods == {SHARED, ALGEBRA, BOUNDS, MAIN}, prog_events
