@@ -48,6 +48,39 @@ python3 tests/compat/goldbach/session_bench.py --pin-imports --scratch "$scratch
 
 On a prepared test image, `--reference-cache` also exercises the original checker's optional `/replay-in` interface. This requires a private copy of compatible reference certificates and the original checker's expected immutable project layout. The reference's fallback status, original judgment, new judgment, elapsed time, peak RSS and dependency replay counts appear in `logs/*.results.json`.
 
+## Mixed proof with incomplete import snapshots
+
+To inspect the historical experiment without a Lean installation, run
+`python3 tests/compat/goldbach/compare_mixed.py archive`. This checks the archived
+judgment signatures and ordered module keys. Only the first receipt is comparable
+because the fallback trial has one request and the fully pinned trial has five.
+Both replayed one target and zero dependencies during that request.
+
+For a new comparison, complete the steps above through the mixed phase. Keep the
+seed store quiescent. Choose a new work directory on the same filesystem as
+`$scratch/store`, since each trial hard-links its own copy of the seed entries.
+
+```sh
+python3 tests/compat/goldbach/compare_mixed.py run \
+  --project "$project" --scratch "$scratch" --judge target/release/examples/judge \
+  --work "$scratch/mixed-pins" --rounds 5 --count 5
+```
+
+Each round rotates five configurations of the same judge and policy worker.
+The controller uses no pin, the 803 modules rooted at Main, those modules
+plus either community import individually, or all 805 dependencies. Every request
+submits the complete mixed manifest and the same goal. The runner checks the
+policy decision, fresh target replay, warm dependencies and signature on every
+receipt. It records how many pinned modules were actually used.
+
+Read `summary.json` alongside each trial's raw `reports.jsonl`. Compare setup,
+first receipt, subsequent receipts and whole-batch wall time separately.
+`dispatch_ms` spans the start of verification to the target's start.
+`target_ms` includes work beyond kernel execution. The optional `kernel_ms`
+is part of that interval. Per-request replay counts exclude pin setup.
+Repeating one precompiled proof isolates snapshot coverage and does not
+measure compilation, CI queueing or throughput on a stream of different proofs.
+
 ## v0.3.1 results
 
 All 16 judgments agreed with the pinned checker. Fourteen small cases ran both engines on the same compiled inputs. The four accepted reductions preserved the ordered children and published manifest. One-child, duplicate-child and definitionally equal conclusion cases retained the original refusal classes. Each submission replayed its own target once. For the two heavyweight cases, the archived reference inputs had the same foundation identity and identical compiled-part digests for every bound module. [Per-case outcomes, input identity and timings](results/v0.3.1.json)
