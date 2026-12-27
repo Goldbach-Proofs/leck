@@ -387,9 +387,17 @@ private unsafe def importContext (ctx : GoalContext) (extensions : Bool)
     | none => #[ctx.root]
   if rootNames.isEmpty || rootNames.any (·.isEmpty) then
     throw <| IO.userError "missing specification root"
-  let some (_, parts) := ctx.modules.back? | throw <| IO.userError "missing specification artifacts"
+  if ctx.modules.isEmpty then throw <| IO.userError "missing specification artifacts"
+  -- A split dependency does not make its ordinary importer a Lean module.
+  -- Keep exported visibility for module-only roots, including mixed closures.
   let anySplit := ctx.modules.any fun (_, ps) => ps.size > 1
-  let level : OLeanLevel := if anySplit || parts.size > 1 then .exported else .private
+  let mut level : OLeanLevel := if anySplit then .exported else .private
+  if anySplit then
+    for root in rootNames do
+      if let some (_, #[file]) := ctx.modules.find? (fun (n, _) => n == root) then
+        if (← plainImportNames? file).isSome then
+          level := .private
+          break
   let imports : Array Import := rootNames.map fun r => {module := r.toName}
   if let some raw := prefixState then
     if extensions || level != .private || imports.any (·.module.isAnonymous) then
