@@ -524,10 +524,14 @@ def parseGoalHeader (req : ParseHeaderRequest) : IO Json := do
       (req.text, 1, 0)
     else
       let p := inputCtx.fileMap.toPosition mps.pos
-      let body := mps.pos.extract req.text req.text.rawEndPos
+      -- Lean normalizes CRLF before parsing. Map the position back before
+      -- slicing the original UTF-8 bytes used for the statement digest.
+      let start := if inputCtx.endPos == req.text.rawEndPos then mps.pos
+        else (FileMap.ofString req.text).ofPosition p
+      let body := start.extract req.text req.text.rawEndPos
       (body, p.line, p.column)
   if body.trimAscii.isEmpty then
-    let eofPos := inputCtx.fileMap.toPosition req.text.rawEndPos
+    let eofPos := inputCtx.fileMap.toPosition inputCtx.endPos
     let msg := if imports.isEmpty then
       s!"{req.fileName}:{eofPos.line}:{eofPos.column}: error: expected a Lean proposition"
     else

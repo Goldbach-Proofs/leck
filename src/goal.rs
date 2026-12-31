@@ -246,6 +246,57 @@ pub(crate) fn load_goal_metadata(aux: &Store, goal_id: &str) -> Result<StoredGoa
     Ok(meta)
 }
 
+fn lake_search_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+    // Bare `lake env` emits NAME=VALUE lines without requiring POSIX printenv.
+    let output = Command::new("lake").current_dir(dir).arg("env").output()?;
+    parse_lake_env(&output)
+}
+
+fn parse_lake_env(output: &std::process::Output) -> Result<Vec<PathBuf>> {
+    // stdout includes other Lake settings, so keep it out of diagnostics.
+    ensure!(
+        output.status.success(),
+        "lake env failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let value = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .find_map(|line| line.strip_prefix("LEAN_PATH="))
+        .context("lake env did not return LEAN_PATH")?;
+    Ok(std::env::split_paths(value)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn lake_env_selects_only_the_search_path_and_keeps_stdout_out_of_errors() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    let mut output = Output {
+        status: ExitStatus::default(),
+        stdout: b"OTHER_LEAN_PATH=unrelated-setting\r\n".to_vec(),
+        stderr: b"test diagnostic".to_vec(),
+    };
+    let missing = parse_lake_env(&output).unwrap_err().to_string();
+    assert!(missing.contains("LEAN_PATH") && !missing.contains("unrelated-setting"));
+    output
+        .stdout
+        .extend_from_slice(b"LEAN_PATH=dir with space=1\r\n");
+    assert_eq!(
+        parse_lake_env(&output).unwrap(),
+        [PathBuf::from("dir with space=1")]
+    );
+    output.status = ExitStatus::from_raw(1);
+    let failed = parse_lake_env(&output).unwrap_err().to_string();
+    assert!(failed.contains("test diagnostic") && !failed.contains("unrelated-setting"));
+}
+
 fn split_search_paths(
     search_paths: &[PathBuf],
     base_search_paths: &[PathBuf],
@@ -290,17 +341,8 @@ fn split_search_paths(
         }
     };
     if let Some(dir) = project_dir {
-        let raw = process::output(
-            Command::new("lake")
-                .current_dir(&dir)
-                .args(["env", "printenv", "LEAN_PATH"]),
-            None,
-        )
-        .with_context(|| format!("resolving Lake LEAN_PATH in {}", dir.display()))?;
-        let text = std::str::from_utf8(&raw)?.trim();
-        let paths: Vec<PathBuf> = std::env::split_paths(text)
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect();
+        let paths = lake_search_paths(&dir)
+            .with_context(|| format!("resolving Lake LEAN_PATH in {}", dir.display()))?;
         if baseline_identity.is_some() {
             return Ok((Vec::new(), paths));
         }

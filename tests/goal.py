@@ -143,19 +143,31 @@ def suite(tmp: Path) -> None:
 
     # Scoped project goal via zero-lake `--search-path` and commented header.
     spec_goal = scratch / "spec_goal.lean"
-    spec_goal.write_text(
-        "-- leading comment\n"
-        "/- nested /- block -/\n"
-        "   comment -/\n"
-        "import Lab.Spec\n\n"
-        "Lab.IsZero ⟨0⟩\n",
-        encoding="utf-8",
+    lf_body = "Lab.IsZero ⟨0⟩\n".encode("utf-8")
+    spec_goal.write_bytes(
+        b"-- leading comment\n"
+        b"/- nested /- block -/\n"
+        b"   comment -/\n"
+        b"import Lab.Spec\n\n" + lf_body
     )
     lab_lib = lab / ".lake/build/lib/lean"
     issued_spec = run_goal([spec_goal, "--artifact-dir", lab_store, "--toolchain-dir", sysroot,
                             "--search-path", lab_lib, "--worker", WORKER], scratch)
+    assert issued_spec["statement_sha256"] == hashlib.sha256(lf_body).hexdigest()
     assert issued_spec["imports"] == ["Lab.Spec"] and issued_spec["explicit_imports"] == ["Lab.Spec"]
     assert ["Lab.IsZero", "Lab.Spec"] in issued_spec["goal_references"]
+
+    # Project discovery must work on native Windows. Shadow printenv on POSIX
+    # so this also catches accidental reliance on the utility in Linux CI.
+    env = os.environ.copy()
+    if os.name == "posix":
+        printenv = scratch / "printenv"
+        printenv.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        printenv.chmod(0o755)
+        env["PATH"] = str(scratch) + os.pathsep + env["PATH"]
+    discovered = run_goal([spec_goal, "--artifact-dir", tmp / "discovered-store",
+                           "--toolchain-dir", lab], scratch, env=env)
+    assert discovered["goal_id"] == issued_spec["goal_id"] and discovered["object"] == issued_spec["object"]
 
     # Check exact line numbers for errors after multi-line commented headers.
     spec_bad = scratch / "spec_bad.lean"
@@ -172,6 +184,17 @@ def suite(tmp: Path) -> None:
     bad_pos = run_goal([spec_bad, "--artifact-dir", lab_store, "--toolchain-dir", sysroot,
                         "--search-path", lab_lib], scratch, status=1)
     assert ":7:" in bad_pos["reason"], bad_pos["reason"]
+
+    # CRLF normalization during parsing must not shift the UTF-8 body or
+    # change the line endings included in the statement digest.
+    crlf_goal = scratch / "crlf.lean"
+    crlf_body = "Lab.IsZero ⟨0⟩\r\n".encode("utf-8")
+    crlf_goal.write_bytes("-- example\r\n\r\nimport Lab.Spec\r\n\r\n/- λ -/ ".encode("utf-8") + crlf_body)
+    crlf = run_goal([crlf_goal, "--artifact-dir", lab_store, "--toolchain-dir", sysroot,
+                     "--search-path", lab_lib, "--fresh"], scratch)
+    assert crlf["statement_sha256"] == hashlib.sha256(crlf_body).hexdigest()
+    assert crlf["statement_sha256"] != issued_spec["statement_sha256"]
+    assert crlf["object"] == issued_spec["object"]
 
     # Match using `--goal-id`.
     matched_spec = json.loads(command([CLI, "match", "+Lab.Proof", "--theorem", "Lab.answer",
